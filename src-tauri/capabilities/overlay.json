@@ -1,0 +1,10 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "overlay",
+  "description": "Оверлей: перетаскивание мышью и подгонка высоты под содержимое.",
+  "windows": ["overlay"],
+  "permissions": [
+    "core:window:allow-start-dragging",
+    "core:window:allow-set-size"
+  ]
+}

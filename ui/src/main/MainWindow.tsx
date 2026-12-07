@@ -1,0 +1,96 @@
+import { useEffect, useState, type ReactNode } from 'react';
+import { useSnapshot } from '../common';
+import { overlayVisible, setOverlayVisible, subscribeMainTab, subscribeOverlayVisible } from '../api';
+import { IconActivity, IconChart, IconList, IconOverlay, IconSettings } from '../icons';
+import NowTab from './NowTab';
+import RunsTab from './RunsTab';
+import StatsTab from './StatsTab';
+import SettingsTab from './SettingsTab';
+import '../styles/main.css';
+
+type Tab = 'now' | 'runs' | 'stats' | 'settings';
+const TABS: { id: Tab; label: string; icon: ReactNode }[] = [
+  { id: 'now', label: 'Сейчас', icon: <IconActivity size={18} /> },
+  { id: 'runs', label: 'Забеги', icon: <IconList size={18} /> },
+  { id: 'stats', label: 'Статистика', icon: <IconChart size={18} /> },
+  { id: 'settings', label: 'Настройки', icon: <IconSettings size={18} /> },
+];
+
+const tabFromHash = (): Tab => {
+  const t = location.hash.split('?')[0].split('/')[2] as Tab | undefined;
+  return t && TABS.some((x) => x.id === t) ? t : 'now';
+};
+
+export default function MainWindow() {
+  const snap = useSnapshot();
+  const [tab, setTab] = useState<Tab>(tabFromHash());
+  useEffect(() => {
+    const on = () => setTab(tabFromHash());
+    window.addEventListener('hashchange', on);
+    return () => window.removeEventListener('hashchange', on);
+  }, []);
+  // оверлей просит открыть вкладку (например, «EVE API не подключён — открыть»)
+  useEffect(() => subscribeMainTab((t) => { if (TABS.some((x) => x.id === t)) go(t as Tab); }), []); // eslint-disable-line react-hooks/exhaustive-deps
+  const go = (t: Tab) => { history.replaceState(null, '', `${location.pathname}${location.search}#/main/${t}`); setTab(t); };
+  const liveCount = snap?.chars.filter((c) => c.run).length ?? 0;
+  const [ovShown, setOvShown] = useState(true);
+  useEffect(() => {
+    overlayVisible().then(setOvShown).catch(() => {});
+    return subscribeOverlayVisible(setOvShown);
+  }, []);
+  const toggleOverlay = () => { const v = !ovShown; setOvShown(v); setOverlayVisible(v).catch(() => setOvShown(!v)); };
+
+  return (
+    <div className="app">
+      <nav className="side">
+        <div className="brand">
+          <i className="logo" />
+          <div><b>Abyss</b><span>Helper</span></div>
+        </div>
+        {TABS.map((t) => (
+          <button key={t.id} className={`nav${tab === t.id ? ' active' : ''}`} onClick={() => go(t.id)}>
+            {t.icon}
+            <span>{t.label}</span>
+            {t.id === 'now' && liveCount > 0 && <i className="badge">{liveCount}</i>}
+          </button>
+        ))}
+        <div className="side-foot">
+          <button className="nav small" onClick={toggleOverlay} title="Ctrl+Shift+O — показать/скрыть из игры">
+            <IconOverlay size={16} /><span>Оверлей: {ovShown ? 'скрыть' : 'показать'}</span>
+          </button>
+          <div className={`logs-state${snap && !snap.logs_ok ? ' bad' : ''}`}>
+            <i />{snap ? (snap.logs_ok ? 'Логи читаются' : 'Логи не найдены') : '…'}
+          </div>
+        </div>
+      </nav>
+      <main className="content">
+        {tab === 'now' && <NowTab snap={snap} onSettings={() => go('settings')} />}
+        {tab === 'runs' && <RunsTab />}
+        {tab === 'stats' && <StatsTab onSettings={() => go('settings')} />}
+        {tab === 'settings' && <SettingsTab snap={snap} />}
+      </main>
+    </div>
+  );
+}
+
+export function PageHead({ title, sub, right }: { title: string; sub?: ReactNode; right?: ReactNode }) {
+  return (
+    <header className="page-head">
+      <div>
+        <h1>{title}</h1>
+        {sub && <p>{sub}</p>}
+      </div>
+      {right && <div className="page-head-right">{right}</div>}
+    </header>
+  );
+}
+
+export function Segmented<T extends string | number>({ value, options, onChange }: { value: T; options: { v: T; label: string }[]; onChange: (v: T) => void }) {
+  return (
+    <div className="seg">
+      {options.map((o) => (
+        <button key={String(o.v)} className={o.v === value ? 'on' : ''} onClick={() => onChange(o.v)}>{o.label}</button>
+      ))}
+    </div>
+  );
+}

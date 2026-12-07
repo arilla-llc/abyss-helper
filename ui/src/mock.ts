@@ -1,0 +1,1226 @@
+// Мок-режим для запуска в обычном браузере (без Tauri).
+// Данные основаны на реальной истории пилота: Electrical 2–3, ср. забег 12:16,
+// комнаты в среднем 3:38 / 3:24 / 5:00, Tessella — самые долгие комнаты.
+// ?mock=danger — забег не успевает; ?mock=idle — никто не в абиссе; ?mock=nologs — логи не найдены;
+// ?mock=start — только что вошёл (быстрый выбор филамента); ?mock=group — два своих окна в одном абиссе.
+// ?mock=idle — между забегами: основной вышел 4 мин назад, трюм скопирован (итог забега, ⚠ ракет может не хватить);
+// ?mock=after — только вышел, копии трюма после забега ещё нет («ждём копию трюма»).
+// ?ask=split|party — вопрос оверлея о делёжке лута. ?esi=none — ни один персонаж не подключён к ESI,
+// ?esi=expired — у всех «вход устарел». Тиры: раньше T3/T4, последние дни — T5 Electrical.
+
+import type {
+  Ask, CharLive, Consumable, CurrentFilament, Readiness, SupplyCheck, UseStat, DayStats, Enemy, MobRow, RoomThreat, ThreatKind, EsiAppInfo, EsiCharacter, Fit, FitModule, FitQty, FitRow, HistoryInfo, FilamentRow, ProfitBreakdown, ProfitDay, ProfitMode, ProfitSource, Stock, FilamentChoice, RunLoot, DayDetail, CargoOutcome, Fitting, LiveRun, ProfitItem, ProfitReport, RoomSummary, RunSummary, Settings, Snapshot, Stats, TierSource, Verdict,
+} from './types';
+import { filamentLabel } from './tiers';
+
+export type MockMode = 'tight' | 'danger' | 'idle' | 'after' | 'nologs' | 'start' | 'group';
+
+export function mockMode(): MockMode {
+  const q = new URLSearchParams(location.search).get('mock') ?? (location.hash.split('?')[1] ? new URLSearchParams(location.hash.split('?')[1]).get('mock') : null);
+  if (q === 'danger' || q === 'idle' || q === 'after' || q === 'nologs' || q === 'start' || q === 'group') return q;
+  return 'tight';
+}
+
+const MAIN = { id: 90000001, name: 'Main Pilot' };
+const ALT = { id: 90000002, name: 'Alt Pilot' };
+
+const RUN_LIMIT = 1200;
+const TRANSIT_S = 7; // переход через ворота между комнатами
+
+// ── детерминированный ГСЧ ────────────────────────────────────────────────
+function rng(seed: number) {
+  let s = seed >>> 0;
+  return () => {
+    s = (s + 0x6d2b79f5) >>> 0;
+    let t = s;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+const rand = rng(20261204);
+const gauss = () => (rand() + rand() + rand() - 1.5) / 1.5; // ~[-1..1]
+const pick = <T,>(items: [T, number][]): T => {
+  const total = items.reduce((a, [, w]) => a + w, 0);
+  let r = rand() * total;
+  for (const [v, w] of items) if ((r -= w) <= 0) return v;
+  return items[items.length - 1][0];
+};
+
+function uuid(): string {
+  const h = () => Math.floor(rand() * 16).toString(16);
+  const part = (n: number) => Array.from({ length: n }, h).join('');
+  return `${part(8)}-${part(4)}-5${part(3)}-a${part(3)}-${part(12)}`;
+}
+
+// ── спавны ───────────────────────────────────────────────────────────────
+const SPAWN_AVG: Record<string, number> = {
+  Tessella: 450, Ephialtes: 180, Lucid: 190, Lucifer: 210, Kikimora: 200, Damavik: 200, Leshak: 400,
+};
+
+const SPAWN_ENEMIES: Record<string, { name: string; family: string; n: number }[]> = {
+  Tessella: [
+    { name: 'Benthic Abyssal Overmind', family: 'Rogue Drone', n: 1 },
+    { name: 'Strikeneedle Tessella', family: 'Rogue Drone', n: 2 },
+    { name: 'Blastneedle Tessella', family: 'Rogue Drone', n: 2 },
+    { name: 'Spearneedle Tessella', family: 'Rogue Drone', n: 1 },
+  ],
+  Ephialtes: [
+    { name: 'Ephialtes Lancer', family: 'Ephialtes', n: 2 },
+    { name: 'Ephialtes Spearfisher', family: 'Ephialtes', n: 1 },
+    { name: 'Ephialtes Dissipator', family: 'Ephialtes', n: 2 },
+    { name: 'Ephialtes Entangler', family: 'Ephialtes', n: 1 },
+    { name: 'Ephialtes Confuser', family: 'Ephialtes', n: 1 },
+  ],
+  Lucid: [
+    { name: 'Lucid Deepwatcher', family: 'Sleeper', n: 1 },
+    { name: 'Lucid Firewatcher', family: 'Sleeper', n: 2 },
+    { name: 'Lucid Warden', family: 'Sleeper', n: 2 },
+  ],
+  Lucifer: [
+    { name: 'Lucifer Cynabal', family: 'Rogue Drone', n: 1 },
+    { name: 'Lucifer Dramiel', family: 'Rogue Drone', n: 3 },
+  ],
+  Kikimora: [
+    { name: 'Starving Kikimora', family: 'Triglavian', n: 2 },
+    { name: 'Striking Damavik', family: 'Triglavian', n: 3 },
+  ],
+  Damavik: [
+    { name: 'Striking Damavik', family: 'Triglavian', n: 4 },
+    { name: 'Anchoring Damavik', family: 'Triglavian', n: 2 },
+  ],
+  Leshak: [
+    { name: 'Blinding Leshak', family: 'Triglavian', n: 1 },
+    { name: 'Starving Vedmak', family: 'Triglavian', n: 2 },
+  ],
+};
+
+// справочник способностей (как crates/abyss-core/src/npc_ref.rs — только мобы мока)
+const NPC_REF: Record<string, ThreatKind[]> = {
+  'Ephialtes Spearfisher': ['scram'], 'Ephialtes Dissipator': ['neut'], 'Ephialtes Entangler': ['web'], 'Ephialtes Confuser': ['td'],
+  'Lucid Deepwatcher': ['paint'], 'Lucid Firewatcher': ['neut'], 'Lucid Warden': ['web'], 'Lucifer Cynabal': ['web', 'neut'],
+  'Anchoring Damavik': ['scram'], 'Blinding Leshak': ['damp', 'rep'], 'Starving Vedmak': ['neut'], 'Benthic Abyssal Overmind': ['web'],
+};
+const THREAT_ORDER: ThreatKind[] = ['scram', 'web', 'neut', 'ecm', 'damp', 'td', 'paint', 'rep', 'dps'];
+const rand2 = rng(7); // отдельный генератор — история забегов не меняется
+
+/** Угрозы комнаты как в ядре: журнал (нейт, скрам, урон) + справочник (чего журнал не показал). */
+function mockThreats(en: Enemy[], withRef: boolean): RoomThreat[] {
+  const out: RoomThreat[] = [];
+  const neut = en.filter((e) => e.neut_gj).sort((a, b) => b.neut_gj! - a.neut_gj!);
+  if (neut.length) out.push({ kind: 'neut', source: 'log', mobs: neut.map((e) => ({ name: e.name, amount: e.neut_gj })) });
+  const scr = en.filter((e) => e.scrams).sort((a, b) => b.scrams! - a.scrams!);
+  if (scr.length) out.push({ kind: 'scram', source: 'log', mobs: scr.map((e) => ({ name: e.name, amount: e.scrams })) });
+  if (withRef) {
+    for (const k of THREAT_ORDER) {
+      const logged = out.filter((t) => t.kind === k).flatMap((t) => t.mobs.map((m) => m.name));
+      const mobs = en.filter((e) => (NPC_REF[e.name] ?? []).includes(k) && !logged.includes(e.name)).map((e) => ({ name: e.name }));
+      if (mobs.length) out.push({ kind: k, source: 'ref', mobs });
+    }
+  }
+  const dps = en.filter((e) => e.dmg_in).sort((a, b) => b.dmg_in! - a.dmg_in!).slice(0, 2);
+  if (dps.length) out.push({ kind: 'dps', source: 'log', mobs: dps.map((e) => ({ name: e.name, amount: e.dmg_in })) });
+  return out.sort((a, b) => THREAT_ORDER.indexOf(a.kind) - THREAT_ORDER.indexOf(b.kind) || (a.source === 'log' ? -1 : 1));
+}
+
+const enemyList = (spawn: string) =>
+  spawn.split('+').flatMap((sp) => (SPAWN_ENEMIES[sp] ?? []).flatMap((e) => Array(e.n).fill(e.name) as string[]));
+
+const ROOM_WEIGHTS: [string, number][][] = [
+  [['Ephialtes', 3], ['Lucid', 3], ['Lucifer', 2], ['Kikimora', 2], ['Damavik', 2], ['Tessella', 1]],
+  [['Ephialtes', 3], ['Lucid', 3], ['Lucifer', 2], ['Kikimora', 2], ['Damavik', 2], ['Tessella', 1.2]],
+  [['Tessella', 4], ['Ephialtes', 1], ['Lucid', 1], ['Lucifer', 1], ['Kikimora', 1], ['Damavik', 1]],
+];
+
+// ── история: ~35 забегов за 26.11–04.12.2026 ─────────────────────────────
+const pad = (n: number) => String(n).padStart(2, '0');
+function isoLocal(d: Date) {
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+const addS = (iso: string, s: number) => isoLocal(new Date(new Date(iso).getTime() + s * 1000));
+
+const BASE_NOW = '2026-12-04T21:47:30';
+
+type Draft = { char: typeof MAIN; start: string; kind: 'completed' | 'single_room' | 'unclear'; weather: [string, number]; rooms: { spawn: string; d: number }[]; fixed?: boolean };
+
+function buildHistory(): RunSummary[] {
+  const perDay: [string, number, number][] = [
+    ['2026-11-26', 4, 19], ['2026-11-27', 3, 20], ['2026-11-28', 6, 15], ['2026-11-29', 5, 14],
+    ['2026-11-30', 2, 21], ['2026-12-01', 4, 19], ['2026-12-02', 3, 20], ['2026-12-03', 4, 19], ['2026-12-04', 7, 17],
+  ];
+  const drafts: Draft[] = [];
+  let singleLeft = 4;
+  let k = 0;
+  for (const [day, n, hour] of perDay) {
+    let t = new Date(`${day}T${pad(hour)}:${pad(Math.floor(rand() * 40))}:${pad(Math.floor(rand() * 60))}`);
+    for (let i = 0; i < n; i++, k++) {
+      const char = k % 9 === 4 ? ALT : MAIN;
+      const weather: [string, number] = k % 11 === 7 ? ['Dark', 2] : ['Electrical', rand() < 0.55 ? 3 : 2];
+      let kind: Draft['kind'] = 'completed';
+      if (singleLeft > 0 && (k === 3 || k === 12 || k === 21 || k === 30)) { kind = 'single_room'; singleLeft--; }
+      if (k === 17) kind = 'unclear';
+      const rooms: Draft['rooms'] = [];
+      if (kind === 'single_room') {
+        rooms.push({ spawn: rand() < 0.5 ? 'Leshak' : 'Leshak+Tessella', d: Math.round(270 + rand() * 310) });
+      } else {
+        for (let r = 0; r < 3; r++) {
+          const sp = pick(ROOM_WEIGHTS[r]);
+          rooms.push({ spawn: sp, d: Math.max(95, Math.round(SPAWN_AVG[sp] * (1 + 0.28 * gauss()))) });
+        }
+        if (kind === 'unclear') rooms.pop();
+      }
+      const d: Draft = { char, start: isoLocal(t), kind, weather, rooms };
+      if (k === 22) { // лучший забег 6:14
+        d.rooms = [{ spawn: 'Ephialtes', d: 112 }, { spawn: 'Lucid', d: 108 }, { spawn: 'Damavik', d: 140 }];
+        d.kind = 'completed'; d.fixed = true; d.char = MAIN;
+      }
+      drafts.push(d);
+      const dur = d.rooms.reduce((a, r) => a + r.d, 0) + TRANSIT_S * (d.rooms.length - 1);
+      t = new Date(t.getTime() + (dur + 240 + rand() * 600) * 1000);
+    }
+  }
+
+  // калибровка комнат пройденных забегов под реальные средние 3:38 / 3:24 / 5:00
+  const target = [218, 204, 300];
+  const comp = drafts.filter((d) => d.kind === 'completed');
+  for (let r = 0; r < 3; r++) {
+    const fixedSum = comp.filter((d) => d.fixed).reduce((a, d) => a + d.rooms[r].d, 0);
+    const free = comp.filter((d) => !d.fixed);
+    const freeSum = free.reduce((a, d) => a + d.rooms[r].d, 0);
+    const f = (target[r] * comp.length - fixedSum) / freeSum;
+    free.forEach((d) => (d.rooms[r].d = Math.round(d.rooms[r].d * f)));
+  }
+
+  return drafts.map((d) => {
+    let cursor = d.start;
+    const rooms: RoomSummary[] = d.rooms.map((r, i) => {
+      const dmgOut = Math.round(r.d * (420 + rand() * 160));
+      const room: RoomSummary = {
+        idx: i + 1, started_at: cursor, duration_s: r.d, spawn: r.spawn, enemies: enemyList(r.spawn),
+        dmg_out: dmgOut, dmg_in: Math.round(dmgOut * (0.06 + rand() * 0.1)),
+        enemy_stats: r.spawn.split('+').flatMap((sp) => (SPAWN_ENEMIES[sp] ?? []).map((e): Enemy => {
+          const hits_out = Math.round(r.d / 6 * e.n * (0.6 + rand() * 0.8));
+          const hits_in = Math.round(r.d / 14 * e.n * (0.4 + rand()));
+          const ab = NPC_REF[e.name] ?? [];
+          return {
+            name: e.name, family: e.family, hits_out, hits_in, abilities: ab,
+            dmg_out: Math.round(hits_out * (900 + rand2() * 500)), dmg_in: Math.round(hits_in * (60 + rand2() * 140)),
+            neut_gj: ab.includes('neut') ? Math.round(e.n * r.d * (2 + rand2() * 4)) : 0,
+            scrams: ab.includes('scram') && rand2() < 0.8 ? Math.round(2 + rand2() * 6) : 0,
+          };
+        })).sort((a, b) => b.hits_out + b.hits_in - a.hits_out - a.hits_in),
+      };
+      room.threats = mockThreats(room.enemy_stats!, false);
+      cursor = addS(cursor, r.d + TRANSIT_S);
+      return room;
+    });
+    const duration = rooms.reduce((a, r) => a + r.duration_s, 0) + TRANSIT_S * (rooms.length - 1);
+    return {
+      id: uuid(), char_id: d.char.id, char_name: d.char.name, started_at: d.start, ended_at: addS(d.start, duration),
+      duration_s: duration, status: d.kind, weather: d.weather[0], weather_level: d.weather[1], rooms,
+      dmg_out: rooms.reduce((a, r) => a + r.dmg_out, 0), dmg_in: rooms.reduce((a, r) => a + r.dmg_in, 0), loot_isk: null, ship_type_id: null, ship_name: null,
+      tier: null, tier_source: null, filament: null, filament_candidates: [],
+    } satisfies RunSummary;
+  }).sort((a, b) => b.started_at.localeCompare(a.started_at));
+}
+
+export const HISTORY = buildHistory();
+const ESI_FROM_TIERS = '2026-11-28';
+
+// ── тиры: 26–28.11 — T3, 29.11–01.12 — T4, со 2.12 — T5 Electrical ──────
+function setTier(r: RunSummary, tier: number | null, src: TierSource | null) {
+  r.tier = tier;
+  r.tier_source = tier == null ? null : src;
+  r.filament = tier != null && (src === 'manual' || src === 'esi') ? filamentLabel(tier, r.weather) : null;
+}
+[...HISTORY].reverse().forEach((r, i) => {
+  const d = r.started_at.slice(0, 10);
+  const tier = d < '2026-11-29' ? 3 : d < '2026-12-02' ? 4 : 5;
+  const hasOvermind = r.rooms.some((x) => x.spawn.includes('Tessella'));
+  const src: TierSource | null = d >= '2026-12-03' ? 'manual' : d >= ESI_FROM_TIERS ? 'esi' : hasOvermind ? 'overmind' : null;
+  setTier(r, src ? tier : null, src);
+  if (i === 14) { setTier(r, null, null); r.filament_candidates = ['Raging Electrical', 'Raging Dark']; }
+});
+
+
+// ── ESI: корабли и учёт лута ───────────────────────────────────────────
+// Сценарий как у пользователя: ESI подключён вечером 04.12 (между забегами). До этого — только история
+// кошелька: 26–29.11 куплены филаменты (29.11 — 34 Chaotic Electrical на 843 млн), продажи лута по дням
+// (03.12 — Triglavian Survey Database на 725 млн), на складе в момент подключения ~809 млн лута.
+// «Деньги» показывают минусы 26–29.11 и плюс 03.12; «Заработано» — оценку по времени в абиссе.
+const SHIP_FROM = '2026-11-28';
+const lrand = rng(4242);
+const SHIPS: Record<number, [number, string][]> = {
+  [MAIN.id]: [[17715, 'Gila'], [17715, 'Gila'], [17715, 'Gila'], [17843, 'Vexor Navy Issue']],
+  [ALT.id]: [[12005, 'Ishtar']],
+};
+
+type LootDef = { type_id: number; name: string; unit: number; qty: [number, number]; p: number };
+const LOOT: LootDef[] = [
+  { type_id: 48121, name: 'Triglavian Survey Database', unit: 100_000, qty: [40, 95], p: 1 },
+  { type_id: 52306, name: 'Zero-Point Condensate', unit: 48_000, qty: [20, 70], p: 0.7 },
+  { type_id: 47975, name: 'Crystalline Isogen-10', unit: 265_000, qty: [2, 9], p: 0.55 },
+  { type_id: 47410, name: 'Gravid 10MN Afterburner Mutaplasmid', unit: 3_400_000, qty: [1, 1], p: 0.22 },
+  { type_id: 47702, name: 'Unstable Stasis Webifier Mutaplasmid', unit: 9_800_000, qty: [1, 1], p: 0.1 },
+  { type_id: 47839, name: 'Decayed Heavy Energy Neutralizer Mutaplasmid', unit: 1_350_000, qty: [1, 1], p: 0.3 },
+];
+type FilDef = { type_id: number; name: string; label: string; tier: number; unit: number };
+const FIL: Record<string, FilDef> = {
+  fierce: { type_id: 47766, name: 'Fierce Electrical Filament', label: 'Fierce Electrical', tier: 3, unit: 2_100_000 },
+  raging: { type_id: 47900, name: 'Raging Electrical Filament', label: 'Raging Electrical', tier: 4, unit: 6_200_000 },
+  chaotic: { type_id: 56133, name: 'Chaotic Electrical Filament', label: 'Chaotic Electrical', tier: 5, unit: 24_800_000 },
+};
+
+const RUN_LOOT = new Map<string, RunLoot>();
+/** Забег «в группе с другим игроком» (доля 1/3) и группа своих окон — для ?ask=. */
+let PARTY_RUN = '';
+let GROUP_RUNS: string[] = [];
+
+/** Событие учёта: history — сделка до подключения, exact — точный учёт по снимкам. */
+type Ev = { char_id: number; day: string; source: 'history' | 'exact'; kind: 'loot' | 'burn' | 'mutated'; sold: boolean; type_id: number; name: string; qty: number; isk: number };
+
+// точка отсчёта основного персонажа — перед третьим забегом 04.12; Alt — 30.11
+const DAY4 = HISTORY.filter((r) => r.char_id === MAIN.id && r.started_at.startsWith('2026-12-04')).map((r) => r.started_at).sort();
+const BASELINE_AT = addS(DAY4[Math.min(2, DAY4.length - 1)], -60);
+const ALT_BASELINE = '2026-11-30T19:02:00';
+const baselineOf = (charId: number) => (charId === MAIN.id ? BASELINE_AT : ALT_BASELINE);
+
+const EVENTS: Ev[] = [];
+const BUYS: { char_id: number; day: string; f: FilDef; qty: number }[] = [
+  { char_id: MAIN.id, day: '2026-11-26', f: FIL.fierce, qty: 25 },
+  { char_id: MAIN.id, day: '2026-11-28', f: FIL.raging, qty: 30 },
+  { char_id: MAIN.id, day: '2026-11-29', f: FIL.chaotic, qty: 34 },
+];
+// на складе в момент подключения: Chaotic 6, Raging 2 → остальное сожжено
+const BASE_FILS: Record<number, number> = { [FIL.chaotic.type_id]: 6, [FIL.raging.type_id]: 2 };
+{
+  const keep = { ...BASE_FILS };
+  for (const b of [...BUYS].reverse()) { // склад «закрывает» самые свежие покупки (как в ядре)
+    const k = Math.min(b.qty, keep[b.f.type_id] ?? 0);
+    keep[b.f.type_id] = (keep[b.f.type_id] ?? 0) - k;
+    if (b.qty > k) EVENTS.push({ char_id: b.char_id, day: b.day, source: 'history', kind: 'burn', sold: false, type_id: b.f.type_id, name: b.f.name, qty: b.qty - k, isk: (b.qty - k) * b.f.unit });
+  }
+}
+const SALES: [string, number, number][] = [ // день, type_id, кол-во — по цене продажи (+4% к buy Jita)
+  ['2026-11-27', 47975, 65], ['2026-11-30', 47410, 16], ['2026-12-01', 52306, 2300], ['2026-12-01', 47702, 3], ['2026-12-03', 48121, 6970],
+];
+for (const [day, t, qty] of SALES) {
+  const d = LOOT.find((x) => x.type_id === t)!;
+  EVENTS.push({ char_id: MAIN.id, day, source: 'history', kind: 'loot', sold: true, type_id: t, name: d.name, qty, isk: Math.round(qty * d.unit * 1.04) });
+}
+const BASE_STOCK: Stock['items'] = [
+  { type_id: 48121, name: 'Triglavian Survey Database', qty: 4200, isk: 4200 * 100_000 },
+  { type_id: 47975, name: 'Crystalline Isogen-10', qty: 600, isk: 600 * 265_000 },
+  { type_id: 52306, name: 'Zero-Point Condensate', qty: 2500, isk: 2500 * 48_000 },
+  { type_id: 47410, name: 'Gravid 10MN Afterburner Mutaplasmid', qty: 20, isk: 20 * 3_400_000 },
+  { type_id: 47702, name: 'Unstable Stasis Webifier Mutaplasmid', qty: 4, isk: 4 * 9_800_000 },
+  { type_id: 47839, name: 'Decayed Heavy Energy Neutralizer Mutaplasmid', qty: 2, isk: 2 * 1_350_000 },
+];
+const BASE_STOCK_ISK = BASE_STOCK.reduce((a, i) => a + (i.isk ?? 0), 0);
+
+const LAST_MAIN = HISTORY.find((r) => r.char_id === MAIN.id);
+// после подключения — точный учёт по забегам: выпало по Jita, сожжён один филамент тира забега
+for (const r of [...HISTORY].reverse()) {
+  if (r.started_at.slice(0, 10) >= SHIP_FROM) {
+    const ships = SHIPS[r.char_id];
+    let [sid, sname] = ships[Math.floor(lrand() * ships.length)];
+    if (r === LAST_MAIN) [sid, sname] = [17715, 'Gila']; // последний забег основного — на Gila (чек-лист «Сейчас»)
+    r.ship_type_id = sid;
+    r.ship_name = sname;
+  }
+  if (r.started_at < baselineOf(r.char_id)) continue;
+  const day = r.started_at.slice(0, 10);
+  const f = r.tier === 5 ? FIL.chaotic : r.tier === 3 ? FIL.fierce : FIL.raging;
+  const mult = r.tier === 5 ? 5 : 2;
+  EVENTS.push({ char_id: r.char_id, day, source: 'exact', kind: 'burn', sold: false, type_id: f.type_id, name: f.name, qty: 1, isk: f.unit });
+  const loot: RunLoot = { isk_loot: 0, isk_burned: f.unit, isk_net: 0, items: [], burned: [{ name: f.label, qty: 1, isk: f.unit }], attribution: 'exact', mutated: 0, runs_in_window: 1 };
+  RUN_LOOT.set(r.id, loot);
+  if (r.status === 'unclear') continue;
+  for (const d of LOOT) {
+    if (lrand() > d.p) continue;
+    const qty = (d.qty[0] + Math.floor(lrand() * (d.qty[1] - d.qty[0] + 1))) * (d.unit > 1e6 ? 1 : mult);
+    EVENTS.push({ char_id: r.char_id, day, source: 'exact', kind: 'loot', sold: false, type_id: d.type_id, name: d.name, qty, isk: qty * d.unit });
+    loot.items.push({ type_id: d.type_id, name: d.name, qty, isk: qty * d.unit });
+  }
+  if (EVENTS.length % 9 === 4) { EVENTS.push({ char_id: r.char_id, day, source: 'exact', kind: 'mutated', sold: false, type_id: 49738, name: 'Abyssal Stasis Webifier', qty: 1, isk: 0 }); loot.mutated = 1; }
+}
+
+// лут по забегам: последний забег основного персонажа — точно по копиям трюма; два перед ним — окно ESI на двоих (split);
+// последний забег Alt — после последнего снимка (ждём синхронизацию); остальные — единственный в окне (exact)
+{
+  const fin = (l: RunLoot) => {
+    l.isk_loot = l.items.reduce((a, i) => a + (i.isk ?? 0), 0);
+    l.isk_burned = l.burned.reduce((a, b) => a + b.isk, 0);
+    l.isk_net = l.isk_loot - l.isk_burned;
+    l.items.sort((a, b) => (b.isk ?? 0) - (a.isk ?? 0));
+  };
+  const rv = HISTORY.filter((r) => r.char_id === MAIN.id && RUN_LOOT.has(r.id));
+  const clip = RUN_LOOT.get(rv[0]?.id);
+  if (clip) { clip.attribution = 'clipboard'; clip.copy_before = addS(rv[0].started_at, -95); clip.copy_after = addS(rv[0].ended_at!, 70); }
+  const [a, b] = [rv[1], rv[2]];
+  if (a && b) {
+    const la = RUN_LOOT.get(a.id)!, lb = RUN_LOOT.get(b.id)!;
+    const pool = new Map<number, { name: string; qty: number; isk: number }>();
+    [...la.items, ...lb.items].forEach((i) => { const x = pool.get(i.type_id) ?? { name: i.name, qty: 0, isk: 0 }; x.qty += i.qty; x.isk += i.isk ?? 0; pool.set(i.type_id, x); });
+    const tot = a.duration_s + b.duration_s;
+    for (const [r, l] of [[a, la], [b, lb]] as const) {
+      const w = r.duration_s / tot;
+      l.items = [...pool.entries()].map(([type_id, x]) => ({ type_id, name: x.name, qty: x.qty * w, isk: x.isk * w }));
+      l.attribution = 'split'; l.runs_in_window = 2;
+    }
+    la.copy_after = addS(a.ended_at!, 50);
+  }
+  const alt = HISTORY.find((r) => r.char_id === ALT.id && RUN_LOOT.has(r.id));
+  if (alt) RUN_LOOT.set(alt.id, { isk_loot: 0, isk_burned: 0, isk_net: 0, items: [], burned: [], attribution: 'pending', mutated: 0, runs_in_window: 1 });
+  const late = rv[3] && RUN_LOOT.get(rv[3].id);
+  if (late) late.late = true;
+  RUN_LOOT.forEach(fin);
+  HISTORY.forEach((r) => { r.loot = RUN_LOOT.get(r.id) ?? null; });
+  // в забеге был ещё один игрок (ремонтировал нас) — делили на троих: доля 1/3
+  const pr = rv.find((r, i) => i >= 3 && r.loot?.attribution === 'exact' && r.status === 'completed');
+  if (pr) {
+    pr.party = { others: ['Other Pilot'], sources: ['rep'], size: 3 };
+    PARTY_RUN = pr.id;
+    applyShare(pr);
+  }
+  // два своих окна в одном абиссе: копия забега основного персонажа для Alt (+25 с), лут общий — делить на двоих
+  const gr = rv.find((r) => r !== pr && (r.loot?.attribution === 'exact' || r.loot?.attribution === 'split') && r.status === 'completed');
+  if (gr) {
+    const alt: RunSummary = {
+      ...gr, id: uuid(), char_id: ALT.id, char_name: ALT.name, started_at: addS(gr.started_at, 25), ended_at: addS(gr.ended_at!, 12),
+      duration_s: gr.duration_s - 13, ship_type_id: 12005, ship_name: 'Ishtar', fit_hash: null, fit_stale: true,
+      loot: { ...gr.loot!, items: gr.loot!.items.map((i) => ({ ...i, qty: Math.round(i.qty * 0.7), isk: (i.isk ?? 0) * 0.7 })), burned: [], isk_burned: 0, attribution: 'clipboard', copy_before: addS(gr.started_at, -60), copy_after: addS(gr.ended_at!, 90) },
+    };
+    fin(alt.loot!);
+    for (const r of [gr, alt]) { r.group_id = gr.id; r.group_split = 'split'; r.entry_system = 'Jita'; }
+    HISTORY.push(alt);
+    HISTORY.sort((a, b) => b.started_at.localeCompare(a.started_at));
+    GROUP_RUNS = [gr.id, alt.id];
+    applyGroup(gr.id);
+  }
+}
+
+/** Как `attach_share` в ядре: «ваша доля» с учётом ответа «сколько делили» и общего лута группы. */
+function groupMembers(gid: string) { return HISTORY.filter((r) => r.group_id === gid).sort((a, b) => a.started_at.localeCompare(b.started_at)); }
+function applyShare(r: RunSummary) {
+  const l = r.loot;
+  if (!l) return;
+  const members = r.group_id ? groupMembers(r.group_id) : [];
+  const k = Math.max(1, members.length);
+  const n = r.party?.size && r.party.size > k ? r.party.size : null;
+  const split = k > 1 && r.group_split === 'split';
+  const gnet = members.reduce((a, m) => a + (m.loot?.isk_net ?? 0), 0);
+  if (!split && !n) { l.isk_mine = null; l.share = null; l.share_label = null; return; }
+  const share = n ? k / n : 1;
+  l.isk_mine = (split ? gnet / k : l.isk_net) * share;
+  l.share = share < 1 ? share : null;
+  l.share_label = n ? (k === 1 ? `1/${n}` : `${k}/${n}`) : `1/${k} общего лута группы`;
+}
+function applyGroup(gid: string) {
+  const ms = groupMembers(gid);
+  const start = ms[0].started_at;
+  const end = ms.map((m) => m.ended_at!).sort().pop()!;
+  const g = { id: gid, run_ids: ms.map((m) => m.id), chars: ms.map((m) => m.char_name), started_at: start,
+    duration_s: Math.round((new Date(end).getTime() - new Date(start).getTime()) / 1000), split: ms[0].group_split ?? null,
+    isk_net: ms.reduce((a, m) => a + (m.loot?.isk_net ?? 0), 0) };
+  ms.forEach((m) => { m.group = g; applyShare(m); });
+}
+
+// склад сейчас = при подключении + выпавшее после; филаменты — остаток
+const STOCK: Stock = (() => {
+  const items = new Map(BASE_STOCK.map((i) => [i.type_id, { ...i }]));
+  EVENTS.filter((e) => e.source === 'exact' && e.kind === 'loot').forEach((e) => {
+    const x = items.get(e.type_id) ?? { type_id: e.type_id, name: e.name, qty: 0, isk: 0 };
+    x.qty += e.qty; x.isk = (x.isk ?? 0) + e.isk;
+    items.set(e.type_id, x);
+  });
+  const burnedAfter = (t: number) => EVENTS.filter((e) => e.source === 'exact' && e.kind === 'burn' && e.type_id === t).reduce((a, e) => a + e.qty, 0);
+  const list = [...items.values()].sort((a, b) => (b.isk ?? 0) - (a.isk ?? 0));
+  return {
+    at: addS(BASE_NOW, -30 * 60), isk: list.reduce((a, i) => a + (i.isk ?? 0), 0), mutated: 2, unpriced: 0, items: list,
+    filaments: [
+      { type_id: FIL.chaotic.type_id, label: FIL.chaotic.label, tier: 5, weather: 'Electrical', qty: Math.max(0, BASE_FILS[FIL.chaotic.type_id] + 10 - burnedAfter(FIL.chaotic.type_id)) },
+      { type_id: FIL.raging.type_id, label: FIL.raging.label, tier: 4, weather: 'Electrical', qty: BASE_FILS[FIL.raging.type_id] },
+      { type_id: 47888, label: 'Calm Electrical', tier: 1, weather: 'Electrical', qty: 6 },
+    ],
+  };
+})();
+// после подключения докуплено 10 Chaotic
+BUYS.push({ char_id: MAIN.id, day: '2026-12-04', f: FIL.chaotic, qty: 10 });
+
+const HIST_FROM = '2026-11-26';
+const HISTORY_INFO: HistoryInfo = { baseline_at: BASELINE_AT, deals: 214, events: EVENTS.filter((e) => e.source === 'history').length, days: 9, from: '2026-11-26T12:40:00', stock_isk: BASE_STOCK_ISK, stock_items: BASE_STOCK };
+const ALT_INFO: HistoryInfo = { baseline_at: ALT_BASELINE, deals: 0, events: 0, days: 0, from: null, stock_isk: 0, stock_items: [] };
+
+const zeroBd = (): ProfitBreakdown => ({ sold: 0, stock: 0, dropped: 0, burned: 0 });
+type ItemAcc = { kind: ProfitItem['kind']; type_id: number; name: string; parts: Map<ProfitSource, [number, number]> };
+function addItem(m: Map<string, ItemAcc>, kind: ProfitItem['kind'], type_id: number, name: string, src: ProfitSource, qty: number, isk: number) {
+  const k = `${kind}|${type_id}`;
+  const it = m.get(k) ?? { kind, type_id, name, parts: new Map() };
+  const p = it.parts.get(src) ?? [0, 0];
+  it.parts.set(src, [p[0] + qty, p[1] + isk]);
+  m.set(k, it);
+}
+function itemsOut(m: Map<string, ItemAcc>): ProfitItem[] {
+  return [...m.values()].map((it) => {
+    const parts = [...it.parts.entries()].map(([source, [q, isk]]) => ({ source, qty: Math.round(q), isk })).filter((p) => p.qty || p.isk).sort((a, b) => (b.isk ?? 0) - (a.isk ?? 0));
+    return {
+      type_id: it.type_id, name: it.name, kind: it.kind, qty: parts.reduce((a, p) => a + p.qty, 0), isk: it.kind === 'mutated' ? null : parts.reduce((a, p) => a + (p.isk ?? 0), 0),
+      source: parts.length === 1 ? parts[0].source : 'mixed' as const, parts,
+    };
+  }).filter((i) => i.parts.length).sort((a, b) => (b.isk ?? 0) - (a.isk ?? 0));
+}
+
+/** Как `report.rs`: «Заработано» (оценка до подключения по времени в абиссе + точный учёт) или «Деньги». */
+function mockProfit(days?: number, charId?: number, mode: ProfitMode = 'earned', tier?: number): ProfitReport {
+  const from = days ? new Date(new Date(BASE_NOW).getTime() - days * 86400_000).toISOString().slice(0, 10) : null;
+  const inRange = (d: string) => !from || d > from;
+  const earned = mode === 'earned';
+  const chars = charId == null ? [MAIN.id, ALT.id] : [charId];
+  const runs = HISTORY.filter((r) => chars.includes(r.char_id));
+  type Acc = { exIn: number; exOut: number; esIn: number; esOut: number; hasExact: boolean; bd: ProfitBreakdown; runs: number; time: number; tRuns: number; tTime: number; mutated: number };
+  const dm = new Map<string, Acc>();
+  const day = (d: string) => { let a = dm.get(d); if (!a) { a = { exIn: 0, exOut: 0, esIn: 0, esOut: 0, hasExact: false, bd: zeroBd(), runs: 0, time: 0, tRuns: 0, tTime: 0, mutated: 0 }; dm.set(d, a); } return a; };
+  const items = new Map<string, ItemAcc>();
+  for (const e of EVENTS.filter((x) => chars.includes(x.char_id))) {
+    const hist = e.source === 'history';
+    if (hist && earned) continue;
+    const a = day(e.day);
+    if (e.kind === 'burn') { if (hist) a.esOut += e.isk; else a.exOut += e.isk; a.bd.burned += e.isk; }
+    else if (e.kind === 'mutated') a.mutated += e.qty;
+    else { if (hist) a.esIn += e.isk; else a.exIn += e.isk; if (e.sold) a.bd.sold += e.isk; else a.bd.dropped += e.isk; }
+    if (!hist && e.kind !== 'mutated') a.hasExact = true;
+    if (inRange(e.day)) addItem(items, e.kind, e.type_id, e.name, e.source, e.qty, e.isk);
+  }
+  if (earned && chars.includes(MAIN.id)) {
+    const hist = EVENTS.filter((e) => e.char_id === MAIN.id && e.source === 'history');
+    const sold = hist.filter((e) => e.kind === 'loot').reduce((a, e) => a + e.isk, 0);
+    const burn = hist.filter((e) => e.kind === 'burn').reduce((a, e) => a + e.isk, 0);
+    const time = new Map<string, number>();
+    HISTORY.filter((r) => r.char_id === MAIN.id && r.started_at < BASELINE_AT && r.started_at.slice(0, 10) >= HIST_FROM)
+      .forEach((r) => time.set(r.started_at.slice(0, 10), (time.get(r.started_at.slice(0, 10)) ?? 0) + r.duration_s));
+    const total = [...time.values()].reduce((a, b) => a + b, 0);
+    let frac = 0;
+    time.forEach((s, d) => {
+      const w = s / total, a = day(d);
+      a.esIn += (sold + BASE_STOCK_ISK) * w; a.esOut += burn * w;
+      a.bd.sold += sold * w; a.bd.stock += BASE_STOCK_ISK * w; a.bd.burned += burn * w;
+      if (inRange(d)) frac += w;
+    });
+    if (frac > 0) {
+      hist.forEach((e) => addItem(items, e.kind, e.type_id, e.name, 'history', e.qty * frac, e.isk * frac));
+      BASE_STOCK.forEach((i) => addItem(items, 'loot', i.type_id, i.name, 'stock', i.qty * frac, (i.isk ?? 0) * frac));
+    }
+  }
+  runs.forEach((r) => {
+    const a = day(r.started_at.slice(0, 10));
+    a.runs++; a.time += r.duration_s;
+    if (tier != null && r.tier === tier) { a.tRuns++; a.tTime += r.duration_s; }
+  });
+  const tot = { exIn: 0, exOut: 0, esIn: 0, esOut: 0, time: 0, mutated: 0, bd: zeroBd() };
+  const outDays: ProfitDay[] = [];
+  [...dm.entries()].sort(([x], [y]) => x.localeCompare(y)).forEach(([date, a]) => {
+    if (!inRange(date) || date < HIST_FROM) return;
+    let k = 1, nRuns = a.runs, t = a.time;
+    if (tier != null) {
+      if (!a.tRuns) return;
+      k = a.time ? a.tTime / a.time : 0; nRuns = a.tRuns; t = a.tTime;
+    }
+    const bd: ProfitBreakdown = { sold: a.bd.sold * k, stock: a.bd.stock * k, dropped: a.bd.dropped * k, burned: a.bd.burned * k };
+    const exIn = a.exIn * k, exOut = a.exOut * k, esIn = a.esIn * k, esOut = a.esOut * k;
+    tot.exIn += exIn; tot.exOut += exOut; tot.esIn += esIn; tot.esOut += esOut; tot.time += t; tot.mutated += a.mutated;
+    (Object.keys(bd) as (keyof ProfitBreakdown)[]).forEach((x) => (tot.bd[x] = (tot.bd[x] ?? 0) + (bd[x] ?? 0)));
+    const isk_in = exIn + esIn, isk_out = exOut + esOut, net = isk_in - isk_out, turn = isk_in + isk_out, est = esIn + esOut;
+    outDays.push({
+      date, isk_in, isk_out, isk_net: net, runs: nRuns, run_time_s: t, isk_per_hour: t ? (net * 3600) / t : null, mutated: a.mutated, items: [],
+      history_share: turn ? Math.min(1, est / turn) : 0,
+      source: est <= 0 ? 'exact' : !a.hasExact && est >= turn - 0.5 ? (earned ? 'estimate' : 'history') : 'mixed', breakdown: bd,
+    });
+  });
+  const its = itemsOut(items);
+  const fil = new Map<number, FilamentRow>();
+  const row = (f: FilDef): FilamentRow => fil.get(f.type_id) ?? { type_id: f.type_id, label: f.label, tier: f.tier, weather: 'Electrical', bought_qty: 0, bought_isk: 0, burned_qty: 0, burned_isk: 0, left_qty: 0, spare_qty: 0, spare_isk: 0 };
+  BUYS.filter((b) => chars.includes(b.char_id) && inRange(b.day)).forEach((b) => { const r = row(b.f); r.bought_qty += b.qty; r.bought_isk += b.qty * b.f.unit; fil.set(b.f.type_id, r); });
+  its.filter((i) => i.kind === 'burn').forEach((i) => { const f = Object.values(FIL).find((x) => x.type_id === i.type_id)!; const r = row(f); r.burned_qty += i.qty; r.burned_isk += i.isk ?? 0; fil.set(f.type_id, r); });
+  const filaments = [...fil.values()].map((r) => {
+    r.left_qty = STOCK.filaments.find((f) => f.type_id === r.type_id)?.qty ?? 0;
+    if (r.bought_qty > r.burned_qty) { r.spare_qty = r.bought_qty - r.burned_qty; r.spare_isk = (r.bought_isk / r.bought_qty) * r.spare_qty; }
+    return r;
+  }).sort((a, b) => (b.tier ?? -1) - (a.tier ?? -1));
+  const isk_in = tot.exIn + tot.esIn, isk_out = tot.exOut + tot.esOut, net = isk_in - isk_out;
+  return {
+    has_data: true, isk_in, isk_out, isk_net: net, run_time_s: tot.time, isk_per_hour: tot.time ? (net * 3600) / tot.time : null,
+    mutated: tot.mutated, unpriced: 0, days: outDays, items: its,
+    exact: { isk_in: tot.exIn, isk_out: tot.exOut, isk_net: tot.exIn - tot.exOut },
+    history: { isk_in: tot.esIn, isk_out: tot.esOut, isk_net: tot.esIn - tot.esOut },
+    stock: charId === ALT.id ? null : STOCK, stock_baseline: charId === ALT.id ? 0 : BASE_STOCK_ISK, baseline_at: charId === ALT.id ? ALT_BASELINE : BASELINE_AT,
+    mode, breakdown: tot.bd, filaments, tier: tier ?? null,
+  };
+}
+
+/** «Заработано» по дням (все персонажи) — для статистики: доля забега по времени в абиссе. */
+const EARNED_DAY = new Map(mockProfit().days.map((d) => [d.date, d.isk_net]));
+const DAY_TIME = HISTORY.reduce((m, r) => m.set(r.started_at.slice(0, 10), (m.get(r.started_at.slice(0, 10)) ?? 0) + r.duration_s), new Map<string, number>());
+const runShare = (r: RunSummary) => {
+  const d = r.started_at.slice(0, 10), net = EARNED_DAY.get(d), t = DAY_TIME.get(d);
+  return net == null || !t ? null : (net * r.duration_s) / t;
+};
+function profitOf(rs: RunSummary[]) {
+  const shares = rs.map(runShare);
+  const known = rs.filter((_, i) => shares[i] != null);
+  const net = shares.reduce<number>((a, x) => a + (x ?? 0), 0);
+  const time = known.reduce((a, r) => a + r.duration_s, 0);
+  return { isk_net: known.length ? net : null, isk_per_hour: time ? (net * 3600) / time : null };
+}
+
+const FITS: Fitting[] = [
+  {
+    fitting_id: 1, name: 'Abyss T4 Electrical', description: 'Gila, кинетика, 2 вебки', ship_type_id: 17715, ship_name: 'Gila',
+    items: [
+      ['Rapid Light Missile Launcher II', 'HiSlot', 2], ['Drone Link Augmentor II', 'HiSlot', 1],
+      ['Large Shield Extender II', 'MedSlot', 2], ['Multispectrum Shield Hardener II', 'MedSlot', 2], ['Abyssal Stasis Webifier', 'MedSlot', 1],
+      ['Drone Damage Amplifier II', 'LoSlot', 3], ['Medium Core Defense Field Extender II', 'RigSlot', 3],
+      ['Vespa II', 'DroneBay', 2], ['Agitated Electrical Filament', 'Cargo', 5],
+    ].flatMap(([name, slot, n], i) => Array.from({ length: name === 'Vespa II' || name === 'Agitated Electrical Filament' ? 1 : Number(n) }, (_, k) => ({
+      type_id: 1000 + i, name: String(name), flag: slot === 'DroneBay' || slot === 'Cargo' ? String(slot) : `${slot}${k}`,
+      quantity: name === 'Vespa II' || name === 'Agitated Electrical Filament' ? Number(n) : 1,
+    }))),
+  },
+  {
+    fitting_id: 2, name: 'VNI T3 Dark', description: '', ship_type_id: 17843, ship_name: 'Vexor Navy Issue',
+    items: [
+      { type_id: 2001, name: 'Drone Link Augmentor II', flag: 'HiSlot0', quantity: 1 },
+      { type_id: 2002, name: '50MN Microwarpdrive II', flag: 'MedSlot0', quantity: 1 },
+      { type_id: 2003, name: 'Medium Armor Repairer II', flag: 'LoSlot0', quantity: 1 },
+      { type_id: 2004, name: 'Hammerhead II', flag: 'DroneBay', quantity: 5 },
+    ],
+  },
+];
+
+// ── текущие фиты (ассеты ESI): два фита Gila и один VNI; у Ishtar фит не снят ──
+let tid = 30000;
+const md = (name: string, charge?: [string, number], mutated?: FitModule['mutated']): FitModule => ({
+  type_id: mutated ? 47000 + (tid++ % 100) : (tid++, name.length * 97 + name.charCodeAt(0)), name: mutated ? `Abyssal ${mutated.source_name.replace(/ II$/, '')}` : name,
+  charge: charge ? { type_id: charge[0].length * 31, name: charge[0], qty: charge[1] } : null, mutated: mutated ?? null,
+});
+const q = (name: string, qty: number): FitQty => ({ type_id: name.length * 53 + name.charCodeAt(1), name, qty });
+const rep = (n: number, m: () => FitModule) => Array.from({ length: n }, m);
+const WEB_MUT: FitModule['mutated'] = {
+  source_type_id: 527, source_name: 'Stasis Webifier II', mutator_type_id: 47702, mutator_name: 'Unstable Stasis Webifier Mutaplasmid',
+  attrs: [['Скорость', -62.4], ['Оптимал', 15210], ['CPU', 23.1], ['Капа за цикл', 4.6]],
+};
+const DDA_MUT: FitModule['mutated'] = {
+  source_type_id: 4405, source_name: 'Drone Damage Amplifier II', mutator_type_id: 60478, mutator_name: 'Radical Drone Damage Amplifier Mutaplasmid',
+  attrs: [['Урон дронов', 24.8], ['CPU', 31.5]],
+};
+function eftOf(f: Fit): string {
+  const line = (m: FitModule) => `${m.mutated ? m.mutated.source_name : m.name}${m.charge ? `, ${m.charge.name}` : ''}`;
+  const mods = [f.low, f.med, f.high, f.rig, f.subsystem].filter((v) => v.length).map((v) => v.map(line).join('\n')).join('\n\n');
+  const rest = [f.drones, f.cargo_summary].filter((v) => v.length).map((v) => '\n\n\n' + v.map((x) => `${x.name} x${x.qty}`).join('\n')).join('');
+  return `[${f.ship_name}, Abyss ${f.fit_hash.slice(0, 4).toUpperCase()}]\n${mods}${rest}\n`;
+}
+function mkFit(f: Omit<Fit, 'eft' | 'subsystem' | 'taken_at'>): Fit {
+  const fit: Fit = { ...f, subsystem: [], taken_at: '2026-12-04T18:00:00', eft: '' };
+  fit.eft = eftOf(fit);
+  return fit;
+}
+const SCOURGE: [string, number] = ['Caldari Navy Scourge Light Missile', 40];
+const GILA_A = mkFit({
+  ship_type_id: 17715, ship_name: 'Gila', ship_item_id: 1041234567890, fit_hash: 'a3f2c19e07b4d851',
+  high: rep(2, () => md('Rapid Light Missile Launcher II', SCOURGE)),
+  med: [md('Large Shield Extender II'), md('Large Shield Extender II'), md('Multispectrum Shield Hardener II'), md('', undefined, WEB_MUT), md('10MN Afterburner II')],
+  low: [md('Drone Damage Amplifier II'), md('Drone Damage Amplifier II'), md('', undefined, DDA_MUT)],
+  rig: rep(3, () => md('Medium Core Defense Field Extender I')),
+  drones: [q('Vespa II', 2)],
+  cargo_summary: [q('Caldari Navy Scourge Light Missile', 1840), q('Nanite Repair Paste', 50)],
+});
+const GILA_B = mkFit({
+  ...GILA_A, fit_hash: '5be81d0c9a2f7e34',
+  med: [md('Large Shield Extender II'), md('Large Shield Extender II'), md('Multispectrum Shield Hardener II'), md('', undefined, WEB_MUT), md('Missile Guidance Computer II', ['Missile Range Script', 1])],
+  low: rep(3, () => md('Drone Damage Amplifier II')),
+  cargo_summary: [q('Caldari Navy Scourge Light Missile', 2000), q('Missile Precision Script', 1)],
+});
+const VNI_A = mkFit({
+  ship_type_id: 17843, ship_name: 'Vexor Navy Issue', ship_item_id: 1041234567999, fit_hash: 'c07d4e91b2a85f16',
+  high: [md('Drone Link Augmentor II')],
+  med: [md('10MN Afterburner II'), md('Stasis Webifier II'), md('Medium Capacitor Booster II', ['Navy Cap Booster 400', 1]), md('Large Cap Battery II')],
+  low: [md('Medium Armor Repairer II'), md('Medium Armor Repairer II'), md('Drone Damage Amplifier II'), md('Drone Damage Amplifier II'), md('Energized Adaptive Nano Membrane II')],
+  rig: [md('Medium Auxiliary Nano Pump I'), md('Medium Auxiliary Nano Pump I'), md('Medium Capacitor Control Circuit I')],
+  drones: [q('Hammerhead II', 5), q('Hobgoblin II', 5)],
+  cargo_summary: [q('Nanite Repair Paste', 100), q('Navy Cap Booster 400', 24)],
+});
+const CUR_FITS: Fit[] = [GILA_A, GILA_B, VNI_A];
+for (const r of HISTORY) {
+  if (r.ship_name === 'Gila') { r.fit_hash = (r.started_at.slice(0, 10) < '2026-12-02' ? GILA_B : GILA_A).fit_hash; r.ship_item_id = GILA_A.ship_item_id; r.fit_stale = false; }
+  else if (r.ship_name === 'Vexor Navy Issue') { r.fit_hash = VNI_A.fit_hash; r.ship_item_id = VNI_A.ship_item_id; r.fit_stale = false; }
+  else if (r.ship_name) { r.fit_hash = null; r.ship_item_id = 1041234500001; r.fit_stale = true; }
+}
+
+// ── расход зарядов и расходников (по паре копий трюма; ~2/3 забегов с кораблём) ──
+const CONS_ID: Record<string, number> = {
+  'Caldari Navy Scourge Light Missile': 27361, 'Nanite Repair Paste': 28668, "Agency 'Hardshell' TB5 Dose II": 46002, 'Navy Cap Booster 400': 32014,
+};
+const KIND: Record<string, Consumable['kind']> = { 'Nanite Repair Paste': 'paste', "Agency 'Hardshell' TB5 Dose II": 'booster' };
+const cons = (name: string, qty: number): Consumable => ({ type_id: CONS_ID[name], name, kind: KIND[name] ?? 'charge', qty });
+{
+  const crand = rng(99);
+  for (const r of [...HISTORY].reverse()) {
+    if (!r.ship_name || crand() > 0.68) continue;
+    const t5 = r.tier === 5 ? 1.3 : 1;
+    if (r.ship_name === 'Gila') {
+      r.consumables = [cons('Caldari Navy Scourge Light Missile', Math.round((1250 + crand() * 450) * t5)), cons('Nanite Repair Paste', Math.round(8 + crand() * 30))];
+      if (crand() < 0.5) r.consumables.push(cons("Agency 'Hardshell' TB5 Dose II", 1));
+    } else if (r.ship_name === 'Vexor Navy Issue') {
+      r.consumables = [cons('Navy Cap Booster 400', Math.round(6 + crand() * 9)), cons('Nanite Repair Paste', Math.round(20 + crand() * 40))];
+    }
+  }
+}
+
+/** Как `supplies::use_stats` в ядре: по (корабль, тир) — среднее, максимум, p90 за забег. */
+function byConsumable(runs: RunSummary[]): UseStat[] {
+  const g = new Map<string, RunSummary[]>();
+  runs.filter((r) => r.consumables).forEach((r) => { const k = `${r.ship_type_id}|${r.tier}`; g.set(k, [...(g.get(k) ?? []), r]); });
+  const out: UseStat[] = [];
+  g.forEach((rs) => {
+    const names = [...new Set(rs.flatMap((r) => r.consumables!.map((c) => c.name)))];
+    names.forEach((name) => {
+      const v = rs.map((r) => r.consumables!.filter((c) => c.name === name).reduce((a, c) => a + c.qty, 0)).sort((a, b) => a - b);
+      out.push({
+        ship_type_id: rs[0].ship_type_id, ship: rs[0].ship_name ?? 'Неизвестно', fit_hash: null, tier: rs[0].tier, type_id: CONS_ID[name], name, kind: KIND[name] ?? 'charge',
+        runs: rs.length, avg: v.reduce((a, b) => a + b, 0) / v.length, max: v[v.length - 1], p90: v[Math.max(0, Math.ceil(v.length * 0.9) - 1)],
+      });
+    });
+  });
+  return out.sort((a, b) => a.ship.localeCompare(b.ship) || (b.tier ?? -1) - (a.tier ?? -1) || b.avg - a.avg);
+}
+
+/** Как `Store::readiness`: чек-лист между забегами. `copy` — копия трюма после забега есть (с содержимым). */
+function mockReadiness(last: RunSummary | null, cf: CurrentFilament | null, copy: { at: string; items: Record<string, number> } | null): Readiness {
+  const fit = last?.fit_hash ? CUR_FITS.find((f) => f.fit_hash === last.fit_hash) ?? null : null;
+  const tier = cf?.tier ?? last?.tier ?? null;
+  const fil = cf ? filamentLabel(cf.tier, cf.weather) : null;
+  const esiFil = STOCK.filaments.find((f) => f.label === fil);
+  const r: Readiness = {
+    cargo_copy_at: copy?.at ?? null, cargo_ok: !!copy, filament: fil,
+    filament_qty: fil ? (copy ? copy.items[fil] ?? 0 : esiFil?.qty ?? 0) : null, filament_src: fil ? (copy ? 'copy' : 'esi') : null, filament_at: copy ? null : STOCK.at,
+    ship_type_id: last?.ship_type_id ?? null, ship_name: last?.ship_name ?? null, fit_hash: last?.fit_hash ?? null, tier,
+    supplies: [], supply_runs: 0, supply_src: null, supply_at: null, warning: null,
+  };
+  if (!last?.ship_type_id) return r;
+  const have: Record<string, number> | null = copy ? copy.items : fit ? Object.fromEntries(fit.cargo_summary.map((x) => [x.name, x.qty])) : null;
+  r.supply_src = copy ? 'copy' : fit ? 'esi' : null;
+  r.supply_at = copy ? copy.at : fit ? fit.taken_at : null;
+  const loaded = new Map<string, number>();
+  if (fit) [...fit.high, ...fit.med, ...fit.low].forEach((m) => { if (m.charge) loaded.set(m.charge.name, (loaded.get(m.charge.name) ?? 0) + m.charge.qty); });
+  const stats = byConsumable(HISTORY.filter((x) => x.ship_type_id === last.ship_type_id && (tier == null || x.tier === tier)));
+  r.supply_runs = stats[0]?.runs ?? HISTORY.filter((x) => x.ship_type_id === last.ship_type_id && x.tier === tier && x.consumables).length;
+  r.supplies = stats.map((st): SupplyCheck => {
+    const need0 = st.runs >= 5 ? Math.min(st.p90 * 1.1, st.max) : st.max;
+    const ld = st.kind === 'booster' ? 0 : fit ? loaded.get(st.name) ?? 0 : null;
+    const need = Math.ceil(Math.max(0, need0 - (ld ?? 0)));
+    const h = have ? have[st.name] ?? 0 : null;
+    const status: SupplyCheck['status'] = st.runs < 3 ? 'few' : h == null ? 'unknown' : h < need ? 'short' : 'ok';
+    return { type_id: st.type_id, name: st.name, kind: st.kind, status, runs: st.runs, avg: st.avg, max: st.max, p90: st.p90, need, have: h, loaded: st.kind === 'booster' ? null : ld };
+  }).sort((a, b) => Number(b.status === 'short') - Number(a.status === 'short') || b.avg - a.avg);
+  r.warning = r.supplies.filter((x) => x.status === 'short').sort((a, b) => (b.need - (b.have ?? 0)) / b.need - (a.need - (a.have ?? 0)) / a.need)[0] ?? null;
+  return r;
+}
+
+/** Отличия фита b от a: «+X −Y» (как fit::diff в ядре). */
+function fitDiff(a: Fit, b: Fit, max = 4): string | null {
+  const names = (f: Fit) => {
+    const m = new Map<string, number>();
+    [...f.high, ...f.med, ...f.low, ...f.rig, ...f.subsystem].forEach((x) => {
+      const n = x.mutated ? `${x.mutated.source_name} (мут.)` : x.name;
+      m.set(n, (m.get(n) ?? 0) + 1);
+    });
+    f.drones.forEach((d) => m.set(d.name, m.get(d.name) ?? 0));
+    return m;
+  };
+  const na = names(a), nb = names(b);
+  const out: string[] = [];
+  [...new Set([...na.keys(), ...nb.keys()])].sort().forEach((n) => {
+    const x = na.get(n), y = nb.get(n);
+    let d = (y ?? 0) - (x ?? 0);
+    let k = Math.abs(d);
+    if (k === 0 && (x == null) !== (y == null)) { k = 1; d = y != null ? 1 : -1; }
+    if (k) out.push(`${d > 0 ? '+' : '−'}${n}${k > 1 ? ` ×${k}` : ''}`);
+  });
+  return out.length === 0 ? null : out.length > max ? `${out.length} отличий` : out.join(' ');
+}
+
+function byFit(runs: RunSummary[]): FitRow[] {
+  const g = new Map<string, RunSummary[]>();
+  runs.forEach((r) => { if (r.fit_hash) g.set(r.fit_hash, [...(g.get(r.fit_hash) ?? []), r]); });
+  const rows: FitRow[] = [...g.entries()].map(([h, rs]) => {
+    const d = rs.filter((r) => r.status === 'completed').map((r) => r.duration_s);
+    return {
+      ship: rs[0].ship_name ?? 'Неизвестно', ship_type_id: rs[0].ship_type_id, fit_hash: h, runs: rs.length,
+      avg_s: mean(d), best_s: d.length ? Math.min(...d) : null, isk_per_hour: profitOf(rs).isk_per_hour, diff: null,
+    };
+  });
+  const shipRuns = new Map<string, number>();
+  rows.forEach((r) => shipRuns.set(r.ship, (shipRuns.get(r.ship) ?? 0) + r.runs));
+  rows.sort((a, b) => shipRuns.get(b.ship)! - shipRuns.get(a.ship)! || a.ship.localeCompare(b.ship) || b.runs - a.runs);
+  let base: Fit | undefined;
+  rows.forEach((r, i) => {
+    const f = CUR_FITS.find((x) => x.fit_hash === r.fit_hash);
+    if (i === 0 || rows[i - 1].ship !== r.ship) { base = f; return; }
+    if (base && f) r.diff = fitDiff(base, f);
+  });
+  return rows;
+}
+
+// ── статистика ───────────────────────────────────────────────────────────
+const mean = (xs: number[]) => (xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : null);
+function median(xs: number[]) {
+  if (!xs.length) return null;
+  const s = [...xs].sort((a, b) => a - b);
+  const m = s.length >> 1;
+  return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
+}
+
+export function computeStats(runs: RunSummary[]): Stats {
+  const comp = runs.filter((r) => r.status === 'completed');
+  const durs = comp.map((r) => r.duration_s);
+  const roomAvg = [0, 1, 2].map((i) => mean(comp.map((r) => r.rooms[i]?.duration_s).filter((x): x is number => x != null))) as Stats['room_avg_s'];
+  const spawnMap = new Map<string, number[]>();
+  runs.forEach((r) => r.rooms.forEach((room) => {
+    const arr = spawnMap.get(room.spawn) ?? [];
+    arr.push(room.duration_s);
+    spawnMap.set(room.spawn, arr);
+  }));
+  const dayMap = new Map<string, RunSummary[]>();
+  runs.forEach((r) => {
+    const k = r.started_at.slice(0, 10);
+    dayMap.set(k, [...(dayMap.get(k) ?? []), r]);
+  });
+  const wMap = new Map<string, RunSummary[]>();
+  runs.forEach((r) => {
+    const k = `${r.weather}|${r.weather_level}`;
+    wMap.set(k, [...(wMap.get(k) ?? []), r]);
+  });
+  return {
+    total_runs: runs.length,
+    avg_s: mean(durs), median_s: median(durs), best_s: durs.length ? Math.min(...durs) : null,
+    room_avg_s: roomAvg,
+    by_spawn: [...spawnMap.entries()]
+      .map(([spawn, d]) => ({ spawn, rooms: d.length, avg_s: mean(d)!, max_s: Math.max(...d) }))
+      .sort((a, b) => b.avg_s - a.avg_s),
+    by_day: [...dayMap.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([date, rs]) => ({
+      date, runs: rs.length, avg_s: mean(rs.filter((r) => r.status === 'completed').map((r) => r.duration_s)),
+      isk: date >= HIST_FROM ? profitOf(rs).isk_net : null,
+    })),
+    by_weather: [...wMap.entries()].map(([k, rs]) => {
+      const [w, l] = k.split('|');
+      return { weather: w, level: l === 'null' ? null : Number(l), runs: rs.length, avg_s: mean(rs.filter((r) => r.status === 'completed').map((r) => r.duration_s)) };
+    }).sort((a, b) => b.runs - a.runs),
+    by_ship: [...runs.reduce((m, r) => m.set(r.ship_name ?? 'Неизвестно', [...(m.get(r.ship_name ?? 'Неизвестно') ?? []), r]), new Map<string, RunSummary[]>())]
+      .map(([ship, rs]) => {
+        const d = rs.filter((r) => r.status === 'completed').map((r) => r.duration_s);
+        return { ship, runs: rs.length, avg_s: mean(d), best_s: d.length ? Math.min(...d) : null };
+      })
+      .sort((a, b) => b.runs - a.runs),
+    by_tier: [...runs.reduce((m, r) => { const k = `${r.tier}|${r.weather}`; return m.set(k, [...(m.get(k) ?? []), r]); }, new Map<string, RunSummary[]>())]
+      .map(([k, rs]) => {
+        const [t, w] = k.split('|');
+        const d = rs.filter((r) => r.status === 'completed').map((r) => r.duration_s);
+        const p = profitOf(rs);
+        return { tier: t === 'null' ? null : Number(t), weather: w === 'null' ? null : w, runs: rs.length, avg_s: mean(d), isk_per_hour: rs.some((r) => r.started_at.slice(0, 10) >= HIST_FROM) ? p.isk_per_hour : null };
+      })
+      .sort((a, b) => (b.tier ?? -1) - (a.tier ?? -1) || b.runs - a.runs),
+    by_fit: byFit(runs),
+    by_mob: byMob(runs),
+    by_consumable: byConsumable(runs),
+  };
+}
+
+function byMob(runs: RunSummary[]): MobRow[] {
+  const m = new Map<string, { family: string; rooms: number; logged: number; neut: number; scr: number; din: number; dout: number }>();
+  runs.forEach((r) => r.rooms.forEach((room) => (room.enemy_stats ?? []).forEach((e) => {
+    const a = m.get(e.name) ?? { family: e.family, rooms: 0, logged: 0, neut: 0, scr: 0, din: 0, dout: 0 };
+    a.rooms++;
+    if ((e.dmg_in ?? 0) + (e.dmg_out ?? 0) + (e.neut_gj ?? 0) + (e.scrams ?? 0) > 0) {
+      a.logged++; a.neut += e.neut_gj ?? 0; a.din += e.dmg_in ?? 0; a.dout += e.dmg_out ?? 0; if (e.scrams) a.scr++;
+    }
+    m.set(e.name, a);
+  })));
+  return [...m.entries()].map(([name, a]) => {
+    const k = Math.max(1, a.logged);
+    return {
+      name, family: a.family, rooms: a.rooms, rooms_logged: a.logged, neut_avg: a.neut / k, scram_share: a.logged ? a.scr / a.logged : 0,
+      dmg_in_avg: a.din / k, dmg_out_avg: a.dout / k, abilities: NPC_REF[name] ?? [], danger: a.din / k + a.neut / k,
+    };
+  }).sort((a, b) => b.danger - a.danger || b.rooms - a.rooms);
+}
+
+function dayDetail(date: string, rs: RunSummary[], net: number): DayDetail {
+  const p = mockProfit().days.find((x) => x.date === date);
+  const items = new Map<string, ItemAcc>();
+  EVENTS.filter((e) => e.source === 'exact' && e.day === date).forEach((e) => addItem(items, e.kind, e.type_id, e.name, 'exact', e.qty, e.isk));
+  const its = itemsOut(items);
+  const loot = its.filter((i) => i.kind === 'loot').reduce((a, i) => a + (i.isk ?? 0), 0);
+  const burned = its.filter((i) => i.kind === 'burn').reduce((a, i) => a + (i.isk ?? 0), 0);
+  const estimate = net - (loot - burned);
+  const est_stock = p?.breakdown.stock ?? 0, est_burned = Math.max(0, (p?.breakdown.burned ?? 0) - burned);
+  const att = rs.map((r) => r.loot).filter((l): l is RunLoot => !!l && l.attribution !== 'pending');
+  const attributed = att.reduce((a, l) => a + l.isk_net, 0);
+  return {
+    loot, burned, estimate: Math.abs(estimate) < 1 ? 0 : estimate,
+    estimate_sold: Math.abs(estimate) < 1 ? 0 : estimate + est_burned - est_stock, estimate_stock: Math.abs(estimate) < 1 ? 0 : est_stock, estimate_burned: Math.abs(estimate) < 1 ? 0 : est_burned,
+    items: its, attributed, attributed_runs: att.length, unattributed: loot - burned - attributed,
+    pending_runs: rs.filter((r) => r.loot?.attribution === 'pending').length,
+    clipboard: rs.filter((r) => r.loot?.attribution === 'clipboard').reduce((a, r) => a + r.loot!.isk_net, 0),
+    clipboard_runs: rs.filter((r) => r.loot?.attribution === 'clipboard').length,
+    share_adjust: shareAdj(rs),
+    baseline_at: BASELINE_AT.slice(0, 10) === date ? BASELINE_AT : null, snapshot_at: addS(BASE_NOW, -30 * 60),
+  };
+}
+
+/** Поправка дня на доли (как `share_adjustments` в ядре). */
+const shareAdj = (rs: RunSummary[]) => rs.reduce((a, r) => a + (r.loot?.isk_mine != null ? r.loot.isk_mine - r.loot.isk_net : 0), 0);
+
+function dayStats(runs: RunSummary[], date: string): DayStats {
+  const rs = runs.filter((r) => r.started_at.startsWith(date));
+  const comp = rs.filter((r) => r.status === 'completed').map((r) => r.duration_s);
+  return {
+    date, runs: rs.length, completed: comp.length, avg_s: mean(comp), best_s: comp.length ? Math.min(...comp) : null,
+    total_s: rs.reduce((a, r) => a + r.duration_s, 0),
+    ...((d) => d
+      ? { isk_in: d.isk_in, isk_out: d.isk_out, isk_net: d.isk_net + shareAdj(rs), isk_per_hour: d.run_time_s ? ((d.isk_net + shareAdj(rs)) * 3600) / d.run_time_s : null, detail: dayDetail(date, rs, d.isk_net) }
+      : { isk_in: null, isk_out: null, isk_net: null, isk_per_hour: null, detail: null })(mockProfit().days.find((x) => x.date === date && rs.length)),
+  };
+}
+
+// ── живой забег ──────────────────────────────────────────────────────────
+type LiveState = {
+  char: typeof MAIN; id: string; started_at: string; elapsed: number; room: number; roomStart: number;
+  spawn: string | null; doneRooms: number[]; weather: [string, number]; enemies: Enemy[]; dmgOut: number; dmgIn: number;
+  pinned?: { tier: number; weather: string } | null;
+};
+
+const ROOM3_AVG = 300;
+const ROOM_AVG = [218, 204, 300];
+
+function makeEnemies(spawn: string): Enemy[] {
+  return spawn.split('+').flatMap((sp) =>
+    (SPAWN_ENEMIES[sp] ?? []).map((e) => ({ name: e.name, family: e.family, hits_out: 0, hits_in: 0, dmg_out: 0, dmg_in: 0, neut_gj: 0, scrams: 0, abilities: NPC_REF[e.name] ?? [] })),
+  );
+}
+
+function liveFromState(st: LiveState, cf: CurrentFilament | null): LiveRun {
+  const left = RUN_LIMIT - st.elapsed;
+  const roomEl = st.elapsed - st.roomStart;
+  const spawnAvg = st.spawn ? SPAWN_AVG[st.spawn.split('+').pop()!] ?? null : null;
+  const curAvg = spawnAvg ?? ROOM_AVG[st.room - 1];
+  const curLeft = Math.max(curAvg - roomEl, 30);
+  let remaining = curLeft;
+  const plan = [roomEl + curLeft];
+  for (let r = st.room + 1; r <= 3; r++) {
+    const d = (r === 3 ? ROOM3_AVG : ROOM_AVG[r - 1]) + TRANSIT_S;
+    plan.push(d);
+    remaining += d;
+  }
+  const predicted = left - remaining;
+  const starts = [0, ...st.doneRooms.reduce<number[]>((acc, d) => [...acc, (acc[acc.length - 1] ?? 0) + d], [])].slice(0, st.room);
+  starts[st.room - 1] = st.roomStart;
+  const verdict: Verdict = predicted < 0 ? 'danger' : predicted < 180 ? 'tight' : 'ok';
+  return {
+    id: st.id, started_at: st.started_at, elapsed_s: st.elapsed, left_s: left, room: st.room, room_elapsed_s: roomEl,
+    spawn: st.spawn, spawn_avg_s: spawnAvg, predicted_left_s: Math.round(predicted), verdict,
+    exit_in_s: Math.round(remaining), room_starts_s: starts, room_plan_s: plan, rooms_total: 3,
+    weather: st.weather[0], weather_level: st.weather[1], dmg_out: st.dmgOut, dmg_in: st.dmgIn,
+    enemies: st.enemies,
+    room_threats: mockThreats(st.enemies, true),
+    ...liveTier(st, cf),
+    ship_type_id: GILA_A.ship_type_id, ship_name: GILA_A.ship_name, ship_item_id: GILA_A.ship_item_id, fit_hash: GILA_A.fit_hash, fit_stale: false,
+  };
+}
+
+function liveTier(st: LiveState, cf: CurrentFilament | null): Pick<LiveRun, 'tier' | 'tier_source' | 'filament' | 'filament_choices'> {
+  const manual = st.pinned ?? cf;
+  const opts: { tier: number; weather: string }[] = [];
+  const push = (x: { tier: number; weather: string }) => { if (!opts.some((o) => o.tier === x.tier && o.weather === x.weather)) opts.push(x); };
+  if (manual) push(manual);
+  [{ tier: 5, weather: 'Electrical' }, { tier: 4, weather: 'Electrical' }, { tier: 4, weather: 'Dark' }, { tier: 3, weather: 'Exotic' }].forEach(push);
+  const filament_choices: FilamentChoice[] = opts.slice(0, 4).map((o) => ({
+    ...o, label: filamentLabel(o.tier, o.weather), current: !!manual && manual.tier === o.tier && manual.weather === o.weather,
+  }));
+  if (manual) return { tier: manual.tier, tier_source: 'manual', filament: filamentLabel(manual.tier, manual.weather), filament_choices };
+  if (st.enemies.some((e) => e.name.startsWith('Benthic'))) return { tier: 5, tier_source: 'overmind', filament: null, filament_choices };
+  return { tier: 5, tier_source: 'recent', filament: 'Chaotic Electrical', filament_choices };
+}
+
+// ── состояние мока ───────────────────────────────────────────────────────
+export class MockBackend {
+  mode: MockMode;
+  tick = 0;
+  live: LiveState | null = null;
+  live2: LiveState | null = null; // ?mock=group — второе окно в том же абиссе
+  answered = new Set<string>();
+  settings: Settings = {
+    logs_dir: 'D:\\Games\\EVE\\logs', overlay_opacity: 0.92, sharing_enabled: false, share_anonymous: true, share_server: null,
+    esi_client_id: null, esi_contact: null,
+    current_filament: { tier: 5, weather: 'Electrical', since: '2026-12-04T18:00:00' },
+  };
+  clickThrough = false;
+  overlayVisible = true;
+
+  constructor(mode: MockMode) {
+    this.mode = mode;
+    const saved = localStorage.getItem('mock-settings');
+    if (saved) try { this.settings = { ...this.settings, ...JSON.parse(saved) }; } catch { /* ignore */ }
+    if (mode === 'nologs') this.settings.logs_dir = null;
+    if (mode === 'tight') {
+      // комната 2, Ephialtes: скрам и нейт в журнале, сетка/дизраптор по справочнику; прогноз впритык
+      this.live = {
+        char: MAIN, id: uuid(), started_at: addS(BASE_NOW, -655), elapsed: 655, room: 2, roomStart: 285, spawn: 'Ephialtes',
+        doneRooms: [278], weather: ['Electrical', 3], enemies: makeEnemies('Ephialtes'), dmgOut: 168_420, dmgIn: 14_215,
+      };
+      this.seedHits(370);
+    } else if (mode === 'start') {
+      // только что вошёл: первые секунды, быстрый выбор филамента
+      this.live = {
+        char: MAIN, id: uuid(), started_at: addS(BASE_NOW, -14), elapsed: 14, room: 1, roomStart: 0, spawn: null,
+        doneRooms: [], weather: ['Electrical', 3], enemies: [], dmgOut: 0, dmgIn: 0,
+      };
+    } else if (mode === 'group') {
+      // два своих окна вошли почти одновременно из одной системы: у Alt в журнале виден скрам Spearfisher-а
+      this.live = {
+        char: MAIN, id: uuid(), started_at: addS(BASE_NOW, -655), elapsed: 655, room: 2, roomStart: 285, spawn: 'Ephialtes',
+        doneRooms: [278], weather: ['Electrical', 3], enemies: makeEnemies('Ephialtes'), dmgOut: 168_420, dmgIn: 14_215,
+      };
+      this.seedHits(370);
+      const alt: LiveState = {
+        char: ALT, id: uuid(), started_at: addS(BASE_NOW, -630), elapsed: 630, room: 2, roomStart: 262, spawn: 'Ephialtes',
+        doneRooms: [255], weather: ['Electrical', 3], enemies: makeEnemies('Ephialtes'), dmgOut: 121_300, dmgIn: 22_870,
+      };
+      alt.enemies.forEach((e, i) => {
+        e.hits_out = 30 + i * 7; e.hits_in = 12 + i * 3; e.dmg_out = e.hits_out * 900;
+        e.dmg_in = e.name.includes('Entangler') ? 4_200 : e.name.includes('Confuser') ? 0 : e.hits_in * 120;
+        if (e.name.includes('Spearfisher')) e.scrams = 9;
+      });
+      this.live2 = alt;
+    } else if (mode === 'danger') {
+      this.live = {
+        char: MAIN, id: uuid(), started_at: addS(BASE_NOW, -948), elapsed: 948, room: 3, roomStart: 798, spawn: 'Leshak+Tessella',
+        doneRooms: [392, 399], weather: ['Electrical', 3], enemies: makeEnemies('Leshak+Tessella'), dmgOut: 291_870, dmgIn: 38_904,
+      };
+      this.seedHits(150);
+    }
+  }
+
+  private seedHits(sec: number) {
+    if (!this.live) return;
+    this.live.enemies.forEach((e, i) => {
+      e.hits_out = Math.round(sec / (4 + i * 1.3));
+      e.hits_in = Math.round(sec / (7 + i * 2.1));
+      e.dmg_out = e.hits_out * 1100;
+      // Entangler (сетка) и Confuser (дизраптор) в журнале не видны — только по справочнику
+      const quiet = e.name.includes('Entangler') || e.name.includes('Confuser');
+      e.dmg_in = quiet ? 0 : e.hits_in * 140;
+      if (e.abilities?.includes('neut')) e.neut_gj = Math.round(sec * 7.5);
+      if (e.abilities?.includes('scram')) e.scrams = Math.round(sec / 60);
+    });
+  }
+
+  /** Между забегами (?mock=idle|after) «сейчас» — через 4 мин после выхода основного персонажа. */
+  now() {
+    const lr = HISTORY.find((r) => r.char_id === MAIN.id);
+    if ((this.mode === 'idle' || this.mode === 'after') && lr?.ended_at) return addS(lr.ended_at, 240 + this.tick);
+    return addS(BASE_NOW, this.tick);
+  }
+
+  step() {
+    this.tick++;
+    if (this.live2) { this.live2.elapsed++; this.live2.dmgOut += 300; }
+    const st = this.live;
+    if (!st) return;
+    st.elapsed++;
+    const roomEl = st.elapsed - st.roomStart;
+    st.dmgOut += Math.round(380 + Math.random() * 260);
+    if (Math.random() < 0.5) st.dmgIn += Math.round(40 + Math.random() * 120);
+    const e = st.enemies[Math.floor(Math.random() * st.enemies.length)];
+    if (e) {
+      e.hits_out++;
+      e.dmg_out = (e.dmg_out ?? 0) + 1100;
+      if (Math.random() < 0.4 && !e.name.includes('Entangler') && !e.name.includes('Confuser')) { e.hits_in++; e.dmg_in = (e.dmg_in ?? 0) + 140; }
+    }
+    st.enemies.forEach((x) => {
+      if (x.abilities?.includes('neut') && st.elapsed % 5 === 0) x.neut_gj = (x.neut_gj ?? 0) + 40;
+      if (x.abilities?.includes('scram') && st.elapsed % 60 === 0) x.scrams = (x.scrams ?? 0) + 1;
+    });
+    // смена комнаты, чтобы мок «жил»
+    const roomLen = st.room === 2 ? 470 : st.room === 3 ? 520 : 230;
+    if (roomEl > roomLen && st.room < 3) {
+      st.doneRooms.push(roomEl);
+      st.room++;
+      st.roomStart = st.elapsed + TRANSIT_S;
+      st.spawn = st.room === 3 ? 'Lucid' : 'Ephialtes';
+      st.enemies = makeEnemies(st.spawn);
+    }
+  }
+
+  nextRoom(charId: number) {
+    const st = this.live;
+    if (!st || st.char.id !== charId || st.room >= 3) return;
+    st.doneRooms.push(st.elapsed - st.roomStart);
+    st.room++;
+    st.roomStart = st.elapsed;
+    st.spawn = null;
+    st.enemies = [];
+  }
+
+  snapshot(): Snapshot {
+    const now = this.now();
+    const lastOf = (id: number) => HISTORY.find((r) => r.char_id === id) ?? null;
+    const chars: CharLive[] = [];
+    const rl = lastOf(MAIN.id);
+    const after = this.mode === 'after';
+    const cf = this.settings.current_filament;
+    // ?mock=after — лут ещё не посчитан (ждём копию трюма)
+    const rlShown = after && rl ? { ...rl, loot: { isk_loot: 0, isk_burned: 0, isk_net: 0, items: [], burned: [], attribution: 'pending' as const, mutated: 0, runs_in_window: 1 } } : rl;
+    const copy = after || this.live ? null : { at: rl?.loot?.copy_after ?? addS(now, -4 * 60), items: { 'Caldari Navy Scourge Light Missile': 1840, 'Nanite Repair Paste': 50, "Agency 'Hardshell' TB5 Dose II": 1, 'Chaotic Electrical': 4 } };
+    const mainChar: CharLive = { char_id: MAIN.id, name: MAIN.name, system: this.live ? null : 'Jita', run: this.live ? liveFromState(this.live, cf) : null, last_run: rlShown,
+      cargo: this.live ? { last_copy_at: rl?.loot?.copy_after ?? null, need: null } : after ? { last_copy_at: null, need: 'after' } : { last_copy_at: copy!.at, need: null },
+      ready: this.live ? null : mockReadiness(rl, cf, copy) };
+    const altLast = lastOf(ALT.id);
+    const alt: CharLive = { char_id: ALT.id, name: ALT.name, system: this.live2 ? null : 'Sobaseki', run: this.live2 ? liveFromState(this.live2, cf) : null, last_run: altLast, cargo: { last_copy_at: null, need: 'before' },
+      ready: this.live2 ? null : { ...mockReadiness(altLast, cf, null), cargo_copy_at: altLast ? addS(altLast.started_at, -600) : null } }; // копия была только до забега
+    if (this.live2 && mainChar.run && alt.run) {
+      mainChar.run.group_id = alt.run.group_id = mainChar.run.id;
+      mainChar.run.entry_system = alt.run.entry_system = 'Jita';
+      alt.run.ship_name = 'Ishtar'; alt.run.ship_type_id = 12005; alt.run.fit_hash = null;
+    }
+    chars.push(mainChar, alt);
+    const ok = this.mode !== 'nologs';
+    return {
+      now, chars: ok ? chars : [], today: dayStats(HISTORY, now.slice(0, 10)),
+      logs_dir: this.settings.logs_dir, logs_ok: ok,
+      esi_sync: this.esi[0]?.next_sync ? { last_sync: this.esi[0].last_sync, next_sync: addS(this.esi[0].next_sync, -this.tick) } : null,
+      asks: this.asks(now),
+    };
+  }
+
+  /** ?ask=split|party — вопрос после забега (как `Store::asks`). */
+  asks(now: string): Ask[] {
+    const k = new URLSearchParams(location.search).get('ask');
+    if (k === 'split' && GROUP_RUNS.length && !this.answered.has('split')) {
+      const ms = GROUP_RUNS.map((id) => HISTORY.find((r) => r.id === id)!);
+      return [{ kind: 'group_split', key: GROUP_RUNS[0], run_ids: GROUP_RUNS, chars: ms.map((m) => m.char_name), others: [], n: ms.length, ended_at: addS(now, -40) }];
+    }
+    if (k === 'party' && PARTY_RUN && !this.answered.has('party')) {
+      return [{ kind: 'party_size', key: PARTY_RUN, run_ids: [PARTY_RUN], chars: [MAIN.name], others: ['Other Pilot'], n: 1, ended_at: addS(now, -40) }];
+    }
+    return [];
+  }
+
+  setGroupSplit(gid: string, mode: 'split' | 'own' | null) {
+    this.answered.add('split');
+    groupMembers(gid).forEach((r) => { r.group_split = mode; });
+    applyGroup(gid);
+  }
+
+  setRunShare(runId: string, size: number | null) {
+    this.answered.add('party');
+    const r = HISTORY.find((x) => x.id === runId);
+    if (!r) return;
+    const list = r.group_id ? groupMembers(r.group_id) : [r];
+    list.forEach((m) => { m.party = { ...(m.party ?? { others: [], sources: [] }), size }; applyShare(m); });
+  }
+
+  runs(limit: number, offset: number, charId?: number, tier?: number): RunSummary[] {
+    return HISTORY.filter((r) => (charId == null || r.char_id === charId) && (tier == null || r.tier === tier)).slice(offset, offset + limit);
+  }
+
+  setCurrentFilament(f: { tier: number; weather: string } | null, charId?: number) {
+    this.saveSettings({ ...this.settings, current_filament: f ? { ...f, since: this.now() } : null });
+    if (this.live && (charId == null || this.live.char.id === charId)) this.live.pinned = f;
+  }
+
+  setRunTier(runId: string, tier: number | null, weather: string | null) {
+    const r = HISTORY.find((x) => x.id === runId);
+    if (!r) return;
+    r.filament_candidates = [];
+    if (tier == null) { setTier(r, r.rooms.some((x) => x.spawn.includes('Tessella')) ? 5 : null, 'overmind'); return; }
+    if (weather) r.weather = weather;
+    setTier(r, tier, 'manual');
+  }
+
+  stats(charId?: number, days?: number, tier?: number): Stats {
+    let rs = HISTORY.filter((r) => (charId == null || r.char_id === charId) && (tier == null || r.tier === tier));
+    if (days) {
+      const from = new Date(new Date(BASE_NOW).getTime() - days * 86400_000).toISOString().slice(0, 10);
+      rs = rs.filter((r) => r.started_at.slice(0, 10) > from);
+    }
+    return computeStats(rs);
+  }
+
+  // ── ESI ──
+  esi: EsiCharacter[] = [
+    { char_id: MAIN.id, name: MAIN.name, scopes: ['esi-assets.read_assets.v1', 'esi-wallet.read_character_wallet.v1', 'esi-location.read_location.v1', 'esi-killmails.read_killmails.v1', 'esi-location.read_ship_type.v1', 'esi-fittings.read_fittings.v1'],
+      last_sync: addS(BASE_NOW, -23 * 60), next_sync: addS(BASE_NOW, 37 * 60), error: null, history: HISTORY_INFO, last_requests: 6 },
+    { char_id: ALT.id, name: ALT.name, scopes: ['esi-assets.read_assets.v1', 'esi-wallet.read_character_wallet.v1'],
+      last_sync: addS(BASE_NOW, -26 * 3600), next_sync: null, error: 'Доступ отозван — войдите заново',
+      history: ALT_INFO, last_requests: null },
+  ];
+
+  profit(days?: number, charId?: number, mode: ProfitMode = 'earned', tier?: number): ProfitReport {
+    return mockProfit(days, charId, mode, tier);
+  }
+
+  /** ?builtin=0 — сборка без встроенного Client ID. */
+  esiAppInfo(): EsiAppInfo {
+    return { builtin_client_id: new URLSearchParams(location.search).get('builtin') !== '0', default_contact: 'Main Pilot' };
+  }
+
+  /** ?esi=none — никого не подключено; ?esi=expired — у всех «вход устарел». */
+  private esiFull = this.esi.map((c) => ({ ...c }));
+  private esiInit = (() => {
+    const q = new URLSearchParams(location.search).get('esi');
+    if (q === 'none') this.esi = [];
+    if (q === 'expired') this.esi = this.esi.map((c) => ({ ...c, next_sync: null, error: 'вход устарел — нажмите «Войти через EVE» заново' }));
+    return q;
+  })();
+
+  esiChars(): EsiCharacter[] { return this.esi.map((c) => ({ ...c })); }
+
+  /** ?login=fail — вход завершается ошибкой. */
+  async esiLogin(): Promise<EsiCharacter> {
+    await new Promise((r) => setTimeout(r, 900));
+    if (new URLSearchParams(location.search).get('login') === 'fail') throw 'вход не подтверждён за 5 минут — попробуйте ещё раз'; // Tauri отдаёт ошибку команды строкой
+    // без подключённых — подключается основной персонаж, иначе — «перевход» Alt
+    const fresh = this.esiInit === 'none' || this.esiInit === 'expired';
+    const src = fresh ? this.esiFull[0] : this.esi[1];
+    const c = fresh ? { ...src } : { ...src, error: null, last_sync: null, next_sync: null, history: null, last_requests: null };
+    this.esi = this.esi.some((x) => x.char_id === c.char_id) ? this.esi.map((x) => (x.char_id === c.char_id ? c : x)) : [c, ...this.esi];
+    return c;
+  }
+
+  esiLogout(charId: number) { this.esi = this.esi.filter((c) => c.char_id !== charId); }
+
+  async esiSyncNow(): Promise<EsiCharacter[]> {
+    await new Promise((r) => setTimeout(r, 600));
+    return this.esiChars();
+  }
+
+  /** ?toast=run|baseline — показать уведомление о копии трюма в оверлее. */
+  cargoToast(): CargoOutcome | null {
+    const k = new URLSearchParams(location.search).get('toast');
+    if (!k) return null;
+    const run = k === 'run';
+    return {
+      kind: run ? 'run' : 'baseline', char_id: MAIN.id, char_name: MAIN.name, at: this.now(), run_id: run ? HISTORY[0].id : null,
+      isk_loot: run ? 31_240_000 : 0, isk_burned: run ? 24_800_000 : 0, isk_net: run ? 6_440_000 : 0, items: run ? 4 : 0, paired: run,
+    };
+  }
+
+  fittings(charId: number): Fitting[] { return charId === MAIN.id ? FITS : []; }
+  fit(hash: string): Fit | null { return CUR_FITS.find((f) => f.fit_hash === hash) ?? null; }
+  currentFit(charId: number): Fit | null { return charId === MAIN.id ? GILA_A : null; }
+
+  saveSettings(s: Settings) {
+    this.settings = s;
+    localStorage.setItem('mock-settings', JSON.stringify(s));
+  }
+}

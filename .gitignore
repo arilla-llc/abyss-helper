@@ -1,0 +1,49 @@
+# Rust
+/target/
+**/*.rs.bk
+
+# Tauri (генерируется tauri-build при сборке)
+/src-tauri/gen/
+/src-tauri/target/
+
+# Node
+node_modules/
+/ui/dist/
+*.tsbuildinfo
+npm-debug.log*
+*.tgz
+
+# Скриншоты из разработки (картинки для README — в docs/screenshots/, их коммитим)
+/ui/screenshots/
+
+# Playwright (e2e)
+/ui/test-results/
+/ui/playwright-report/
+/ui/blob-report/
+/ui/playwright/.cache/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+desktop.ini
+.idea/
+.vscode/
+*.swp
+
+# Локальные данные приложения и логи — никогда не коммитить
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.log
+esi_accounts.json
+esi_accounts.json.tmp
+
+# Секреты и ключи подписи
+.env
+.env.*
+*.pem
+*.key
+*.pfx
+*.p12

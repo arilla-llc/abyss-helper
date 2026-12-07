@@ -1,0 +1,901 @@
+//! Оболочка Tauri 2 для Abyss Helper.
+//!
+//! Окна: `overlay` (прозрачное, поверх всех) и `main` (статистика, скрыто по умолчанию).
+//! Фоновый поток раз в 700 мс вызывает `Engine::poll()` и рассылает событие `snapshot`.
+//!
+//! # Команды для JS (`invoke` из `@tauri-apps/api/core`)
+//!
+//! В Tauri 2 имена аргументов команд в JS — camelCase (Rust `char_id` → JS `charId`):
+//!
+//! ```ts
+//! invoke<Snapshot>("get_snapshot")
+//! invoke<RunSummary[]>("get_runs", { limit: 50, offset: 0, charId: null, tier: null }) // все необязательные
+//! invoke<Stats>("get_stats", { charId: null, days: 30, tier: null })          // все необязательные
+//! invoke<Settings>("get_settings")
+//! invoke<void>("save_settings", { settings })            // применяет settings.logs_dir
+//! invoke<void>("set_logs_dir", { path: "C:\\..." })     // path: string | null (null = по умолчанию)
+//! invoke<string | null>("pick_logs_dir")                  // диалог выбора папки; null = отмена
+//! invoke<void>("next_room", { charId: 90000001 })
+//! invoke<void>("set_current_filament", { filament: { tier: 5, weather: "Electrical" } | null, charId? })
+//!     // «сейчас жгу»; с charId — закрепить за идущим забегом этого персонажа, без — за всеми идущими
+//! invoke<boolean>("set_run_tier", { runId, tier: 5 | null, weather: "Electrical" | null })  // null — авто
+//! invoke<void>("set_overlay_visible", { visible: false })  // также шлёт событие "overlay_visible"
+//! invoke<boolean>("overlay_visible")
+//! invoke<void>("set_click_through", { enabled: true })    // также шлёт событие "click_through"
+//! invoke<void>("open_main")
+//! invoke<void>("open_overlay")
+//! invoke<string>("export_runs")                           // JSON всех забегов
+//! invoke<ProfitReport>("get_profit", { days: 30, charId: null, mode: "earned", tier: null }) // все необязательные; mode: "earned" | "cash"
+//! invoke<EsiCharacter>("esi_login")                       // вход через EVE SSO в браузере (до 5 мин)
+//! invoke<EsiCharacter[]>("esi_characters")              // .history — загруженная история продаж
+//! invoke<{ builtin_client_id: boolean; default_contact: string }>("esi_app_info") // встроенный Client ID
+//! invoke<void>("esi_logout", { charId })
+//! invoke<EsiCharacter[]>("esi_sync_now")                  // не чаще, чем позволяет кэш ESI
+//! invoke<Fitting[]>("esi_fittings", { charId })            // нет права на фиты — []
+//! invoke<boolean>("set_group_split", { groupId, mode: "split" | "own" | null, remember: true }) // лут группы своих окон
+//! invoke<boolean>("set_run_share", { runId, size: 3 | null }) // сколько человек делили лут (доля 1/N)
+//! ```
+//!
+//! # События (`listen` из `@tauri-apps/api/event`)
+//! - `snapshot` — `Snapshot`, каждые ~700 мс во все окна;
+//! - `click_through` — `boolean`, после Ctrl+Shift+A или `set_click_through`;
+//! - `overlay_visible` — `boolean`, после Ctrl+Shift+O, крестика, трея или `set_overlay_visible`;
+//! - `esi_status` — `EsiCharacter[]`, после каждой фоновой синхронизации ESI;
+//! - `cargo_copy` — `CargoOutcome`, после копии трюма (Ctrl+C в инвентаре EVE): трюм запомнен / лут забега.
+
+mod clipboard;
+mod esi;
+
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use abyss_core::{
+    CurrentFilament, Engine, EsiCharacter, Fit, Fitting, ProfitReport, RunSummary, Settings,
+    Snapshot, Stats,
+};
+use esi::EsiService;
+use serde::{Deserialize, Serialize};
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::Wry;
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{
+    AppHandle, Emitter, Manager, PhysicalPosition, State, WebviewUrl, WebviewWindow,
+    WebviewWindowBuilder, WindowEvent,
+};
+use tauri_plugin_dialog::DialogExt;
+use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, ShortcutState};
+use tauri_plugin_opener::OpenerExt;
+
+const POLL_INTERVAL: Duration = Duration::from_millis(700);
+const CLICK_THROUGH_SHORTCUT: &str = "ctrl+shift+a";
+const OVERLAY_SHORTCUT: &str = "ctrl+shift+o";
+
+// ---------------------------------------------------------------- состояние
+
+struct AppState {
+    engine: Mutex<Engine>,
+    settings: Mutex<Settings>,
+    data_dir: PathBuf,
+    click_through: AtomicBool,
+    /// Последняя позиция оверлея, ещё не записанная на диск.
+    pending_overlay_pos: Mutex<Option<WinPos>>,
+    /// Оверлей скрыт (крестик / трей / Ctrl+Shift+O) — запоминается в overlay.json.
+    overlay_hidden: AtomicBool,
+    /// Пункт трея «Показать/Скрыть оверлей» — текст меняется вместе с видимостью.
+    tray_overlay_item: Mutex<Option<MenuItem<Wry>>>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+struct WinPos {
+    x: i32,
+    y: i32,
+}
+
+/// `overlay.json`: позиция и видимость оверлея (старый формат — только x, y).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+struct OverlayFile {
+    #[serde(default)]
+    x: Option<i32>,
+    #[serde(default)]
+    y: Option<i32>,
+    #[serde(default)]
+    hidden: bool,
+}
+
+impl OverlayFile {
+    fn pos(&self) -> Option<WinPos> {
+        Some(WinPos { x: self.x?, y: self.y? })
+    }
+}
+
+impl AppState {
+    fn settings_path(&self) -> PathBuf {
+        self.data_dir.join("settings.json")
+    }
+    fn overlay_pos_path(&self) -> PathBuf {
+        self.data_dir.join("overlay.json")
+    }
+}
+
+fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {
+    let text = fs::read_to_string(path).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
+    // Пишем через временный файл, чтобы не получить обрезанный JSON при падении.
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, text).map_err(|e| e.to_string())?;
+    fs::rename(&tmp, path).map_err(|e| e.to_string())
+}
+
+fn resolve_logs_dir(settings: &Settings) -> Option<PathBuf> {
+    settings
+        .logs_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(Engine::default_logs_dir)
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    // Паника в другом потоке не должна навсегда блокировать приложение.
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+// ---------------------------------------------------------------- команды
+
+#[tauri::command]
+fn get_snapshot(state: State<'_, AppState>) -> Snapshot {
+    lock(&state.engine).snapshot()
+}
+
+#[tauri::command]
+fn get_runs(
+    state: State<'_, AppState>,
+    limit: Option<u32>,
+    offset: Option<u32>,
+    char_id: Option<u64>,
+    tier: Option<u8>,
+) -> Vec<RunSummary> {
+    lock(&state.engine).runs_tier(limit.unwrap_or(50), offset.unwrap_or(0), char_id, tier)
+}
+
+#[tauri::command]
+fn get_stats(
+    state: State<'_, AppState>,
+    char_id: Option<u64>,
+    days: Option<u32>,
+    tier: Option<u8>,
+) -> Stats {
+    lock(&state.engine).stats_tier(char_id, days, tier)
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct FilamentPick {
+    tier: u8,
+    weather: String,
+}
+
+/// «Сейчас жгу»: сохраняет в настройки (с моментом выбора) и закрепляет за идущими забегами —
+/// одного персонажа (`char_id`) или всех. `filament: null` — сбросить.
+#[tauri::command]
+fn set_current_filament(
+    state: State<'_, AppState>,
+    filament: Option<FilamentPick>,
+    char_id: Option<u64>,
+) -> Result<(), String> {
+    let cf = match filament {
+        Some(f) => {
+            if f.tier > 6 {
+                return Err("тир должен быть 0–6".into());
+            }
+            let weather = abyss_core::tiers::norm_weather(&f.weather)
+                .ok_or_else(|| format!("неизвестный тип погоды: {}", f.weather))?;
+            let since = chrono::Utc::now().naive_utc().format("%Y-%m-%dT%H:%M:%S").to_string();
+            Some(CurrentFilament { tier: f.tier, weather, since: Some(since) })
+        }
+        None => None,
+    };
+    let mut settings = lock(&state.settings).clone();
+    settings.current_filament = cf.clone();
+    write_json(&state.settings_path(), &settings)?;
+    *lock(&state.settings) = settings;
+    let mut engine = lock(&state.engine);
+    engine.set_current_filament(cf.as_ref());
+    engine.pin_filament(char_id, cf.map(|c| (c.tier, c.weather)));
+    Ok(())
+}
+
+/// Ручной тир прошлого забега (вкладка «Забеги»). `tier: null` — вернуть автоматический.
+#[tauri::command]
+fn set_run_tier(
+    state: State<'_, AppState>,
+    run_id: String,
+    tier: Option<u8>,
+    weather: Option<String>,
+) -> Result<bool, String> {
+    if tier.is_some_and(|t| t > 6) {
+        return Err("тир должен быть 0–6".into());
+    }
+    lock(&state.engine).set_run_tier(&run_id, tier, weather.as_deref())
+}
+
+/// Лут группы своих окон: `split` — делить поровну, `own` — у каждого свой, `null` — сбросить.
+/// `remember` — запомнить для этой связки персонажей (по умолчанию да).
+#[tauri::command]
+fn set_group_split(
+    state: State<'_, AppState>,
+    group_id: String,
+    mode: Option<String>,
+    remember: Option<bool>,
+) -> Result<bool, String> {
+    if mode.as_deref().is_some_and(|m| m != "split" && m != "own") {
+        return Err("mode: split | own | null".into());
+    }
+    lock(&state.engine).set_group_split(&group_id, mode.as_deref(), remember.unwrap_or(true))
+}
+
+/// Сколько человек делили лут забега (вместе с пользователем): доля 1/N. `null` — сбросить.
+#[tauri::command]
+fn set_run_share(state: State<'_, AppState>, run_id: String, size: Option<u32>) -> Result<bool, String> {
+    if size.is_some_and(|n| n == 0 || n > 50) {
+        return Err("size: 1–50".into());
+    }
+    lock(&state.engine).set_run_share(&run_id, size)
+}
+
+#[tauri::command]
+fn set_overlay_visible(app: AppHandle, visible: bool) -> Result<(), String> {
+    apply_overlay_visible(&app, visible)
+}
+
+#[tauri::command]
+fn overlay_visible(state: State<'_, AppState>) -> bool {
+    !state.overlay_hidden.load(Ordering::SeqCst)
+}
+
+#[tauri::command]
+fn get_settings(state: State<'_, AppState>) -> Settings {
+    lock(&state.settings).clone()
+}
+
+#[tauri::command]
+fn save_settings(
+    state: State<'_, AppState>,
+    esi: State<'_, Arc<EsiService>>,
+    settings: Settings,
+) -> Result<(), String> {
+    esi.apply_settings(&settings)?;
+    let new_dir = resolve_logs_dir(&settings);
+    {
+        let mut engine = lock(&state.engine);
+        engine.set_current_filament(settings.current_filament.as_ref());
+        if engine.logs_dir() != new_dir {
+            engine.set_logs_dir(new_dir);
+        }
+    }
+    write_json(&state.settings_path(), &settings)?;
+    *lock(&state.settings) = settings;
+    Ok(())
+}
+
+#[tauri::command]
+fn set_logs_dir(
+    state: State<'_, AppState>,
+    esi: State<'_, Arc<EsiService>>,
+    path: Option<String>,
+) -> Result<(), String> {
+    let mut settings = lock(&state.settings).clone();
+    settings.logs_dir = path.filter(|p| !p.trim().is_empty());
+    save_settings(state, esi, settings)
+}
+
+/// Диалог выбора папки логов. Только выбирает — применять через `set_logs_dir`/`save_settings`.
+/// async: блокирующий диалог не должен держать главный поток.
+#[tauri::command]
+async fn pick_logs_dir(app: AppHandle) -> Option<String> {
+    let state = app.state::<AppState>();
+    let start = lock(&state.engine)
+        .logs_dir()
+        .or_else(Engine::default_logs_dir);
+    let mut dialog = app
+        .dialog()
+        .file()
+        .set_title("Папка логов EVE (содержит Chatlogs и Gamelogs)");
+    if let Some(dir) = start.filter(|d| d.exists()) {
+        dialog = dialog.set_directory(dir);
+    }
+    if let Some(main) = app.get_webview_window("main") {
+        dialog = dialog.set_parent(&main);
+    }
+    dialog
+        .blocking_pick_folder()
+        .and_then(|p| p.into_path().ok())
+        .map(|p| p.display().to_string())
+}
+
+#[tauri::command]
+fn next_room(state: State<'_, AppState>, char_id: u64) {
+    lock(&state.engine).next_room(char_id);
+}
+
+#[tauri::command]
+fn set_click_through(app: AppHandle, enabled: bool) -> Result<(), String> {
+    apply_click_through(&app, enabled)
+}
+
+#[tauri::command]
+fn open_main(app: AppHandle) -> Result<(), String> {
+    show_window(&app, "main")
+}
+
+#[tauri::command]
+fn open_overlay(app: AppHandle) -> Result<(), String> {
+    apply_overlay_visible(&app, true)?;
+    show_window(&app, "overlay")
+}
+
+#[tauri::command]
+fn export_runs(state: State<'_, AppState>) -> String {
+    lock(&state.engine).export_runs()
+}
+
+#[tauri::command]
+fn get_profit(state: State<'_, AppState>, days: Option<u32>, char_id: Option<u64>, mode: Option<String>, tier: Option<u8>) -> ProfitReport {
+    let q = abyss_core::ProfitQuery { days, mode: abyss_core::ProfitMode::parse(mode.as_deref()), tier };
+    lock(&state.engine).profit(char_id, q)
+}
+
+/// Сетевые и долгие операции ESI — в пуле блокирующих задач, не в async-рантайме.
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(f)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn esi_login(
+    app: AppHandle,
+    esi: State<'_, Arc<EsiService>>,
+) -> Result<EsiCharacter, String> {
+    let esi = esi.inner().clone();
+    blocking(move || {
+        esi.login(|url| {
+            app.opener()
+                .open_url(url, None::<&str>)
+                .map_err(|e| format!("не удалось открыть браузер: {e}"))
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+fn esi_app_info(esi: State<'_, Arc<EsiService>>) -> esi::EsiAppInfo {
+    esi.app_info()
+}
+
+#[tauri::command]
+fn esi_characters(esi: State<'_, Arc<EsiService>>) -> Vec<EsiCharacter> {
+    esi.characters()
+}
+
+#[tauri::command]
+fn esi_logout(esi: State<'_, Arc<EsiService>>, char_id: u64) -> Result<(), String> {
+    esi.logout(char_id)
+}
+
+#[tauri::command]
+async fn esi_sync_now(esi: State<'_, Arc<EsiService>>) -> Result<Vec<EsiCharacter>, String> {
+    let esi = esi.inner().clone();
+    blocking(move || Ok(esi.sync_now())).await
+}
+
+#[tauri::command]
+async fn esi_fittings(
+    esi: State<'_, Arc<EsiService>>,
+    char_id: u64,
+) -> Result<Vec<Fitting>, String> {
+    let esi = esi.inner().clone();
+    blocking(move || esi.fittings(char_id)).await
+}
+
+/// Фит по хэшу (таблица `fits`).
+#[tauri::command]
+fn get_fit(state: State<'_, AppState>, fit_hash: String) -> Option<Fit> {
+    lock(&state.engine).fit(&fit_hash)
+}
+
+/// Текущий фит персонажа: последний корабль (ESI) + последний снимок ассетов. `null` — нет данных.
+#[tauri::command]
+async fn get_current_fit(
+    esi: State<'_, Arc<EsiService>>,
+    char_id: u64,
+) -> Result<Option<Fit>, String> {
+    let esi = esi.inner().clone();
+    blocking(move || esi.current_fit(char_id)).await
+}
+
+// ---------------------------------------------------------------- окна
+
+fn apply_click_through(app: &AppHandle, enabled: bool) -> Result<(), String> {
+    if let Some(overlay) = app.get_webview_window("overlay") {
+        overlay
+            .set_ignore_cursor_events(enabled)
+            .map_err(|e| e.to_string())?;
+    }
+    app.state::<AppState>()
+        .click_through
+        .store(enabled, Ordering::SeqCst);
+    app.emit("click_through", enabled)
+        .map_err(|e| e.to_string())
+}
+
+/// Показать/скрыть оверлей: окно, пункт трея, событие для UI, overlay.json.
+fn apply_overlay_visible(app: &AppHandle, visible: bool) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    if let Some(w) = app.get_webview_window("overlay") {
+        if visible {
+            w.show().map_err(|e| e.to_string())?;
+        } else {
+            w.hide().map_err(|e| e.to_string())?;
+        }
+    }
+    state.overlay_hidden.store(!visible, Ordering::SeqCst);
+    if let Some(item) = lock(&state.tray_overlay_item).as_ref() {
+        item.set_text(overlay_menu_text(visible)).ok();
+    }
+    save_overlay_file(app);
+    app.emit("overlay_visible", visible).map_err(|e| e.to_string())
+}
+
+fn overlay_menu_text(visible: bool) -> &'static str {
+    if visible {
+        "Скрыть оверлей"
+    } else {
+        "Показать оверлей"
+    }
+}
+
+fn toggle_overlay(app: &AppHandle) {
+    let hidden = app.state::<AppState>().overlay_hidden.load(Ordering::SeqCst);
+    if let Err(e) = apply_overlay_visible(app, hidden) {
+        eprintln!("оверлей: {e}");
+    }
+}
+
+fn toggle_click_through(app: &AppHandle) {
+    let current = app.state::<AppState>().click_through.load(Ordering::SeqCst);
+    if let Err(e) = apply_click_through(app, !current) {
+        eprintln!("click-through: {e}");
+    }
+}
+
+fn show_window(app: &AppHandle, label: &str) -> Result<(), String> {
+    let w = app
+        .get_webview_window(label)
+        .ok_or_else(|| format!("окно {label} не найдено"))?;
+    w.unminimize().ok();
+    w.show().map_err(|e| e.to_string())?;
+    w.set_focus().map_err(|e| e.to_string())
+}
+
+fn build_overlay(app: &AppHandle, pos: Option<WinPos>, hidden: bool) -> tauri::Result<WebviewWindow> {
+    let mut b = WebviewWindowBuilder::new(
+        app,
+        "overlay",
+        WebviewUrl::App("index.html#/overlay".into()),
+    )
+    .title("Abyss Helper — оверлей")
+    .inner_size(360.0, 260.0)
+    .transparent(true)
+    .decorations(false)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .resizable(false)
+    .maximizable(false)
+    .shadow(false)
+    .visible(!hidden)
+    .on_navigation(|u| internal_url(u))
+    .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny);
+    if pos.is_none() {
+        b = b.position(40.0, 40.0);
+    }
+    let w = b.build()?;
+    if let Some(p) = pos {
+        if position_on_screen(&w, p) {
+            w.set_position(PhysicalPosition::new(p.x, p.y)).ok();
+        } else {
+            w.set_position(PhysicalPosition::new(40, 40)).ok();
+        }
+    }
+    Ok(w)
+}
+
+/// Сохранённая позиция видна хотя бы на одном мониторе (монитор могли отключить).
+fn position_on_screen(w: &WebviewWindow, p: WinPos) -> bool {
+    let Ok(monitors) = w.available_monitors() else {
+        return true;
+    };
+    monitors.iter().any(|m| {
+        let mp = m.position();
+        let ms = m.size();
+        // Верхний левый угол + 40 px должен попадать в монитор.
+        let (x, y) = (p.x + 40, p.y + 20);
+        x >= mp.x && y >= mp.y && x < mp.x + ms.width as i32 && y < mp.y + ms.height as i32
+    })
+}
+
+fn build_main(app: &AppHandle) -> tauri::Result<WebviewWindow> {
+    WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html#/main".into()))
+        .title("Abyss Helper")
+        .inner_size(1100.0, 720.0)
+        .min_inner_size(800.0, 500.0)
+        .center()
+        .visible(false)
+        .on_navigation(|u| internal_url(u))
+        .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
+        .build()
+}
+
+/// Окна показывают только свой интерфейс: переход на внешний адрес и новые окна запрещены
+/// (ссылки наружу открываются только из Rust через opener — адрес входа EVE SSO).
+fn internal_url(u: &tauri::Url) -> bool {
+    match u.scheme() {
+        "tauri" => u.host_str() == Some("localhost"),
+        // Windows/Android отдают бандл по http(s)://tauri.localhost
+        "http" | "https" => {
+            u.host_str() == Some("tauri.localhost")
+                || (cfg!(debug_assertions) && u.host_str() == Some("localhost") && u.port() == Some(1420))
+        }
+        _ => false,
+    }
+}
+
+fn build_tray(app: &AppHandle) -> tauri::Result<()> {
+    let visible = !app.state::<AppState>().overlay_hidden.load(Ordering::SeqCst);
+    let show_overlay =
+        MenuItem::with_id(app, "show_overlay", overlay_menu_text(visible), true, None::<&str>)?;
+    *lock(&app.state::<AppState>().tray_overlay_item) = Some(show_overlay.clone());
+    let stats = MenuItem::with_id(app, "stats", "Статистика", true, None::<&str>)?;
+    let sep = PredefinedMenuItem::separator(app)?;
+    let quit = MenuItem::with_id(app, "quit", "Выход", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&show_overlay, &stats, &sep, &quit])?;
+
+    let mut tray = TrayIconBuilder::with_id("main-tray")
+        .tooltip("Abyss Helper")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "show_overlay" => toggle_overlay(app),
+            "stats" => {
+                show_window(app, "main").ok();
+            }
+            "quit" => {
+                flush_overlay_pos(app);
+                app.exit(0);
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            // Левый клик по иконке — открыть статистику.
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                show_window(tray.app_handle(), "main").ok();
+            }
+        });
+    if let Some(icon) = app.default_window_icon() {
+        tray = tray.icon(icon.clone());
+    }
+    tray.build(app)?;
+    Ok(())
+}
+
+/// Записать overlay.json: позиция (последняя известная) + видимость.
+fn save_overlay_file(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let path = state.overlay_pos_path();
+    let mut f: OverlayFile = read_json(&path).unwrap_or_default();
+    if let Some(p) = lock(&state.pending_overlay_pos).take() {
+        f.x = Some(p.x);
+        f.y = Some(p.y);
+    }
+    f.hidden = state.overlay_hidden.load(Ordering::SeqCst);
+    if let Err(e) = write_json(&path, &f) {
+        eprintln!("не удалось сохранить overlay.json: {e}");
+    }
+}
+
+fn flush_overlay_pos(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    if lock(&state.pending_overlay_pos).is_some() {
+        save_overlay_file(app);
+    }
+}
+
+// ---------------------------------------------------------------- фоновый опрос
+
+/// Новый забег (начался не больше 2 минут назад) — спросить у ESI корабль. В отдельном потоке:
+/// сеть не должна задерживать опрос логов.
+fn fetch_run_ships(app: &AppHandle, snap: &Snapshot, seen: &mut HashSet<String>) {
+    let now = chrono::NaiveDateTime::parse_from_str(&snap.now, "%Y-%m-%dT%H:%M:%S").ok();
+    for c in &snap.chars {
+        let Some(run) = &c.run else { continue };
+        if !seen.insert(run.id.clone()) {
+            continue;
+        }
+        let started =
+            chrono::NaiveDateTime::parse_from_str(&run.started_at, "%Y-%m-%dT%H:%M:%S").ok();
+        let fresh = matches!((now, started), (Some(n), Some(s)) if (n - s).num_seconds() < 120);
+        if !fresh {
+            continue;
+        }
+        let (app, char_id, run_id) = (app.clone(), c.char_id, run.id.clone());
+        std::thread::spawn(move || {
+            let esi = app.state::<Arc<EsiService>>().inner().clone();
+            // флот (признак группы с другими игроками; без права — молча пропускаем)
+            if let Some((role, size)) = esi.fleet_info(char_id) {
+                let state = app.state::<AppState>();
+                let r = lock(&state.engine).set_run_fleet(char_id, &run_id, role, size);
+                if let Err(e) = r {
+                    eprintln!("флот забега: {e}");
+                }
+            }
+            // корабль и фит (по последнему снимку ассетов — без лишнего запроса ассетов)
+            if let Some((type_id, name, fit)) = esi.ship_with_fit(char_id) {
+                let state = app.state::<AppState>();
+                let mut engine = lock(&state.engine);
+                let r = engine
+                    .set_run_ship(char_id, &run_id, type_id, name)
+                    .and_then(|_| engine.set_run_fit(char_id, &run_id, fit));
+                if let Err(e) = r {
+                    eprintln!("корабль забега: {e}");
+                }
+            }
+        });
+    }
+}
+
+/// Идущим забегам, у которых фит не снят (корабля не было в снимке / снимок старый), — пересобрать
+/// по текущему снимку. Вызывается из потока ESI после каждой проверки синхронизации.
+fn refresh_stale_fits(app: &AppHandle, esi: &EsiService) {
+    let state = app.state::<AppState>();
+    let stale: Vec<(u64, String, u64, i32)> = {
+        let snap = lock(&state.engine).snapshot();
+        snap.chars
+            .iter()
+            .filter_map(|c| {
+                let r = c.run.as_ref()?;
+                (r.fit_stale).then_some((c.char_id, r.id.clone(), r.ship_item_id?, r.ship_type_id?))
+            })
+            .collect()
+    };
+    for (char_id, run_id, item, ty) in stale {
+        if let Some(fit) = esi.refresh_fit(char_id, item, ty) {
+            if let Err(e) = lock(&state.engine).set_run_fit(char_id, &run_id, fit) {
+                eprintln!("фит забега: {e}");
+            }
+        }
+    }
+}
+
+/// Последняя / ближайшая синхронизация ESI по всем персонажам. `None` — ESI не подключён.
+fn esi_sync_info(app: &AppHandle) -> Option<abyss_core::EsiSyncInfo> {
+    let esi = app.try_state::<Arc<EsiService>>()?;
+    let list = esi.characters();
+    if list.is_empty() {
+        return None;
+    }
+    Some(abyss_core::EsiSyncInfo {
+        last_sync: list.iter().filter_map(|c| c.last_sync.clone()).max(),
+        next_sync: list.iter().filter_map(|c| c.next_sync.clone()).min(),
+    })
+}
+
+/// Раз в секунду проверяет буфер обмена (только номер изменения; текст читается, лишь когда он
+/// сменился). Копия инвентаря EVE → снимок трюма активного персонажа. Содержимое буфера никуда
+/// не пишется и не сохраняется — только разобранные предметы абисса.
+fn spawn_clipboard(app: AppHandle) {
+    std::thread::Builder::new()
+        .name("cargo-clipboard".into())
+        .spawn(move || {
+            // то, что лежало в буфере до запуска, не считаем копией
+            let mut last = clipboard::sequence();
+            loop {
+                std::thread::sleep(Duration::from_secs(1));
+                let seq = clipboard::sequence();
+                if seq == last {
+                    continue;
+                }
+                last = seq;
+                let state = app.state::<AppState>();
+                if !lock(&state.settings).cargo_clipboard {
+                    continue;
+                }
+                // буфер читаем только пока запущен клиент EVE (логи обновлялись за последние 2 ч)
+                if !lock(&state.engine).eve_active(120) {
+                    continue;
+                }
+                let Some(lines) = clipboard::text().and_then(|t| abyss_core::cargo::parse_inventory(&t)) else {
+                    continue;
+                };
+                let Some((char_id, name, in_run)) = lock(&state.engine).cargo_char() else {
+                    continue;
+                };
+                let esi = app.state::<Arc<EsiService>>().inner().clone();
+                match esi.process_cargo(char_id, &name, &lines, in_run) {
+                    Ok(Some(o)) => {
+                        // лут забега по копии — сразу в «Сегодня» (кэш сводки 10 с сбрасываем)
+                        lock(&state.engine).invalidate_today();
+                        app.emit("cargo_copy", &o).ok();
+                    }
+                    Ok(None) => {}
+                    Err(e) => eprintln!("копия трюма: {e}"),
+                }
+            }
+        })
+        .expect("не удалось запустить поток буфера обмена");
+}
+
+fn spawn_poller(app: AppHandle) {
+    std::thread::Builder::new()
+        .name("abyss-poll".into())
+        .spawn(move || {
+            let mut seen_runs: HashSet<String> = HashSet::new();
+            loop {
+                let snap = {
+                    let state = app.state::<AppState>();
+                    let mut engine = lock(&state.engine);
+                    // Ошибки чтения логов не роняют поток: снимок всё равно отправляем
+                    // (в нём logs_ok = false, UI покажет проблему).
+                    let r =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine.poll()));
+                    match r {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => eprintln!("poll: {e}"),
+                        Err(_) => eprintln!("poll: panic"),
+                    }
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine.snapshot()))
+                        .ok()
+                };
+                if let Some(mut snap) = snap {
+                    snap.esi_sync = esi_sync_info(&app);
+                    fetch_run_ships(&app, &snap, &mut seen_runs);
+                    app.emit("snapshot", &snap).ok();
+                }
+                flush_overlay_pos(&app);
+                std::thread::sleep(POLL_INTERVAL);
+            }
+        })
+        .expect("не удалось запустить поток опроса");
+}
+
+// ---------------------------------------------------------------- запуск
+
+pub fn run() {
+    tauri::Builder::default()
+        // single-instance должен регистрироваться первым.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            show_window(app, "main").ok();
+        }))
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(|app, shortcut, event| {
+                    if event.state() != ShortcutState::Pressed {
+                        return;
+                    }
+                    if shortcut.matches(Modifiers::CONTROL | Modifiers::SHIFT, Code::KeyO) {
+                        toggle_overlay(app);
+                    } else {
+                        toggle_click_through(app);
+                    }
+                })
+                .build(),
+        )
+        .setup(|app| {
+            let handle = app.handle().clone();
+            let data_dir = app.path().app_data_dir()?;
+            fs::create_dir_all(&data_dir)?;
+
+            let settings: Settings = read_json(&data_dir.join("settings.json")).unwrap_or_default();
+            let db_path = data_dir.join("abyss.db");
+            let mut engine = Engine::open(&db_path)?;
+            engine.set_current_filament(settings.current_filament.as_ref());
+            let esi = Arc::new(EsiService::new(&data_dir, &db_path, &settings)?);
+            engine.set_logs_dir(resolve_logs_dir(&settings));
+            let overlay_file: OverlayFile =
+                read_json(&data_dir.join("overlay.json")).unwrap_or_default();
+
+            app.manage(AppState {
+                engine: Mutex::new(engine),
+                settings: Mutex::new(settings),
+                data_dir,
+                click_through: AtomicBool::new(false),
+                pending_overlay_pos: Mutex::new(None),
+                overlay_hidden: AtomicBool::new(overlay_file.hidden),
+                tray_overlay_item: Mutex::new(None),
+            });
+
+            build_overlay(&handle, overlay_file.pos(), overlay_file.hidden)?;
+            build_main(&handle)?;
+            build_tray(&handle)?;
+
+            if let Err(e) = handle.global_shortcut().register(CLICK_THROUGH_SHORTCUT) {
+                // Например, сочетание занято другой программой — приложение работает и без него.
+                eprintln!("не удалось зарегистрировать {CLICK_THROUGH_SHORTCUT}: {e}");
+            }
+            if let Err(e) = handle.global_shortcut().register(OVERLAY_SHORTCUT) {
+                eprintln!("не удалось зарегистрировать {OVERLAY_SHORTCUT}: {e}");
+            }
+
+            app.manage(esi.clone());
+            let emitter = handle.clone();
+            let esi2 = esi.clone();
+            esi.spawn(move |list| {
+                // новые события учёта — пересчитать «Сегодня» сразу
+                lock(&emitter.state::<AppState>().engine).invalidate_today();
+                emitter.emit("esi_status", &list).ok();
+                refresh_stale_fits(&emitter, &esi2);
+            });
+            spawn_clipboard(handle.clone());
+            spawn_poller(handle);
+            Ok(())
+        })
+        .on_window_event(|window, event| match event {
+            WindowEvent::CloseRequested { api, .. } => {
+                // Окна не закрываются, а прячутся. Выход — только из трея.
+                api.prevent_close();
+                window.hide().ok();
+            }
+            WindowEvent::Moved(pos) if window.label() == "overlay" => {
+                let state = window.state::<AppState>();
+                *lock(&state.pending_overlay_pos) = Some(WinPos { x: pos.x, y: pos.y });
+            }
+            _ => {}
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_snapshot,
+            get_runs,
+            get_stats,
+            get_settings,
+            save_settings,
+            set_logs_dir,
+            pick_logs_dir,
+            next_room,
+            set_click_through,
+            open_main,
+            open_overlay,
+            export_runs,
+            get_profit,
+            esi_login,
+            esi_app_info,
+            esi_characters,
+            esi_logout,
+            esi_sync_now,
+            esi_fittings,
+            get_fit,
+            get_current_fit,
+            set_current_filament,
+            set_run_tier,
+            set_group_split,
+            set_run_share,
+            set_overlay_visible,
+            overlay_visible,
+        ])
+        .run(tauri::generate_context!())
+        .expect("ошибка запуска Abyss Helper");
+}

@@ -1,0 +1,555 @@
+//! Точный лут забега по копиям трюма (Ctrl+C в инвентаре EVE → буфер обмена).
+//!
+//! Копия инвентаря EVE — строки, столбцы через табуляцию: «Название, Количество, Группа, [Категория],
+//! [Размер], [Слот], Объём, Оценочная цена» (набор столбцов зависит от вида списка; в русском клиенте
+//! названия русские). Разбор устойчивый: название — первый столбец, количество — первое целое число в
+//! остальных столбцах («1 234», «1,234», «1.234»), пустое — 1.
+//!
+//! Пара копий «до входа» (последняя копия перед стартом забега, не старше [`BEFORE_MAX_S`], и между
+//! ней и стартом не кончался другой забег) и «после выхода» (копия в течение [`AFTER_MAX_S`] после
+//! конца) → разница = лут забега (`clipboard`). Копии «до» нет — сравнение с предыдущей копией, только
+//! если между ними ровно один забег; иначе — откат на ESI. Считаются только абисс-лут, мутаплазмиды,
+//! мутированные модули (рост) и ровно один сожжённый филамент (см. [`crate::run_loot::pick_burn`]);
+//! убыль лута (продан/переложен) и прочая убыль филаментов (переложены в станцию) игнорируются;
+//! расходники (заряды, паста, бустеры) в лут не входят — их убыль идёт только в статистику расхода
+//! ([`crate::supplies`]).
+
+use crate::model::{CargoStatus, RunLoot, RunLootItem, RunSummary};
+use crate::profit::{classify, LootClass, TypeRow};
+use crate::store::Store;
+use chrono::{Duration, NaiveDateTime};
+use once_cell::sync::Lazy;
+use regex::Regex;
+use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
+
+/// Копия «до входа» — не старше этого до старта забега.
+pub const BEFORE_MAX_S: i64 = 30 * 60;
+/// Копия «после выхода» — не позже этого после конца забега; столько же висит подсказка.
+pub const AFTER_MAX_S: i64 = 5 * 60;
+/// Подсказка «перед заходом скопируй трюм», если последняя копия старше.
+pub const REMIND_BEFORE_S: i64 = 15 * 60;
+
+pub(crate) fn init(db: &Connection) -> Result<(), String> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS cargo_copies (
+           id INTEGER PRIMARY KEY AUTOINCREMENT, char_id INTEGER NOT NULL, at TEXT NOT NULL, json TEXT NOT NULL);
+         CREATE INDEX IF NOT EXISTS cargo_copies_char ON cargo_copies(char_id, at);
+         -- название (в т.ч. русское из копии инвентаря) → type_id
+         CREATE TABLE IF NOT EXISTS type_aliases (name TEXT PRIMARY KEY, type_id INTEGER NOT NULL);",
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// Строка копии инвентаря.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CargoLine {
+    pub name: String,
+    pub qty: i64,
+}
+
+static INT: Lazy<Regex> = Lazy::new(|| Regex::new(r"^(\d{1,3}(?:[ \u{a0}\u{202f},.'’]\d{3})+|\d+)$").unwrap());
+
+fn int_of(s: &str) -> Option<i64> {
+    let s = s.trim();
+    INT.is_match(s).then(|| s.chars().filter(|c| c.is_ascii_digit()).collect::<String>().parse().ok()).flatten()
+}
+
+/// Похоже ли на копию инвентаря EVE; если да — строки (одинаковые названия сложены, порядок сохранён).
+pub fn parse_inventory(text: &str) -> Option<Vec<CargoLine>> {
+    if text.len() > 512 * 1024 {
+        return None;
+    }
+    let lines: Vec<&str> = text.lines().map(|l| l.trim_end_matches('\r')).filter(|l| !l.trim().is_empty()).collect();
+    if lines.is_empty() || lines.len() > 5000 {
+        return None;
+    }
+    // Клиент EVE пишет «Название*<TAB>Кол-во»; у штучных предметов (чертежи) количества и таба может не быть.
+    // Поэтому таб обязателен хотя бы в половине строк, а не в каждой.
+    let with_tab = lines.iter().filter(|l| l.contains('\t')).count();
+    if with_tab == 0 || with_tab * 2 < lines.len() {
+        return None;
+    }
+    let mut out: Vec<CargoLine> = Vec::new();
+    for l in lines {
+        let cols: Vec<&str> = l.split('\t').collect();
+        // «*» в конце — метка локализации клиента, к названию не относится
+        let name = cols[0].trim().trim_end_matches('*').trim();
+        if name.is_empty() || name.len() > 200 || int_of(name).is_some() {
+            return None;
+        }
+        let qty = if cols.len() < 2 || cols[1].trim().is_empty() { Some(1) } else { cols[1..].iter().find_map(|c| int_of(c)) };
+        let qty = qty.unwrap_or(1).max(1);
+        match out.iter_mut().find(|x| x.name == name) {
+            Some(x) => x.qty += qty,
+            None => out.push(CargoLine { name: name.to_string(), qty }),
+        }
+    }
+    Some(out)
+}
+
+/// Предмет копии трюма (только абисс-классы).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CopyItem {
+    pub type_id: i32,
+    pub name: String,
+    /// `loot` (абисс-лут и мутаплазмиды) / `filament` / `mutated` / расходники `charge` | `paste` | `booster`.
+    pub class: String,
+    pub qty: i64,
+}
+
+/// Копия трюма персонажа.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct CargoCopy {
+    pub at: String,
+    pub items: Vec<CopyItem>,
+    /// Сколько строк всего (вместе с расходниками) — для отладки/подписи.
+    #[serde(default)]
+    pub lines: u32,
+    /// В копии сохранены и расходники (копии старых версий — только абисс-классы).
+    #[serde(default)]
+    pub consumables: bool,
+}
+
+impl CargoCopy {
+    /// Из разобранных строк и справочника (название → тип). Строки без типа и расходники пропускаются.
+    pub fn build(at: &str, lines: &[CargoLine], types: &HashMap<String, TypeRow>) -> Self {
+        let mut items: Vec<CopyItem> = Vec::new();
+        for l in lines {
+            let Some(t) = types.get(&l.name) else { continue };
+            let class = match classify(t) {
+                LootClass::Loot | LootClass::Mutaplasmid => "loot",
+                LootClass::Filament => "filament",
+                LootClass::Mutated => "mutated",
+                LootClass::Other => match crate::supplies::consumable_kind(t) {
+                    Some(k) => k,
+                    None => continue,
+                },
+            };
+            match items.iter_mut().find(|x| x.type_id == t.type_id) {
+                Some(x) => x.qty += l.qty,
+                None => items.push(CopyItem { type_id: t.type_id, name: t.name.clone(), class: class.into(), qty: l.qty }),
+            }
+        }
+        Self { at: at.into(), items, lines: lines.len() as u32, consumables: true }
+    }
+}
+
+/// Разница копий: (лут: тип, имя, +кол-во), (сожжено: тип, имя, −кол-во), новых мутированных.
+pub fn diff_copies(before: &CargoCopy, after: &CargoCopy) -> (Vec<(i32, String, i64)>, Vec<(i32, String, i64)>, u32) {
+    let q = |c: &CargoCopy, t: i32| c.items.iter().find(|x| x.type_id == t).map_or(0, |x| x.qty);
+    let mut all: BTreeMap<i32, (String, String)> = BTreeMap::new();
+    for x in before.items.iter().chain(after.items.iter()) {
+        all.insert(x.type_id, (x.name.clone(), x.class.clone()));
+    }
+    let (mut loot, mut burned, mut mutated) = (vec![], vec![], 0u32);
+    for (t, (name, class)) in all {
+        let d = q(after, t) - q(before, t);
+        match class.as_str() {
+            "loot" if d > 0 => loot.push((t, name, d)),
+            "filament" if d < 0 => burned.push((t, name, -d)),
+            "mutated" if d > 0 => mutated += d as u32,
+            _ => {}
+        }
+    }
+    (loot, burned, mutated)
+}
+
+/// Что получилось с копией (событие `cargo_copy` для оверлея).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct CargoOutcome {
+    /// `baseline` — трюм запомнен; `run` — посчитан лут забега; `no_before` — копии «до» нет и между
+    /// копиями не ровно один забег (лут — по ESI); `in_run` — копия во время забега.
+    pub kind: String,
+    pub char_id: u64,
+    pub char_name: String,
+    pub at: String,
+    pub run_id: Option<String>,
+    pub isk_loot: f64,
+    pub isk_burned: f64,
+    pub isk_net: f64,
+    pub items: u32,
+    /// Копия «до входа» была (`true`) или сравнение с предыдущей копией (`false`).
+    pub paired: bool,
+}
+
+fn parse_iso(s: &str) -> Option<NaiveDateTime> {
+    NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S").ok()
+}
+
+fn secs(a: &str, b: &str) -> i64 {
+    match (parse_iso(a), parse_iso(b)) {
+        (Some(a), Some(b)) => (b - a).num_seconds(),
+        _ => i64::MAX,
+    }
+}
+
+/// Секунды от `a` до `b` (UTC ISO).
+pub fn secs_pub(a: &str, b: &str) -> i64 {
+    secs(a, b)
+}
+
+/// Конец забега (UTC ISO).
+pub fn run_end(r: &RunSummary) -> String {
+    r.ended_at.clone().unwrap_or_else(|| {
+        parse_iso(&r.started_at)
+            .map(|t| (t + Duration::seconds(r.duration_s)).format("%Y-%m-%dT%H:%M:%S").to_string())
+            .unwrap_or_else(|| r.started_at.clone())
+    })
+}
+
+/// Пара копий для забега: «до» (или предыдущая при ровно одном забеге между) и «после».
+/// Возвращает (до, после, была ли настоящая копия «до»).
+pub fn pick_pair<'a>(copies: &'a [CargoCopy], runs: &[RunSummary], run: &RunSummary) -> Option<(&'a CargoCopy, &'a CargoCopy, bool)> {
+    let end = run_end(run);
+    let after = copies.iter().filter(|c| c.at > end && secs(&end, &c.at) <= AFTER_MAX_S).last()?;
+    let ends: Vec<String> = runs.iter().filter(|r| r.id != run.id).map(run_end).collect();
+    let starts: Vec<&str> = runs.iter().filter(|r| r.id != run.id).map(|r| r.started_at.as_str()).collect();
+    let prev = copies.iter().filter(|c| c.at <= run.started_at).last()?;
+    let clean = !ends.iter().any(|e| e.as_str() > prev.at.as_str() && e.as_str() <= run.started_at.as_str());
+    if clean && secs(&prev.at, &run.started_at) <= BEFORE_MAX_S {
+        return Some((prev, after, true));
+    }
+    // откат: между предыдущей копией и копией «после» ровно один забег
+    let other = starts.iter().any(|s| *s > prev.at.as_str() && *s <= after.at.as_str())
+        || ends.iter().any(|e| e.as_str() > prev.at.as_str() && e.as_str() <= after.at.as_str());
+    (!other).then_some((prev, after, false))
+}
+
+/// Лут забега по паре копий. `price` — цены за штуку по type_id (Jita / покупка для филаментов).
+/// Сожжён ровно один филамент — выбранный по `hint` (см. [`crate::run_loot::pick_burn`]); не определился —
+/// `burned` пуст, филамент возьмётся из окна ESI (`burn_esi`).
+pub fn run_loot_of(before: &CargoCopy, after: &CargoCopy, price: &HashMap<i32, f64>, hint: &crate::run_loot::BurnHint) -> RunLoot {
+    let (loot, burned, mutated) = diff_copies(before, after);
+    let mut l = RunLoot { attribution: "clipboard".into(), runs_in_window: 1, mutated, ..Default::default() };
+    l.items = loot.into_iter().map(|(t, name, q)| RunLootItem { type_id: t, name, qty: q as f64, isk: price.get(&t).map(|u| u * q as f64) }).collect();
+    let labels: Vec<String> = burned.iter().map(|b| crate::run_loot::burn_label(&b.1)).collect();
+    let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+    if let Some(i) = crate::run_loot::pick_burn(&refs, hint) {
+        let t = burned[i].0;
+        l.burned = vec![crate::model::RunBurn { name: labels[i].clone(), qty: 1.0, isk: price.get(&t).copied().unwrap_or(0.0) }];
+    }
+    l.copy_before = Some(before.at.clone());
+    l.copy_after = Some(after.at.clone());
+    // пока ESI не подтвердил — весь лут по копии входит в итог дня отдельно (см. `run_loot::attribute`)
+    l.unconfirmed = l.items.clone();
+    l.unconfirmed_burned = l.burned.clone();
+    l.totals();
+    l
+}
+
+impl Store {
+    pub fn save_cargo_copy(&self, char_id: u64, c: &CargoCopy) -> Result<(), String> {
+        let j = serde_json::to_string(c).map_err(|e| e.to_string())?;
+        self.db
+            .execute("INSERT INTO cargo_copies(char_id,at,json) VALUES(?1,?2,?3)", params![char_id as i64, c.at, j])
+            .map(|_| ())
+            .map_err(|e| e.to_string())?;
+        // храним последние 200 копий персонажа
+        self.db
+            .execute(
+                "DELETE FROM cargo_copies WHERE char_id=?1 AND id NOT IN (SELECT id FROM cargo_copies WHERE char_id=?1 ORDER BY at DESC LIMIT 200)",
+                [char_id as i64],
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    /// Копии трюма персонажа с `since` (по возрастанию времени).
+    pub fn cargo_copies(&self, char_id: u64, since: &str) -> Vec<CargoCopy> {
+        let Ok(mut st) = self.db.prepare("SELECT json FROM cargo_copies WHERE char_id=?1 AND at>=?2 ORDER BY at") else { return vec![] };
+        st.query_map(params![char_id as i64, since], |r| r.get::<_, String>(0))
+            .map(|it| it.flatten().filter_map(|j| serde_json::from_str(&j).ok()).collect())
+            .unwrap_or_default()
+    }
+
+    /// Время последней копии трюма персонажа.
+    pub fn last_cargo_copy_at(&self, char_id: u64) -> Option<String> {
+        self.db.query_row("SELECT MAX(at) FROM cargo_copies WHERE char_id=?1", [char_id as i64], |r| r.get(0)).ok().flatten()
+    }
+
+    /// Тип по названию: английское (справочник) или ранее найденное русское.
+    pub fn type_by_name(&self, name: &str) -> Option<TypeRow> {
+        let id: Option<i32> = self
+            .db
+            .query_row("SELECT type_id FROM type_aliases WHERE name=?1", [name], |r| r.get(0))
+            .ok()
+            .or_else(|| self.db.query_row("SELECT type_id FROM esi_types WHERE name=?1", [name], |r| r.get(0)).ok());
+        id.and_then(|t| self.type_row(t))
+    }
+
+    pub fn save_type_alias(&self, name: &str, type_id: i32) -> Result<(), String> {
+        self.db
+            .execute("INSERT OR REPLACE INTO type_aliases(name,type_id) VALUES(?1,?2)", params![name, type_id])
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    /// Новая копия трюма: сохранить и, если это «после выхода», посчитать лут забега.
+    /// `in_run` — персонаж сейчас в абиссе; `price` — цены за штуку для нужных type_id.
+    pub fn process_cargo_copy(
+        &self,
+        char_id: u64,
+        char_name: &str,
+        copy: CargoCopy,
+        in_run: bool,
+        price: &dyn Fn(&[i32]) -> HashMap<i32, f64>,
+    ) -> Result<CargoOutcome, String> {
+        let now = copy.at.clone();
+        self.save_cargo_copy(char_id, &copy)?;
+        let mut out = CargoOutcome { kind: "baseline".into(), char_id, char_name: char_name.into(), at: now.clone(), ..Default::default() };
+        if in_run {
+            out.kind = "in_run".into();
+            return Ok(out);
+        }
+        let runs = self.all_runs(Some(char_id));
+        let Some(run) = runs.iter().rev().find(|r| {
+            let e = run_end(r);
+            e < now && secs(&e, &now) <= AFTER_MAX_S
+        }) else {
+            return Ok(out);
+        };
+        let since = parse_iso(&run.started_at)
+            .map(|t| (t - Duration::days(2)).format("%Y-%m-%dT%H:%M:%S").to_string())
+            .unwrap_or_default();
+        let copies = self.cargo_copies(char_id, &since);
+        let Some((before, after, paired)) = pick_pair(&copies, &runs, run) else {
+            out.kind = "no_before".into();
+            out.run_id = Some(run.id.clone());
+            return Ok(out);
+        };
+        let (loot, burned, _) = diff_copies(before, after);
+        let ids: Vec<i32> = loot.iter().chain(burned.iter()).map(|x| x.0).collect();
+        let loot = run_loot_of(before, after, &price(&ids), &crate::run_loot::BurnHint::of(run));
+        self.save_clipboard_loot(char_id, &run.id, &loot)?;
+        self.recompute_run_loot(char_id)?;
+        // расход зарядов/расходников — только статистика
+        self.record_consumption(char_id, run, before, after)?;
+        out.kind = "run".into();
+        out.run_id = Some(run.id.clone());
+        out.isk_loot = loot.isk_loot;
+        out.isk_burned = loot.isk_burned;
+        out.isk_net = loot.isk_net;
+        out.items = loot.items.len() as u32;
+        out.paired = paired;
+        Ok(out)
+    }
+
+    /// Подсказка оверлея про копии трюма. `run_active` — персонаж в абиссе; `last_end` — конец
+    /// последнего забега (UTC ISO).
+    pub fn cargo_status(&self, char_id: u64, run_active: bool, last_end: Option<&str>, now: &str) -> CargoStatus {
+        let last = self.last_cargo_copy_at(char_id);
+        let need = if run_active {
+            None
+        } else {
+            match (last_end, last.as_deref()) {
+                (Some(e), c) if secs(e, now) <= AFTER_MAX_S && c.is_none_or(|c| c <= e) => Some("after"),
+                (_, None) => Some("before"),
+                (Some(e), Some(c)) if c <= e => Some("before"),
+                (_, Some(c)) if secs(c, now) > REMIND_BEFORE_S => Some("before"),
+                _ => None,
+            }
+        };
+        CargoStatus { last_copy_at: last, need: need.map(str::to_string) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+
+    #[test]
+    fn real_eve_copy_ru_client() {
+        // копия трюма пользователя (клиент EVE, 05.12.2026)
+        let t = "Nanite Repair Paste*\t295\nBlastShot Condenser Pack M*\t902\nElectroPunch Ultra M*\t3936\nStrikeSnipe Ultra M*\t1169\nAgency 'Hardshell' TB5 Dose II*\t2\nStandard Blue Pill Booster*\t2\nZero-Point Condensate*\t124\nGravid Medium Cap Battery Mutaplasmid*\t1\nChaotic Electrical Filament*\t1\nRaging Firestorm Filament*\t1\nTriglavian Survey Database*\t38\nTriglavian Survey Database*\t57\nTriglavian Survey Database*\t124\nBaryon Exotic Plasma M Blueprint*\t\nVeles Supratidal Entropic Disintegrator Blueprint*\n";
+        let v = parse_inventory(t).expect("копия трюма должна разбираться");
+        let q = |n: &str| v.iter().find(|x| x.name == n).map(|x| x.qty);
+        assert_eq!(q("Triglavian Survey Database"), Some(219));
+        assert_eq!(q("Nanite Repair Paste"), Some(295));
+        assert_eq!(q("Baryon Exotic Plasma M Blueprint"), Some(1));
+        assert_eq!(q("Veles Supratidal Entropic Disintegrator Blueprint"), Some(1));
+        assert_eq!(q("Chaotic Electrical Filament"), Some(1));
+        assert_eq!(v.len(), 13, "три строки Survey Database складываются");
+        // обычный текст — не копия трюма
+        assert!(parse_inventory("привет\nкак дела").is_none());
+    }
+
+    use super::*;
+
+    const EN: &str = "Triglavian Survey Database\t29\tTriglavian Data\tCommodity\t\t\t2,90 m3\t2 900 000,00 ISK\n\
+Chaotic Electrical Filament\t3\tAbyssal Filaments\tCommodity\t\t\t0,30 m3\t75 000 000,00 ISK\n\
+Abyssal Stasis Webifier\t\tStasis Web\tModule\t\tMedium\t5 m3\t\n\
+Nanite Repair Paste\t1 250\tNanite Repair Paste\tCommodity\t\t\t12,50 m3\t28 000 000,00 ISK\r\n";
+    const RU: &str = "Триглавская база данных исследований\t1 240\tДанные Триглава\tТовары\t\t\t12,4 м3\t124 000 000,00 ISK\n\
+Хаотичная электрическая нить\t2\tНити бездны\tТовары\t\t\t0,2 м3\t50 000 000,00 ISK\n\
+Триглавская база данных исследований\t10\tДанные Триглава\tТовары\t\t\t0,1 м3\t1 000 000,00 ISK";
+
+    #[test]
+    fn parses_english_and_russian_inventory() {
+        let v = parse_inventory(EN).unwrap();
+        assert_eq!(v.len(), 4);
+        assert_eq!(v[0], CargoLine { name: "Triglavian Survey Database".into(), qty: 29 });
+        assert_eq!(v[2].qty, 1, "пустое количество — 1 (штучный модуль)");
+        assert_eq!(v[3].qty, 1250, "тысячи через пробел");
+        let r = parse_inventory(RU).unwrap();
+        assert_eq!(r.len(), 2, "одинаковые строки складываются");
+        assert_eq!(r[0].qty, 1250);
+        assert_eq!(r[1], CargoLine { name: "Хаотичная электрическая нить".into(), qty: 2 });
+        assert_eq!(parse_inventory("Name\t1,234\tGroup").unwrap()[0].qty, 1234);
+        assert_eq!(parse_inventory("X\t\t\t1.234.567").unwrap()[0].qty, 1, "первый столбец пуст — 1");
+        // не инвентарь
+        assert!(parse_inventory("просто текст").is_none());
+        assert!(parse_inventory("строка\nбез таба\nещё\tодна").is_none(), "таб меньше чем в половине строк");
+        assert!(parse_inventory("").is_none());
+        assert!(parse_inventory("123\t5").is_none());
+    }
+
+    fn types() -> HashMap<String, TypeRow> {
+        let t = |id, name: &str, group: &str, cat| TypeRow { type_id: id, name: name.into(), group_id: 1, group_name: group.into(), category_id: cat };
+        HashMap::from([
+            ("Triglavian Survey Database".into(), t(48121, "Triglavian Survey Database", "Triglavian Data", 17)),
+            ("Триглавская база данных исследований".into(), t(48121, "Triglavian Survey Database", "Triglavian Data", 17)),
+            ("Chaotic Electrical Filament".into(), t(56133, "Chaotic Electrical Filament", "Abyssal Filaments", 17)),
+            ("Хаотичная электрическая нить".into(), t(56133, "Chaotic Electrical Filament", "Abyssal Filaments", 17)),
+            ("Abyssal Stasis Webifier".into(), t(47702, "Abyssal Stasis Webifier", "Stasis Web", 7)),
+            ("Nanite Repair Paste".into(), t(28668, "Nanite Repair Paste", "Nanite Repair Paste", 17)),
+            ("Chaotic Dark Filament".into(), t(56131, "Chaotic Dark Filament", "Abyssal Filaments", 17)),
+            ("Chaotic Firestorm Filament".into(), t(56132, "Chaotic Firestorm Filament", "Abyssal Filaments", 17)),
+            ("Gravid Medium Cap Battery Mutaplasmid".into(), t(52230, "Gravid Medium Cap Battery Mutaplasmid", "Mutaplasmids", 17)),
+        ])
+    }
+
+    #[test]
+    fn diff_of_two_copies_is_run_loot() {
+        let ty = types();
+        let before = CargoCopy::build("2026-12-05T10:00:00", &parse_inventory(RU).unwrap(), &ty); // 1250 TSD, 2 нити
+        assert_eq!(before.items.len(), 2);
+        let after_txt = "Triglavian Survey Database\t1 540\tTriglavian Data\nChaotic Electrical Filament\t1\tAbyssal Filaments\nAbyssal Stasis Webifier\t\tStasis Web\nNanite Repair Paste\t900\tNanite Repair Paste";
+        let after = CargoCopy::build("2026-12-05T10:25:00", &parse_inventory(after_txt).unwrap(), &ty);
+        assert!(after.items.iter().any(|i| i.type_id == 28668 && i.class == "paste"), "расходники хранятся для статистики расхода");
+        let (loot, burned, mutated) = diff_copies(&before, &after);
+        assert_eq!(loot, vec![(48121, "Triglavian Survey Database".to_string(), 290)]);
+        assert_eq!(burned, vec![(56133, "Chaotic Electrical Filament".to_string(), 1)]);
+        assert_eq!(mutated, 1);
+        let l = run_loot_of(&before, &after, &HashMap::from([(48121, 100_000.0), (56133, 25_000_000.0)]), &Default::default());
+        assert_eq!((l.isk_loot, l.isk_burned, l.isk_net), (29_000_000.0, 25_000_000.0, 4_000_000.0));
+        assert_eq!(l.burned[0].name, "Chaotic Electrical");
+        assert_eq!(l.attribution, "clipboard");
+    }
+
+    fn run(id: &str, start: &str, end: &str) -> RunSummary {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "char_id": 1, "char_name": "x", "started_at": start, "ended_at": end, "duration_s": secs(start, end),
+            "status": "completed", "weather": null, "weather_level": null, "rooms": [], "dmg_out": 0, "dmg_in": 0, "loot_isk": null
+        }))
+        .unwrap()
+    }
+    fn copy(at: &str) -> CargoCopy {
+        CargoCopy { at: at.into(), ..Default::default() }
+    }
+
+    #[test]
+    fn pair_before_and_after() {
+        let r1 = run("a", "2026-12-05T10:00:00", "2026-12-05T10:18:00");
+        let r2 = run("b", "2026-12-05T10:25:00", "2026-12-05T10:44:00");
+        let runs = vec![r1.clone(), r2.clone()];
+        // до входа (за 2 мин) и после выхода (через 3 мин)
+        let c = vec![copy("2026-12-05T09:58:00"), copy("2026-12-05T10:21:00"), copy("2026-12-05T10:47:00")];
+        let (b, a, paired) = pick_pair(&c, &runs, &r1).unwrap();
+        assert_eq!((b.at.as_str(), a.at.as_str(), paired), ("2026-12-05T09:58:00", "2026-12-05T10:21:00", true));
+        // копия 10:21 — «после» для a и «до» для b
+        let (b, a, paired) = pick_pair(&c, &runs, &r2).unwrap();
+        assert_eq!((b.at.as_str(), a.at.as_str(), paired), ("2026-12-05T10:21:00", "2026-12-05T10:47:00", true));
+        // после выхода позже 5 минут — не считается
+        let c2 = vec![copy("2026-12-05T09:58:00"), copy("2026-12-05T10:24:00")];
+        assert!(pick_pair(&c2, &runs, &r1).is_none());
+        // копии «до» нет (старая), но между копиями ровно один забег — сравнение с ней
+        let c3 = vec![copy("2026-12-05T08:00:00"), copy("2026-12-05T10:20:00")];
+        assert!(!pick_pair(&c3, &runs, &r1).unwrap().2);
+        // старая копия, а между ней и «после» два забега — откат на ESI
+        let c4 = vec![copy("2026-12-05T08:00:00"), copy("2026-12-05T10:46:00")];
+        assert!(pick_pair(&c4, &runs, &r2).is_none());
+    }
+
+    #[test]
+    fn copy_after_run_gives_clipboard_loot() {
+        let s = Store::memory().unwrap();
+        let ty = types();
+        let r = run("a", "2026-12-05T10:00:00", "2026-12-05T10:18:00");
+        s.upsert_run(&r, false).unwrap();
+        let price = |_: &[i32]| HashMap::from([(48121, 100_000.0), (56133, 25_000_000.0)]);
+        let c0 = CargoCopy::build("2026-12-05T09:57:00", &parse_inventory(RU).unwrap(), &ty);
+        let o = s.process_cargo_copy(1, "x", c0, false, &price).unwrap();
+        assert_eq!(o.kind, "baseline");
+        let c1 = CargoCopy::build("2026-12-05T10:20:00", &parse_inventory("Triglavian Survey Database\t1 540\nChaotic Electrical Filament\t1").unwrap(), &ty);
+        let o = s.process_cargo_copy(1, "x", c1, false, &price).unwrap();
+        assert_eq!((o.kind.as_str(), o.paired, o.isk_net), ("run", true, 4_000_000.0));
+        let mut v = s.all_runs(Some(1));
+        s.attach_loot(&mut v);
+        let l = v[0].loot.as_ref().unwrap();
+        assert_eq!((l.attribution.as_str(), l.isk_loot), ("clipboard", 29_000_000.0));
+        assert_eq!(l.copy_before.as_deref(), Some("2026-12-05T09:57:00"));
+    }
+
+    #[test]
+    fn overlay_hints() {
+        let s = Store::memory().unwrap();
+        let now = "2026-12-05T10:20:00";
+        assert_eq!(s.cargo_status(1, false, None, now).need.as_deref(), Some("before"));
+        // только что вышел, копии после выхода нет
+        assert_eq!(s.cargo_status(1, false, Some("2026-12-05T10:18:00"), now).need.as_deref(), Some("after"));
+        s.save_cargo_copy(1, &copy("2026-12-05T10:19:00")).unwrap();
+        assert_eq!(s.cargo_status(1, false, Some("2026-12-05T10:18:00"), now).need, None);
+        assert_eq!(s.cargo_status(1, false, Some("2026-12-05T10:18:00"), "2026-12-05T10:40:00").need.as_deref(), Some("before"));
+        assert_eq!(s.cargo_status(1, true, Some("2026-12-05T10:18:00"), now).need, None, "в забеге подсказок нет");
+    }
+
+    /// Баг: Dark и Firestorm переложены в станцию, сожжён только Electrical (выбран «сейчас жгу: T5 Electrical»).
+    /// За забег сгорает ровно один филамент; убыль лута (переложен) тоже не считается.
+    #[test]
+    fn one_filament_per_run_rest_is_moved() {
+        let ty = types();
+        let before_txt = "Chaotic Dark Filament\t1\nChaotic Firestorm Filament\t1\nChaotic Electrical Filament\t3\nTriglavian Survey Database\t500\nNanite Repair Paste\t300";
+        let after_txt = "Chaotic Electrical Filament\t2\nTriglavian Survey Database\t120\nGravid Medium Cap Battery Mutaplasmid\t1\nNanite Repair Paste\t250";
+        let price = |_: &[i32]| HashMap::from([(48121, 100_000.0), (56133, 25_000_000.0), (56131, 20_000_000.0), (56132, 22_000_000.0), (52230, 3_000_000.0)]);
+        let build = |at: &str, t: &str| CargoCopy::build(at, &parse_inventory(t).unwrap(), &ty);
+        let run_with = |r: &mut RunSummary, src: &str, tier: Option<u8>, w: Option<&str>, log_w: Option<&str>| {
+            r.log_weather = log_w.map(str::to_string);
+            r.apply_tier(tier, Some(src), w);
+        };
+
+        // 1) ручной выбор T5 Electrical
+        let s = Store::memory().unwrap();
+        let mut r = run("a", "2026-12-05T10:00:00", "2026-12-05T10:18:00");
+        run_with(&mut r, crate::tiers::SOURCE_MANUAL, Some(5), Some("Electrical"), None);
+        s.upsert_run(&r, false).unwrap();
+        s.process_cargo_copy(1, "x", build("2026-12-05T09:57:00", before_txt), false, &price).unwrap();
+        let o = s.process_cargo_copy(1, "x", build("2026-12-05T10:20:00", after_txt), false, &price).unwrap();
+        assert_eq!(o.kind, "run");
+        assert_eq!(o.isk_burned, 25_000_000.0, "один филамент — Chaotic Electrical");
+        assert_eq!(o.isk_loot, 3_000_000.0, "убыль Survey Database (переложены) не минус и не плюс");
+        let mut v = s.all_runs(Some(1));
+        s.attach_loot(&mut v);
+        let l = v[0].loot.as_ref().unwrap();
+        assert_eq!(l.burned.len(), 1);
+        assert_eq!((l.burned[0].name.as_str(), l.burned[0].qty), ("Chaotic Electrical", 1.0));
+
+        // 2) без ручного выбора: тир по Овермайнду + погода из логов
+        let before = build("2026-12-05T09:57:00", before_txt);
+        let after = build("2026-12-05T10:20:00", after_txt);
+        let mut r2 = run("b", "2026-12-05T10:00:00", "2026-12-05T10:18:00");
+        run_with(&mut r2, crate::tiers::SOURCE_OVERMIND, Some(5), None, Some("Electrical"));
+        let l = run_loot_of(&before, &after, &price(&[]), &crate::run_loot::BurnHint::of(&r2));
+        assert_eq!(l.burned.iter().map(|b| (b.name.as_str(), b.qty)).collect::<Vec<_>>(), vec![("Chaotic Electrical", 1.0)]);
+
+        // 3) тир есть, погоды нет — все три T5: неизвестно, из копии не списываем (возьмётся из ESI)
+        let mut r3 = run("c", "2026-12-05T10:00:00", "2026-12-05T10:18:00");
+        run_with(&mut r3, crate::tiers::SOURCE_OVERMIND, Some(5), None, None);
+        assert!(run_loot_of(&before, &after, &price(&[]), &crate::run_loot::BurnHint::of(&r3)).burned.is_empty());
+
+        // 4) ничего не известно, но убыл ровно один вид (2 шт — второй переложен) — он, одна штука
+        let after1 = build("2026-12-05T10:20:00", "Chaotic Dark Filament\t1\nChaotic Firestorm Filament\t1\nChaotic Electrical Filament\t1");
+        let l = run_loot_of(&before, &after1, &price(&[]), &Default::default());
+        assert_eq!(l.burned.iter().map(|b| (b.name.as_str(), b.qty, b.isk)).collect::<Vec<_>>(), vec![("Chaotic Electrical", 1.0, 25_000_000.0)]);
+    }
+}

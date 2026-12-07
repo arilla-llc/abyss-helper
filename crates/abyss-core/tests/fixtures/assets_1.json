@@ -1,0 +1,5 @@
+[
+  {"item_id": 1000000001, "type_id": 47762, "quantity": 10, "is_singleton": false, "location_id": 60003760, "location_flag": "Hangar", "location_type": "station"},
+  {"item_id": 1000000002, "type_id": 34, "quantity": 5000, "is_singleton": false, "location_id": 60003760, "location_flag": "Hangar", "location_type": "station"},
+  {"item_id": 1000000003, "type_id": 587, "quantity": 1, "is_singleton": true, "location_id": 60003760, "location_flag": "Hangar", "location_type": "station"}
+]

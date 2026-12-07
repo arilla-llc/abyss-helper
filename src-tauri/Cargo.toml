@@ -1,0 +1,41 @@
+[package]
+name = "abyss-helper"
+version = "0.1.0"
+description = "Abyss Helper — таймер и статистика абисса по логам EVE"
+edition = "2021"
+publish = false
+
+[lib]
+name = "abyss_helper_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-global-shortcut = "2"
+tauri-plugin-single-instance = "2"
+tauri-plugin-dialog = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+abyss-core = { path = "../crates/abyss-core" }
+tauri-plugin-opener = "2"
+chrono = "0.4"
+sha2 = "0.11"
+base64 = "0.23"
+getrandom = "0.3"
+url = "2"
+
+[target.'cfg(windows)'.dependencies]
+# DPAPI (CryptProtectData) — шифрование refresh-токенов ключом пользователя Windows
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
+# HTTP к ESI/SSO на Windows: системный TLS (SChannel), как у браузера и curl. Он умеет TLS-renegotiation,
+# которую на части сетей (VPN/шлюзы с инспекцией TLS) запрашивает сервер — rustls её не поддерживает,
+# и запросы к esi.evetech.net падали с «error sending request».
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "form", "native-tls"] }
+
+# Остальные ОС (разработка): rustls с провайдером ring.
+[target.'cfg(not(windows))'.dependencies]
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "form", "rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

@@ -1,0 +1,561 @@
+//! Расход зарядов и расходников за забег и «хватит ли на следующий».
+//!
+//! **Что считается расходником** ([`consumable_kind`]): категория ESI 8 «Charge» (вортон-заряды /
+//! Condenser Pack, патроны, ракеты, кап-бустеры, скрипты), Nanite Repair Paste (группа 916 — тоже
+//! категория 8, но правило явное, по группе/названию) и бустеры (группа «Booster»). Расход —
+//! **только статистика**, в профит не входит.
+//!
+//! **Расход за забег** ([`consumption`]) — по паре копий трюма «до входа / после выхода» (та же пара,
+//! что и для лута, см. [`crate::cargo::pick_pair`]): убыль каждого расходника. Рост расходника —
+//! докуплено/переложено, не расход. Убыль всего остального (лут, филаменты, модули) — не расход.
+//! Копия трюма не содержит заряженного в оружие; если во время забега сменили заряд, снятые
+//! заряды вернулись в трюм (рост одного вида), а столько же другого ушло в оружие и осталось там —
+//! это не расход: рост заряда, который по фиту забега был в оружии (не больше заряженного), вычитается
+//! из убыли других зарядов. Фит неизвестен — не вычитается.
+//!
+//! **Статистика** ([`use_stats`]) — по (корабль или фит, тир, тип): среднее, максимум и p90 за забег
+//! по забегам с парой копий (забег без убыли типа — 0).
+//!
+//! **Проверка** ([`check_supply`]): нужно на забег = максимум (при ≥ [`P90_RUNS`] забегах —
+//! p90 × 1.1, но не больше максимума); из него вычитается заряженное в оружие (из фита; неизвестно — не вычитается).
+//! Меньше [`MIN_RUNS`] забегов с парой копий — «мало данных».
+
+use crate::cargo::{run_end, CargoCopy};
+use crate::model::{Consumable, Readiness, RunSummary, SupplyCheck, UseStat};
+use crate::profit::TypeRow;
+use crate::store::Store;
+use rusqlite::{params, Connection};
+use std::collections::{BTreeMap, HashMap};
+
+/// Меньше забегов с парой копий — предупреждения не даём («мало данных N/3»).
+pub const MIN_RUNS: u32 = 3;
+/// С этого числа забегов порог — p90 × [`P90_MARGIN`], а не максимум.
+pub const P90_RUNS: u32 = 5;
+pub const P90_MARGIN: f64 = 1.1;
+
+/// Группа бустеров ESI (категория 20 «Implant»).
+pub const BOOSTER_GROUP: &str = "Booster";
+pub const PASTE_GROUP: &str = "Nanite Repair Paste";
+
+pub(crate) fn init(db: &Connection) -> Result<(), String> {
+    db.execute_batch(
+        "-- расход зарядов/расходников за забег по паре копий трюма (только статистика, не профит)
+         CREATE TABLE IF NOT EXISTS run_consumables (
+           run_id TEXT PRIMARY KEY, char_id INTEGER NOT NULL, json TEXT NOT NULL);",
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// Вид расходника: `charge` (категория 8: заряды, ракеты, кап-бустеры, скрипты), `paste` (Nanite
+/// Repair Paste), `booster`; `None` — не расходник.
+pub fn consumable_kind(t: &TypeRow) -> Option<&'static str> {
+    if t.group_name == PASTE_GROUP || t.name.contains("Nanite Repair Paste") {
+        Some("paste")
+    } else if t.category_id == crate::fit::CHARGE_CATEGORY {
+        Some("charge")
+    } else if t.group_name == BOOSTER_GROUP {
+        Some("booster")
+    } else {
+        None
+    }
+}
+
+/// Класс предмета копии трюма — расходник.
+pub fn is_consumable_class(c: &str) -> bool {
+    matches!(c, "charge" | "paste" | "booster")
+}
+
+/// Заряжено в оружие/модули по фиту: тип заряда → штук (сумма по модулям).
+pub fn loaded_of(fit: &crate::model::Fit) -> HashMap<i32, i64> {
+    let mut m = HashMap::new();
+    for x in fit.high.iter().chain(&fit.med).chain(&fit.low) {
+        if let Some(c) = &x.charge {
+            *m.entry(c.type_id).or_default() += c.qty;
+        }
+    }
+    m
+}
+
+/// Расход за забег по паре копий. `loaded` — заряжено в оружие по фиту забега (`None` — фит неизвестен).
+pub fn consumption(before: &CargoCopy, after: &CargoCopy, loaded: Option<&HashMap<i32, i64>>) -> Vec<Consumable> {
+    let q = |c: &CargoCopy, t: i32| c.items.iter().filter(|x| x.type_id == t).map(|x| x.qty).sum::<i64>();
+    let mut all: BTreeMap<i32, (String, String)> = BTreeMap::new();
+    for x in before.items.iter().chain(after.items.iter()).filter(|x| is_consumable_class(&x.class)) {
+        all.entry(x.type_id).or_insert((x.name.clone(), x.class.clone()));
+    }
+    let mut used: Vec<Consumable> = vec![];
+    // вернулось в трюм из оружия: рост заряда, который по фиту был заряжен (не больше, чем было в оружии)
+    let mut pool = 0i64;
+    for (t, (name, kind)) in all {
+        let d = q(before, t) - q(after, t);
+        if d > 0 {
+            used.push(Consumable { type_id: t, name, kind, qty: d });
+        } else if d < 0 && kind == "charge" {
+            pool += (-d).min(loaded.and_then(|m| m.get(&t)).copied().unwrap_or(0));
+        }
+    }
+    // смена заряда: столько же другого заряда ушло в оружие и там осталось — не расход
+    used.sort_by(|a, b| b.qty.cmp(&a.qty).then(a.name.cmp(&b.name)));
+    for u in used.iter_mut().filter(|u| u.kind == "charge") {
+        let k = pool.min(u.qty);
+        u.qty -= k;
+        pool -= k;
+    }
+    used.retain(|u| u.qty > 0);
+    used
+}
+
+fn p90(v: &[i64]) -> f64 {
+    if v.is_empty() {
+        return 0.0;
+    }
+    let mut s = v.to_vec();
+    s.sort_unstable();
+    let i = ((0.9 * s.len() as f64).ceil() as usize).clamp(1, s.len()) - 1;
+    s[i] as f64
+}
+
+/// Статистика расхода по группам забегов. `fit_level` — по фитам (иначе по кораблям).
+/// Учитываются только забеги с записью расхода (была пара копий).
+pub fn use_stats(runs: &[RunSummary], uses: &HashMap<String, Vec<Consumable>>, fit_level: bool) -> Vec<UseStat> {
+    type Key = (Option<i32>, Option<String>, Option<u8>);
+    let mut groups: BTreeMap<Key, (String, Vec<&Vec<Consumable>>)> = BTreeMap::new();
+    for r in runs {
+        let Some(u) = uses.get(&r.id) else { continue };
+        if fit_level && r.fit_hash.is_none() {
+            continue;
+        }
+        let k = (r.ship_type_id, if fit_level { r.fit_hash.clone() } else { None }, r.tier);
+        let e = groups.entry(k).or_insert_with(|| (r.ship_name.clone().unwrap_or_else(|| "Неизвестно".into()), vec![]));
+        e.1.push(u);
+    }
+    let mut out = vec![];
+    for ((ship_type_id, fit_hash, tier), (ship, list)) in groups {
+        let n = list.len();
+        let mut types: BTreeMap<i32, (String, String)> = BTreeMap::new();
+        for u in &list {
+            for c in u.iter() {
+                types.entry(c.type_id).or_insert((c.name.clone(), c.kind.clone()));
+            }
+        }
+        for (t, (name, kind)) in types {
+            let v: Vec<i64> = list.iter().map(|u| u.iter().filter(|c| c.type_id == t).map(|c| c.qty).sum()).collect();
+            out.push(UseStat {
+                ship_type_id,
+                ship: ship.clone(),
+                fit_hash: fit_hash.clone(),
+                tier,
+                type_id: t,
+                name,
+                kind,
+                runs: n as u32,
+                avg: v.iter().sum::<i64>() as f64 / n as f64,
+                max: *v.iter().max().unwrap_or(&0),
+                p90: p90(&v),
+            });
+        }
+    }
+    out.sort_by(|a, b| a.ship.cmp(&b.ship).then(b.tier.cmp(&a.tier)).then(b.avg.total_cmp(&a.avg)));
+    out
+}
+
+/// Хватит ли расходника на забег. `have` — в трюме сейчас (`None` — неизвестно), `loaded` — заряжено в
+/// оружие по фиту (`None` — неизвестно, не вычитается).
+pub fn check_supply(s: &UseStat, have: Option<i64>, loaded: Option<i64>) -> SupplyCheck {
+    // запас 10 % к p90, но не больше, чем когда-либо тратил (иначе 1 бустер за забег → «нужно 2»)
+    let need = if s.runs >= P90_RUNS { (s.p90 * P90_MARGIN).min(s.max as f64) } else { s.max as f64 };
+    // в оружие заряжаются только заряды и паста; бустеры — нет
+    let loaded = if s.kind == "booster" { Some(0) } else { loaded };
+    let need_cargo = (need - loaded.unwrap_or(0) as f64).max(0.0);
+    let status = if s.runs < MIN_RUNS {
+        "few"
+    } else {
+        match have {
+            None => "unknown",
+            Some(m) if (m as f64) < need_cargo => "short",
+            Some(_) => "ok",
+        }
+    };
+    SupplyCheck {
+        type_id: s.type_id,
+        name: s.name.clone(),
+        kind: s.kind.clone(),
+        status: status.into(),
+        runs: s.runs,
+        avg: s.avg,
+        max: s.max,
+        p90: s.p90,
+        need: need_cargo.ceil() as i64,
+        have,
+        loaded: if s.kind == "booster" { None } else { loaded },
+    }
+}
+
+/// Самое критичное предупреждение: наибольшая доля нехватки.
+pub fn worst(v: &[SupplyCheck]) -> Option<SupplyCheck> {
+    v.iter()
+        .filter(|c| c.status == "short")
+        .max_by(|a, b| {
+            let f = |c: &SupplyCheck| (c.need - c.have.unwrap_or(0)) as f64 / c.need.max(1) as f64;
+            f(a).total_cmp(&f(b))
+        })
+        .cloned()
+}
+
+impl Store {
+    pub fn save_run_consumables(&self, char_id: u64, run_id: &str, v: &[Consumable]) -> Result<(), String> {
+        let j = serde_json::to_string(v).map_err(|x| x.to_string())?;
+        self.db
+            .execute("INSERT OR REPLACE INTO run_consumables(run_id,char_id,json) VALUES(?1,?2,?3)", params![run_id, char_id as i64, j])
+            .map(|_| ())
+            .map_err(|x| x.to_string())
+    }
+
+    /// Расход по забегам (только забеги с парой копий трюма).
+    pub fn run_consumables(&self) -> HashMap<String, Vec<Consumable>> {
+        let Ok(mut st) = self.db.prepare("SELECT run_id, json FROM run_consumables") else { return HashMap::new() };
+        st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map(|it| it.flatten().filter_map(|(id, j)| Some((id, serde_json::from_str(&j).ok()?))).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn run_consumables_of(&self, run_id: &str) -> Option<Vec<Consumable>> {
+        let j: String = self.db.query_row("SELECT json FROM run_consumables WHERE run_id=?1", [run_id], |r| r.get(0)).ok()?;
+        serde_json::from_str(&j).ok()
+    }
+
+    /// Расход по паре копий забега: заряженное по фиту забега учитывается при смене заряда.
+    pub(crate) fn record_consumption(&self, char_id: u64, run: &RunSummary, before: &CargoCopy, after: &CargoCopy) -> Result<(), String> {
+        // копии старых версий расходников не содержат — расход по ним неизвестен
+        if !before.consumables || !after.consumables {
+            return Ok(());
+        }
+        let loaded = run.fit_hash.as_deref().and_then(|h| self.fit(h)).map(|f| loaded_of(&f));
+        self.save_run_consumables(char_id, &run.id, &consumption(before, after, loaded.as_ref()))
+    }
+
+    /// Чек-лист «Готов к заходу?» персонажа между забегами.
+    /// `filament` — «сейчас жгу» (тир, погода); тир для статистики — он, иначе тир последнего забега.
+    pub fn readiness(&self, char_id: u64, last: Option<&RunSummary>, filament: Option<(u8, String)>) -> Readiness {
+        let end = last.map(run_end);
+        let copy = self.cargo_copies(char_id, "").pop();
+        let cargo_ok = copy.as_ref().is_some_and(|c| end.as_deref().is_none_or(|e| c.at.as_str() > e));
+        let mut r = Readiness {
+            cargo_copy_at: copy.as_ref().map(|c| c.at.clone()),
+            cargo_ok,
+            ship_type_id: last.and_then(|l| l.ship_type_id),
+            ship_name: last.and_then(|l| l.ship_name.clone()),
+            fit_hash: last.and_then(|l| l.fit_hash.clone()),
+            tier: filament.as_ref().map(|f| f.0).or(last.and_then(|l| l.tier)),
+            ..Default::default()
+        };
+        let snap = self.load_snapshot(char_id);
+        // филамент: выбранный + сколько таких в трюме (копия) или в ассетах (ESI)
+        if let Some((tier, weather)) = &filament {
+            let label = crate::tiers::filament_label(*tier, Some(weather));
+            r.filament = Some(label.clone());
+            let is_it = |name: &str| crate::run_loot::burn_label(name) == label;
+            if let Some(c) = copy.as_ref().filter(|_| cargo_ok) {
+                r.filament_qty = Some(c.items.iter().filter(|i| i.class == "filament" && is_it(&i.name)).map(|i| i.qty).sum());
+                r.filament_src = Some("copy".into());
+            } else if let Some(s) = &snap {
+                r.filament_qty =
+                    Some(s.counts.iter().filter(|(t, _)| self.type_row(**t).is_some_and(|row| is_it(&row.name))).map(|(_, n)| *n).sum());
+                r.filament_src = Some("esi".into());
+                r.filament_at = Some(s.taken_at.clone());
+            }
+        }
+        // сколько расходников есть: свежая копия трюма (с расходниками) → ESI-ассеты корабля
+        let ship_item = last.and_then(|l| l.ship_item_id);
+        let have: Option<HashMap<i32, i64>> = if let Some(c) = copy.as_ref().filter(|c| cargo_ok && c.consumables) {
+            r.supply_src = Some("copy".into());
+            r.supply_at = Some(c.at.clone());
+            let mut m = HashMap::new();
+            for i in c.items.iter().filter(|i| is_consumable_class(&i.class)) {
+                *m.entry(i.type_id).or_default() += i.qty;
+            }
+            Some(m)
+        } else if let (Some(s), Some(ship)) = (&snap, ship_item) {
+            r.supply_src = Some("esi".into());
+            r.supply_at = Some(s.taken_at.clone());
+            let mut m = HashMap::new();
+            for i in s.ship_items.iter().filter(|i| i.location_id == ship && i.flag == "Cargo") {
+                *m.entry(i.type_id).or_default() += i.qty;
+            }
+            Some(m)
+        } else {
+            None
+        };
+        let loaded = r.fit_hash.as_deref().and_then(|h| self.fit(h)).map(|f| loaded_of(&f));
+
+        // статистика: по фиту, если по нему достаточно забегов, иначе по кораблю; тир — как выбран
+        let Some(ship) = r.ship_type_id else { return r };
+        let runs = self.all_runs(None);
+        let uses = self.run_consumables();
+        let tier = r.tier;
+        let pick = |fit_level: bool| -> Vec<UseStat> {
+            let rs: Vec<RunSummary> = runs
+                .iter()
+                .filter(|x| x.ship_type_id == Some(ship) && (tier.is_none() || x.tier == tier))
+                .filter(|x| !fit_level || (x.fit_hash.is_some() && x.fit_hash == r.fit_hash))
+                .map(|x| RunSummary { tier, ..x.clone() })
+                .collect();
+            use_stats(&rs, &uses, fit_level)
+        };
+        let by_fit = if r.fit_hash.is_some() { pick(true) } else { vec![] };
+        let stats = if by_fit.first().is_some_and(|s| s.runs >= MIN_RUNS) { by_fit } else { pick(false) };
+        r.supply_runs = stats.first().map_or_else(
+            || runs.iter().filter(|x| x.ship_type_id == Some(ship) && (tier.is_none() || x.tier == tier) && uses.contains_key(&x.id)).count() as u32,
+            |s| s.runs,
+        );
+        r.supplies = stats
+            .iter()
+            .filter(|s| s.max > 0)
+            .map(|s| {
+                let l = loaded.as_ref().map(|m| m.get(&s.type_id).copied().unwrap_or(0));
+                check_supply(s, have.as_ref().map(|m| m.get(&s.type_id).copied().unwrap_or(0)), l)
+            })
+            .collect();
+        r.supplies.sort_by(|a, b| (b.status == "short").cmp(&(a.status == "short")).then(b.avg.total_cmp(&a.avg)));
+        r.warning = worst(&r.supplies);
+        r
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cargo::{parse_inventory, CargoCopy};
+
+    fn types() -> HashMap<String, TypeRow> {
+        let t = |id, name: &str, group: &str, cat| TypeRow { type_id: id, name: name.into(), group_id: 1, group_name: group.into(), category_id: cat };
+        HashMap::from([
+            ("Triglavian Survey Database".into(), t(48121, "Triglavian Survey Database", "Triglavian Data", 17)),
+            ("Chaotic Electrical Filament".into(), t(56133, "Chaotic Electrical Filament", "Abyssal Filaments", 17)),
+            ("Nanite Repair Paste".into(), t(28668, "Nanite Repair Paste", "Nanite Repair Paste", 8)),
+            ("BlastShot Condenser Pack M".into(), t(62290, "BlastShot Condenser Pack M", "Advanced Vorton Projector Charge", 8)),
+            ("ElectroPunch Ultra M".into(), t(62291, "ElectroPunch Ultra M", "Vorton Projector Charge", 8)),
+            ("Navy Cap Booster 400".into(), t(32014, "Navy Cap Booster 400", "Capacitor Booster Charge", 8)),
+            ("Agency 'Hardshell' TB5 Dose II".into(), t(46002, "Agency 'Hardshell' TB5 Dose II", "Booster", 20)),
+            ("Stasis Webifier II".into(), t(527, "Stasis Webifier II", "Stasis Web", 7)),
+        ])
+    }
+    fn copy(at: &str, txt: &str) -> CargoCopy {
+        CargoCopy::build(at, &parse_inventory(txt).unwrap(), &types())
+    }
+
+    #[test]
+    fn kinds() {
+        let ty = types();
+        assert_eq!(consumable_kind(&ty["Nanite Repair Paste"]), Some("paste"));
+        // паста — по группе/названию, даже если категория в справочнике другая
+        let p17 = TypeRow { category_id: 17, ..ty["Nanite Repair Paste"].clone() };
+        assert_eq!(consumable_kind(&p17), Some("paste"));
+        assert_eq!(consumable_kind(&ty["BlastShot Condenser Pack M"]), Some("charge"));
+        assert_eq!(consumable_kind(&ty["Navy Cap Booster 400"]), Some("charge"));
+        assert_eq!(consumable_kind(&ty["Agency 'Hardshell' TB5 Dose II"]), Some("booster"));
+        assert_eq!(consumable_kind(&ty["Stasis Webifier II"]), None);
+        assert_eq!(consumable_kind(&ty["Triglavian Survey Database"]), None);
+    }
+
+    #[test]
+    fn consumption_by_pair_of_copies() {
+        let b = copy("2026-12-05T10:00:00", "BlastShot Condenser Pack M\t900\nNanite Repair Paste\t300\nAgency 'Hardshell' TB5 Dose II\t3\nTriglavian Survey Database\t500\nChaotic Electrical Filament\t3\nStasis Webifier II\t1\nNavy Cap Booster 400\t10");
+        let a = copy("2026-12-05T10:22:00", "BlastShot Condenser Pack M\t640\nNanite Repair Paste\t260\nAgency 'Hardshell' TB5 Dose II\t2\nTriglavian Survey Database\t120\nChaotic Electrical Filament\t2\nNavy Cap Booster 400\t30");
+        assert!(b.consumables && a.consumables);
+        let u = consumption(&b, &a, None);
+        let q = |n: &str| u.iter().find(|c| c.name == n).map(|c| c.qty);
+        assert_eq!(q("BlastShot Condenser Pack M"), Some(260));
+        assert_eq!(q("Nanite Repair Paste"), Some(40));
+        assert_eq!(q("Agency 'Hardshell' TB5 Dose II"), Some(1), "бустеры считаются");
+        // переложенное: убыль лута, филаментов и модулей — не расход; рост кап-бустеров (докупил) — тоже
+        assert_eq!(q("Triglavian Survey Database"), None);
+        assert_eq!(q("Chaotic Electrical Filament"), None);
+        assert_eq!(q("Stasis Webifier II"), None);
+        assert_eq!(q("Navy Cap Booster 400"), None);
+        assert_eq!(u.len(), 3);
+        // лут по той же паре копий расходники не задевают
+        let (loot, burned, _) = crate::cargo::diff_copies(&b, &a);
+        assert!(loot.is_empty() && burned.len() == 1);
+    }
+
+    /// Заряженное в оружие в копии трюма не видно: сменили заряд — снятые вернулись в трюм (рост),
+    /// новые ушли в оружие и там остались. Это не расход.
+    #[test]
+    fn loaded_in_slots_is_not_false_consumption() {
+        let b = copy("2026-12-05T10:00:00", "BlastShot Condenser Pack M\t1000\nElectroPunch Ultra M\t1000");
+        let loaded = HashMap::from([(62291, 80i64)]); // по фиту: 4 орудия × 20 ElectroPunch
+        // в оружии был ElectroPunch, в конце зарядили BlastShot: 80 ElectroPunch вернулись в трюм,
+        // 80 BlastShot ушли в оружие — ни то, ни другое не выстрелено
+        let a2 = copy("2026-12-05T10:22:00", "BlastShot Condenser Pack M\t920\nElectroPunch Ultra M\t1080");
+        assert_eq!(consumption(&b, &a2, None)[0].qty, 80, "фит неизвестен — не вычитаем");
+        let u2 = consumption(&b, &a2, Some(&loaded));
+        assert!(u2.is_empty(), "смена заряда без стрельбы — расхода нет: {u2:?}");
+        // смена заряда + стрельба: BlastShot −480, ElectroPunch +80 вернулись → расход BlastShot 400
+        let a3 = copy("2026-12-05T10:22:00", "BlastShot Condenser Pack M\t520\nElectroPunch Ultra M\t1080");
+        let u3 = consumption(&b, &a3, Some(&loaded));
+        assert_eq!(u3.iter().map(|c| (c.name.as_str(), c.qty)).collect::<Vec<_>>(), vec![("BlastShot Condenser Pack M", 400)]);
+        // в оружии было не больше, чем по фиту: вернулось 200 (докупил/переложил), вычитаем только 80
+        let a4 = copy("2026-12-05T10:22:00", "BlastShot Condenser Pack M\t520\nElectroPunch Ultra M\t1200");
+        let u4 = consumption(&b, &a4, Some(&loaded));
+        assert_eq!(u4[0].qty, 400);
+        // паста и бустеры смену заряда не компенсируют
+        let b5 = copy("2026-12-05T10:00:00", "Nanite Repair Paste\t100\nElectroPunch Ultra M\t1000");
+        let a5 = copy("2026-12-05T10:22:00", "Nanite Repair Paste\t60\nElectroPunch Ultra M\t1080");
+        assert_eq!(consumption(&b5, &a5, Some(&loaded))[0].qty, 40);
+        // старые копии (без расходников) расход не дают
+        let mut old = b.clone();
+        old.consumables = false;
+        let s = Store::memory().unwrap();
+        let r = run("r1", 1, None);
+        s.record_consumption(1, &r, &old, &a2).unwrap();
+        assert!(s.run_consumables().is_empty());
+    }
+
+    fn run(id: &str, ship: i32, tier: Option<u8>) -> RunSummary {
+        let mut r: RunSummary = serde_json::from_value(serde_json::json!({
+            "id": id, "char_id": 1, "char_name": "x", "started_at": "2026-12-05T10:00:00", "ended_at": "2026-12-05T10:18:00", "duration_s": 1080,
+            "status": "completed", "weather": null, "weather_level": null, "rooms": [], "dmg_out": 0, "dmg_in": 0, "loot_isk": null
+        }))
+        .unwrap();
+        r.ship_type_id = Some(ship);
+        r.ship_name = Some("Gila".into());
+        r.tier = tier;
+        r
+    }
+    fn uses(v: &[i64]) -> (Vec<RunSummary>, HashMap<String, Vec<Consumable>>) {
+        let runs: Vec<RunSummary> = (0..v.len()).map(|i| run(&format!("r{i}"), 17715, Some(5))).collect();
+        let m = v
+            .iter()
+            .enumerate()
+            .map(|(i, q)| {
+                let list = if *q > 0 { vec![Consumable { type_id: 62290, name: "BlastShot Condenser Pack M".into(), kind: "charge".into(), qty: *q }] } else { vec![] };
+                (format!("r{i}"), list)
+            })
+            .collect();
+        (runs, m)
+    }
+
+    #[test]
+    fn stats_avg_max_p90() {
+        let (runs, m) = uses(&[100, 200, 300, 400, 500, 600, 700, 800, 900, 0]);
+        let s = use_stats(&runs, &m, false);
+        assert_eq!(s.len(), 1);
+        assert_eq!((s[0].runs, s[0].max), (10, 900));
+        assert_eq!(s[0].avg, 450.0, "забег без расхода — 0, тоже в среднем");
+        assert_eq!(s[0].p90, 800.0);
+        // другой тир — отдельная группа; забеги без пары копий не считаются
+        let mut runs2 = runs.clone();
+        runs2.push(run("x", 17715, Some(4)));
+        runs2.push(run("nopair", 17715, Some(5)));
+        let mut m2 = m.clone();
+        m2.insert("x".into(), vec![Consumable { type_id: 62290, name: "BlastShot Condenser Pack M".into(), kind: "charge".into(), qty: 50 }]);
+        let s2 = use_stats(&runs2, &m2, false);
+        assert_eq!(s2.len(), 2);
+        assert_eq!(s2.iter().find(|x| x.tier == Some(5)).unwrap().runs, 10);
+        assert_eq!(s2.iter().find(|x| x.tier == Some(4)).unwrap().max, 50);
+        assert_eq!(p90(&[5]), 5.0);
+        assert_eq!(p90(&[1, 2, 3, 4, 5]), 5.0);
+    }
+
+    #[test]
+    fn warning_rule() {
+        // мало данных: 2 забега
+        let (runs, m) = uses(&[300, 500]);
+        let s = &use_stats(&runs, &m, false)[0];
+        let c = check_supply(s, Some(10), None);
+        assert_eq!((c.status.as_str(), c.runs), ("few", 2));
+        // 3 забега: порог — максимум 500
+        let (runs, m) = uses(&[300, 500, 400]);
+        let s = &use_stats(&runs, &m, false)[0];
+        assert_eq!(check_supply(s, Some(500), None).status, "ok", "хватает");
+        let c = check_supply(s, Some(320), None);
+        assert_eq!((c.status.as_str(), c.need, c.have), ("short", 500, Some(320)), "не хватает");
+        assert_eq!(check_supply(s, None, None).status, "unknown");
+        // вычет заряженного в оружие: 500 − 200 в слотах = 300 нужно в трюме
+        let c = check_supply(s, Some(320), Some(200));
+        assert_eq!((c.status.as_str(), c.need, c.loaded), ("ok", 300, Some(200)));
+        // ≥ 5 забегов: p90 × 1.1, а не редкий выброс-максимум
+        let (runs, m) = uses(&[300, 310, 290, 305, 295, 300, 1500, 300, 310, 300]);
+        let s = &use_stats(&runs, &m, false)[0];
+        assert_eq!(s.max, 1500);
+        let c = check_supply(s, Some(400), None);
+        assert_eq!((c.status.as_str(), c.need), ("ok", 341), "p90 310 × 1.1");
+        assert_eq!(check_supply(s, Some(300), None).status, "short");
+        // ровно 1 за забег (бустер): p90 × 1.1 не превращается в «нужно 2»
+        let (runs1, m1) = uses(&[1, 1, 1, 1, 1, 1]);
+        let one = &use_stats(&runs1, &m1, false)[0];
+        assert_eq!(check_supply(one, Some(1), None).status, "ok");
+        assert_eq!(check_supply(one, Some(0), None).status, "short");
+        // бустер: в оружие не заряжается — заряженное не вычитается
+        let b = UseStat { kind: "booster".into(), ..s.clone() };
+        assert_eq!(check_supply(&b, Some(300), Some(200)).loaded, None);
+        // самое критичное — с наибольшей долей нехватки
+        let w = worst(&[check_supply(s, Some(300), None), check_supply(&UseStat { name: "Paste".into(), ..s.clone() }, Some(10), None)]).unwrap();
+        assert_eq!(w.name, "Paste");
+    }
+
+    /// Копия «после выхода» → лут забега и расход по той же паре; расход не входит в итог забега.
+    #[test]
+    fn cargo_copy_records_consumption_not_profit() {
+        let s = Store::memory().unwrap();
+        s.upsert_run(&run("a", 17715, Some(5)), false).unwrap();
+        let price = |_: &[i32]| HashMap::from([(48121, 100_000.0), (56133, 25_000_000.0), (62290, 1_000.0)]);
+        s.process_cargo_copy(1, "x", copy("2026-12-05T09:58:00", "BlastShot Condenser Pack M\t900\nTriglavian Survey Database\t100\nChaotic Electrical Filament\t2"), false, &price).unwrap();
+        let o = s
+            .process_cargo_copy(1, "x", copy("2026-12-05T10:20:00", "BlastShot Condenser Pack M\t600\nTriglavian Survey Database\t200\nChaotic Electrical Filament\t1"), false, &price)
+            .unwrap();
+        assert_eq!((o.kind.as_str(), o.isk_net), ("run", 10_000_000.0 - 25_000_000.0), "заряды в профит не входят");
+        let mut v = s.all_runs(Some(1));
+        s.attach_loot(&mut v);
+        assert_eq!(v[0].consumables.as_ref().unwrap().iter().map(|c| (c.name.as_str(), c.qty)).collect::<Vec<_>>(), vec![("BlastShot Condenser Pack M", 300)]);
+        let st = s.stats(None, None);
+        assert_eq!(st.by_consumable.len(), 1);
+        assert_eq!((st.by_consumable[0].runs, st.by_consumable[0].max), (1, 300));
+    }
+
+    #[test]
+    fn readiness_from_copy_and_esi() {
+        let s = Store::memory().unwrap();
+        // 3 забега Gila T5 с парой копий: тратили 300/500/400 BlastShot
+        for (i, q) in [300, 500, 400].iter().enumerate() {
+            let mut r = run(&format!("r{i}"), 17715, Some(5));
+            r.ship_item_id = Some(777);
+            s.upsert_run(&RunSummary { started_at: format!("2026-12-05T1{i}:00:00"), ended_at: Some(format!("2026-12-05T1{i}:18:00")), ..r }, false).unwrap();
+            s.save_run_consumables(1, &format!("r{i}"), &[Consumable { type_id: 62290, name: "BlastShot Condenser Pack M".into(), kind: "charge".into(), qty: *q }]).unwrap();
+        }
+        let last = s.all_runs(Some(1)).pop().unwrap();
+        assert_eq!(last.id, "r2");
+        // копии после последнего забега нет — трюм ✗, данных о трюме нет
+        let r = s.readiness(1, Some(&last), Some((5, "Electrical".into())));
+        assert!(!r.cargo_ok);
+        assert_eq!(r.filament.as_deref(), Some("Chaotic Electrical"));
+        assert_eq!(r.supply_runs, 3);
+        assert_eq!(r.supplies[0].status, "unknown");
+        // ESI: в трюме корабля по снимку ассетов 600 — хватает; 1 филамент на складе
+        let snap = crate::profit::AssetSnapshot {
+            taken_at: "2026-12-05T12:10:00".into(),
+            ship_items: vec![
+                crate::profit::ShipItem { item_id: 1, type_id: 62290, location_id: 777, flag: "Cargo".into(), qty: 600, singleton: false },
+                crate::profit::ShipItem { item_id: 2, type_id: 62290, location_id: 777, flag: "HiSlot0".into(), qty: 40, singleton: false },
+            ],
+            ..Default::default()
+        };
+        s.save_snapshot(1, &snap).unwrap();
+        let r = s.readiness(1, Some(&last), Some((5, "Electrical".into())));
+        assert_eq!((r.supply_src.as_deref(), r.supply_at.as_deref()), (Some("esi"), Some("2026-12-05T12:10:00")));
+        assert_eq!((r.supplies[0].status.as_str(), r.supplies[0].have), ("ok", Some(600)), "в слоте — не трюм");
+        assert!(r.warning.is_none());
+        // свежая копия: 320 BlastShot и 2 филамента → ⚠ не хватит (максимум 500)
+        s.save_cargo_copy(1, &copy("2026-12-05T12:25:00", "BlastShot Condenser Pack M\t320\nChaotic Electrical Filament\t2")).unwrap();
+        let r = s.readiness(1, Some(&last), Some((5, "Electrical".into())));
+        assert!(r.cargo_ok);
+        assert_eq!((r.filament_qty, r.filament_src.as_deref()), (Some(2), Some("copy")));
+        assert_eq!(r.supply_src.as_deref(), Some("copy"));
+        let w = r.warning.expect("предупреждение");
+        assert_eq!((w.name.as_str(), w.need, w.have), ("BlastShot Condenser Pack M", 500, Some(320)));
+        // другой тир — мало данных
+        let r = s.readiness(1, Some(&last), Some((4, "Electrical".into())));
+        assert_eq!((r.supply_runs, r.supplies.len(), r.warning.is_none()), (0, 0, true));
+    }
+}

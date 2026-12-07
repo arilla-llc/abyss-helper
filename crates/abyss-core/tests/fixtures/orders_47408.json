@@ -1,0 +1,3 @@
+[
+  {"order_id": 4, "type_id": 47408, "location_id": 60008494, "price": 2000000.0, "is_buy_order": true, "volume_remain": 3, "volume_total": 3, "duration": 90, "issued": "2026-12-01T00:00:00Z", "min_volume": 1, "range": "region", "system_id": 30002187}
+]

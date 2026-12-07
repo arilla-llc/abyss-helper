@@ -1,0 +1,3 @@
+# Client ID приложения EVE SSO (developers.eveonline.com), встраивается при сборке. Не секрет (PKCE).
+# Переменная окружения EVE_CLIENT_ID при сборке важнее этого файла.
+fdb503294f5d49f38cde1dc063c2756b

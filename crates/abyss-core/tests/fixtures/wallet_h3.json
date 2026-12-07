@@ -1,0 +1,9 @@
+[
+  {"transaction_id": 7001, "date": "2026-11-10T12:00:00Z", "type_id": 48121, "quantity": 30, "unit_price": 110000.0, "is_buy": false, "is_personal": true, "client_id": 1, "journal_ref_id": 1, "location_id": 60003760},
+  {"transaction_id": 7002, "date": "2026-11-20T12:00:00Z", "type_id": 47762, "quantity": 6, "unit_price": 1400000.0, "is_buy": true, "is_personal": true, "client_id": 1, "journal_ref_id": 2, "location_id": 60003760},
+  {"transaction_id": 7003, "date": "2026-11-25T12:00:00Z", "type_id": 48121, "quantity": 10, "unit_price": 90000.0, "is_buy": true, "is_personal": true, "client_id": 1, "journal_ref_id": 3, "location_id": 60003760},
+  {"transaction_id": 7004, "date": "2026-11-26T12:00:00Z", "type_id": 48121, "quantity": 15, "unit_price": 105000.0, "is_buy": false, "is_personal": true, "client_id": 1, "journal_ref_id": 4, "location_id": 60003760},
+  {"transaction_id": 7005, "date": "2026-12-01T12:00:00Z", "type_id": 47702, "quantity": 1, "unit_price": 50000000.0, "is_buy": false, "is_personal": true, "client_id": 1, "journal_ref_id": 5, "location_id": 60003760},
+  {"transaction_id": 7006, "date": "2026-12-02T12:00:00Z", "type_id": 34, "quantity": 1000, "unit_price": 4.0, "is_buy": false, "is_personal": true, "client_id": 1, "journal_ref_id": 6, "location_id": 60003760},
+  {"transaction_id": 7007, "date": "2026-12-05T10:30:00Z", "type_id": 48121, "quantity": 2, "unit_price": 120000.0, "is_buy": false, "is_personal": true, "client_id": 1, "journal_ref_id": 7, "location_id": 60003760}
+]

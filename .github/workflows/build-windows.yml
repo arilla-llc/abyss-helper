@@ -1,0 +1,77 @@
+name: Build Windows
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+# По умолчанию — только чтение; запись нужна лишь job-у сборки (черновик релиза по тегу).
+# Триггеров pull_request / pull_request_target нет: код из форков с этим токеном не запускается.
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+
+      - name: Cache npm
+        uses: actions/cache@v4
+        with:
+          path: ~/AppData/Local/npm-cache
+          key: npm-${{ runner.os }}-${{ hashFiles('package-lock.json', 'ui/package-lock.json') }}
+          restore-keys: npm-${{ runner.os }}-
+
+      - name: Install root deps (Tauri CLI)
+        shell: bash
+        run: |
+          if [ -f package-lock.json ]; then npm ci; else npm install; fi
+
+      - name: Install UI deps
+        shell: bash
+        run: |
+          if [ -f ui/package-lock.json ]; then npm ci --prefix ui; else npm install --prefix ui; fi
+
+      - name: Build (tauri-action)
+        id: tauri
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Встроенный Client ID EVE SSO и контакт для User-Agent (переменные репозитория, не секреты:
+          # PKCE без секрета). Пусто — берутся src-tauri/esi_client_id.txt / esi_contact.txt.
+          EVE_CLIENT_ID: ${{ vars.EVE_CLIENT_ID }}
+          EVE_CONTACT: ${{ vars.EVE_CONTACT }}
+        with:
+          projectPath: "."
+          tauriScript: "npx @tauri-apps/cli"
+          # Релиз создаётся только для тегов v*; при ручном запуске — только артефакты.
+          tagName: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
+          releaseName: "Abyss Helper ${{ github.ref_name }}"
+          releaseBody: "Установщики для Windows: NSIS (*-setup.exe) и MSI."
+          releaseDraft: true
+          prerelease: false
+
+      - name: Upload installers
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: abyss-helper-windows
+          path: |
+            target/release/bundle/nsis/*.exe
+            target/release/bundle/msi/*.msi
+          if-no-files-found: error

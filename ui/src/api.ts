@@ -1,0 +1,268 @@
+// Обёртка над Tauri: в приложении — invoke/listen, в браузере — мок.
+// Аргументы команд отправляются и в camelCase (по умолчанию Tauri 2), и в snake_case —
+// лишние ключи Tauri игнорирует, так что подойдут обе сигнатуры на стороне Rust.
+
+import type { CargoOutcome, CurrentFilament, EsiAppInfo, EsiCharacter, Fit, Fitting, ProfitMode, ProfitReport, RunSummary, Settings, Snapshot, Stats } from './types';
+import { MockBackend, mockMode } from './mock';
+
+export const isTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+
+let mock: MockBackend | null = null;
+const getMock = () => (mock ??= new MockBackend(mockMode()));
+
+async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  const { invoke } = await import('@tauri-apps/api/core');
+  return invoke<T>(cmd, args);
+}
+
+export async function getSnapshot(): Promise<Snapshot> {
+  return isTauri ? call('get_snapshot') : getMock().snapshot();
+}
+
+/** Подписка на событие `snapshot` (раз в секунду). Возвращает функцию отписки. */
+export function subscribeSnapshot(cb: (s: Snapshot) => void): () => void {
+  if (!isTauri) {
+    const m = getMock();
+    cb(m.snapshot());
+    const t = setInterval(() => { m.step(); cb(m.snapshot()); }, 1000);
+    return () => clearInterval(t);
+  }
+  let unlisten: (() => void) | null = null;
+  let cancelled = false;
+  getSnapshot().then((s) => !cancelled && cb(s)).catch(console.error);
+  import('@tauri-apps/api/event').then(({ listen }) =>
+    listen<Snapshot>('snapshot', (e) => cb(e.payload)).then((u) => {
+      if (cancelled) u(); else unlisten = u;
+    }),
+  );
+  return () => { cancelled = true; unlisten?.(); };
+}
+
+export async function getRuns(limit = 200, offset = 0, charId?: number, tier?: number): Promise<RunSummary[]> {
+  if (!isTauri) return getMock().runs(limit, offset, charId, tier);
+  return call('get_runs', { limit, offset, charId: charId ?? null, char_id: charId ?? null, tier: tier ?? null });
+}
+
+export async function getStats(charId?: number, days?: number, tier?: number): Promise<Stats> {
+  if (!isTauri) return getMock().stats(charId, days, tier);
+  return call('get_stats', { charId: charId ?? null, char_id: charId ?? null, days: days ?? null, tier: tier ?? null });
+}
+
+/** «Сейчас жгу». С charId — закрепить и за идущим забегом этого персонажа, без — за всеми идущими. null — сбросить. */
+export async function setCurrentFilament(f: Pick<CurrentFilament, 'tier' | 'weather'> | null, charId?: number): Promise<void> {
+  if (!isTauri) return getMock().setCurrentFilament(f, charId);
+  await call('set_current_filament', { filament: f, charId: charId ?? null, char_id: charId ?? null });
+}
+
+/** Ручной тир прошлого забега; tier = null — вернуть автоматический. */
+export async function setRunTier(runId: string, tier: number | null, weather: string | null): Promise<void> {
+  if (!isTauri) return getMock().setRunTier(runId, tier, weather);
+  await call('set_run_tier', { runId, run_id: runId, tier, weather });
+}
+
+/** Лут группы своих окон: split — делить поровну, own — у каждого свой; remember — для этой связки персонажей. */
+export async function setGroupSplit(groupId: string, mode: 'split' | 'own' | null, remember = true): Promise<void> {
+  if (!isTauri) return getMock().setGroupSplit(groupId, mode);
+  await call('set_group_split', { groupId, group_id: groupId, mode, remember });
+}
+
+/** Сколько человек делили лут забега (вместе с тобой): доля 1/N; null — сбросить. */
+export async function setRunShare(runId: string, size: number | null): Promise<void> {
+  if (!isTauri) return getMock().setRunShare(runId, size);
+  await call('set_run_share', { runId, run_id: runId, size });
+}
+
+/** Показать/скрыть оверлей (крестик, кнопка в главном окне). */
+export async function setOverlayVisible(visible: boolean): Promise<void> {
+  if (!isTauri) { getMock().overlayVisible = visible; return; }
+  await call('set_overlay_visible', { visible });
+}
+
+export async function overlayVisible(): Promise<boolean> {
+  if (!isTauri) return getMock().overlayVisible;
+  return call('overlay_visible');
+}
+
+/** Событие `overlay_visible`. Возвращает функцию отписки. */
+export function subscribeOverlayVisible(cb: (v: boolean) => void): () => void {
+  if (!isTauri) return () => {};
+  let unlisten: (() => void) | null = null;
+  let cancelled = false;
+  import('@tauri-apps/api/event').then(({ listen }) =>
+    listen<boolean>('overlay_visible', (e) => cb(e.payload)).then((u) => {
+      if (cancelled) u(); else unlisten = u;
+    }),
+  );
+  return () => { cancelled = true; unlisten?.(); };
+}
+
+export async function getSettings(): Promise<Settings> {
+  return isTauri ? call('get_settings') : { ...getMock().settings };
+}
+
+export async function saveSettings(settings: Settings): Promise<void> {
+  if (!isTauri) return getMock().saveSettings(settings);
+  await call('save_settings', { settings });
+}
+
+/** Изменить часть настроек поверх актуальных (не затирая чужие поля устаревшей копией). */
+export async function patchSettings(patch: Partial<Settings>): Promise<Settings> {
+  const next = { ...(await getSettings()), ...patch };
+  await saveSettings(next);
+  return next;
+}
+
+export async function setLogsDir(path: string): Promise<void> {
+  if (!isTauri) {
+    const m = getMock();
+    return m.saveSettings({ ...m.settings, logs_dir: path });
+  }
+  await call('set_logs_dir', { path });
+}
+
+export async function nextRoom(charId: number): Promise<void> {
+  if (!isTauri) return getMock().nextRoom(charId);
+  await call('next_room', { charId, char_id: charId });
+}
+
+export async function setClickThrough(enabled: boolean): Promise<void> {
+  if (!isTauri) { getMock().clickThrough = enabled; return; }
+  await call('set_click_through', { enabled, value: enabled });
+}
+
+/** Показать главное окно; tab — сразу переключить на вкладку (событие `main_tab` из окна-источника). */
+export async function openMain(tab?: 'now' | 'runs' | 'stats' | 'settings'): Promise<void> {
+  if (!isTauri) { location.hash = tab ? `#/main/${tab}` : '#/main'; return; }
+  await call('open_main');
+  if (tab) {
+    const { emit } = await import('@tauri-apps/api/event');
+    await emit('main_tab', tab).catch(() => {});
+  }
+}
+
+/** Событие `main_tab` — оверлей просит главное окно открыть вкладку. Возвращает функцию отписки. */
+export function subscribeMainTab(cb: (tab: string) => void): () => void {
+  if (!isTauri) return () => {};
+  let unlisten: (() => void) | null = null;
+  let cancelled = false;
+  import('@tauri-apps/api/event').then(({ listen }) =>
+    listen<string>('main_tab', (e) => cb(e.payload)).then((u) => {
+      if (cancelled) u(); else unlisten = u;
+    }),
+  );
+  return () => { cancelled = true; unlisten?.(); };
+}
+
+export async function openOverlay(): Promise<void> {
+  if (!isTauri) { location.hash = '#/overlay'; return; }
+  await call('open_overlay');
+}
+
+export async function exportRuns(): Promise<string> {
+  if (!isTauri) return JSON.stringify(getMock().runs(100000, 0), null, 2);
+  return call('export_runs');
+}
+
+// ── EVE ESI ──
+
+/** Профит: mode «earned» (по умолчанию) — заработано по дням игры, «cash» — денежный поток по датам сделок. */
+export async function getProfit(days?: number, charId?: number, mode: ProfitMode = 'earned', tier?: number): Promise<ProfitReport> {
+  if (!isTauri) return getMock().profit(days, charId, mode, tier);
+  return call('get_profit', { days: days ?? null, charId: charId ?? null, char_id: charId ?? null, mode, tier: tier ?? null });
+}
+
+/** Вход через EVE SSO: открывает браузер и ждёт до 5 минут. */
+export async function esiLogin(): Promise<EsiCharacter> {
+  if (!isTauri) return getMock().esiLogin();
+  return call('esi_login');
+}
+
+/** Встроен ли в сборку Client ID EVE SSO (тогда вход — одной кнопкой). */
+export async function esiAppInfo(): Promise<EsiAppInfo> {
+  if (!isTauri) return getMock().esiAppInfo();
+  return call('esi_app_info');
+}
+
+export async function esiCharacters(): Promise<EsiCharacter[]> {
+  if (!isTauri) return getMock().esiChars();
+  return call('esi_characters');
+}
+
+/** Нужен вход: никого не подключено или у всех вход устарел (нужно войти заново). */
+export function esiNeedsLogin(chars: EsiCharacter[]): boolean {
+  return chars.length === 0 || chars.every((c) => !!c.error && /устарел|заново/i.test(c.error));
+}
+
+export async function esiLogout(charId: number): Promise<void> {
+  if (!isTauri) return getMock().esiLogout(charId);
+  await call('esi_logout', { charId, char_id: charId });
+}
+
+/** «Обновить сейчас» — не чаще, чем позволяет кэш ESI (~1 ч). */
+export async function esiSyncNow(): Promise<EsiCharacter[]> {
+  if (!isTauri) return getMock().esiSyncNow();
+  return call('esi_sync_now');
+}
+
+export async function esiFittings(charId: number): Promise<Fitting[]> {
+  if (!isTauri) return getMock().fittings(charId);
+  return call('esi_fittings', { charId, char_id: charId });
+}
+
+/** Фит по хэшу (у забега — `fit_hash`). */
+export async function getFit(fitHash: string): Promise<Fit | null> {
+  if (!isTauri) return getMock().fit(fitHash);
+  return call('get_fit', { fitHash, fit_hash: fitHash });
+}
+
+/** Текущий фит персонажа: последний корабль (ESI) + последний снимок ассетов. */
+export async function getCurrentFit(charId: number): Promise<Fit | null> {
+  if (!isTauri) return getMock().currentFit(charId);
+  return call('get_current_fit', { charId, char_id: charId });
+}
+
+/** Скопировать текст в буфер обмена (EFT). */
+export async function copyText(text: string): Promise<void> {
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    // запасной путь для окружений без Clipboard API
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand('copy');
+    ta.remove();
+  }
+}
+
+/** Событие `esi_status` после фоновой синхронизации. Возвращает функцию отписки. */
+export function subscribeEsi(cb: (chars: EsiCharacter[]) => void): () => void {
+  if (!isTauri) return () => {};
+  let unlisten: (() => void) | null = null;
+  let cancelled = false;
+  import('@tauri-apps/api/event').then(({ listen }) =>
+    listen<EsiCharacter[]>('esi_status', (e) => cb(e.payload)).then((u) => {
+      if (cancelled) u(); else unlisten = u;
+    }),
+  );
+  return () => { cancelled = true; unlisten?.(); };
+}
+
+/** Событие `cargo_copy` — копия трюма (Ctrl+C) обработана. Возвращает функцию отписки. */
+export function subscribeCargo(cb: (o: CargoOutcome) => void): () => void {
+  if (!isTauri) {
+    const t = window.setTimeout(() => { const o = getMock().cargoToast(); if (o) cb(o); }, 700);
+    return () => window.clearTimeout(t);
+  }
+  let unlisten: (() => void) | null = null;
+  let cancelled = false;
+  import('@tauri-apps/api/event').then(({ listen }) =>
+    listen<CargoOutcome>('cargo_copy', (e) => cb(e.payload)).then((u) => {
+      if (cancelled) u(); else unlisten = u;
+    }),
+  );
+  return () => { cancelled = true; unlisten?.(); };
+}

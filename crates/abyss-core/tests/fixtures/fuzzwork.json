@@ -1,0 +1,6 @@
+{
+  "48121": {"buy": {"weightedAverage": "98000", "max": "100000.0", "min": "50000", "volume": "5000", "orderCount": "12", "percentile": "99900"},
+            "sell": {"weightedAverage": "125000", "max": "300000", "min": "118000.0", "volume": "4000", "orderCount": "30", "percentile": "118500"}},
+  "47408": {"buy": {"weightedAverage": "0", "max": "0", "min": "0", "volume": "0", "orderCount": "0", "percentile": "0"},
+            "sell": {"weightedAverage": "0", "max": "0", "min": "0", "volume": "0", "orderCount": "0", "percentile": "0"}}
+}
