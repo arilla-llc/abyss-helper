@@ -15,6 +15,10 @@
 //! до подключения + точный учёт после; склад не учитывается.
 //!
 //! Выбранный тир: суммы каждого дня умножаются на долю времени забегов этого тира в дне (как `by_tier`).
+//!
+//! Настройки отчётов ([`ReportOpts`], из `Settings`): оценка «до подключения» (история продаж, склад)
+//! учитывается только при `include_estimate` (по умолчанию выключено — только точный учёт: снимки ESI и
+//! копии трюма); `stats_from` — «начало учёта»: дни раньше не входят ни в один отчёт (ничего не удаляется).
 
 use crate::ledger::{DayIsk, EventRow};
 use crate::model::*;
@@ -97,6 +101,9 @@ struct DayAcc {
     run_time_s: i64,
     tier_runs: u32,
     tier_time_s: i64,
+    /// Время забегов с известным лутом (после точки отсчёта ESI или по копиям трюма) — для ISK/ч.
+    acc_time_s: i64,
+    tier_acc_time_s: i64,
     mutated: i64,
     items: Items,
 }
@@ -107,7 +114,7 @@ impl DayAcc {
             *x *= f;
         }
         let b = &mut self.bd;
-        for x in [&mut b.sold, &mut b.stock, &mut b.dropped, &mut b.burned, &mut b.shared] {
+        for x in [&mut b.sold, &mut b.stock, &mut b.dropped, &mut b.burned, &mut b.shared, &mut b.supplies] {
             *x *= f;
         }
     }
@@ -119,10 +126,26 @@ fn add_bd(a: &mut ProfitBreakdown, b: &ProfitBreakdown) {
     a.dropped += b.dropped;
     a.burned += b.burned;
     a.shared += b.shared;
+    a.supplies += b.supplies;
 }
 
 fn parse_iso(s: &str) -> Option<NaiveDateTime> {
     NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S").ok()
+}
+
+/// Забеги с известным лутом: после точки отсчёта ESI персонажа или с лутом по копиям трюма.
+/// Только их время идёт в ISK/ч (забеги до подключения без копий не разбавляют его нулём).
+pub(crate) struct Accounted {
+    since: HashMap<u64, String>,
+    clip: std::collections::HashSet<String>,
+}
+
+impl Accounted {
+    pub fn has(&self, r: &RunSummary) -> bool {
+        self.clip.contains(&r.id)
+            || r.group.as_ref().is_some_and(|g| g.run_ids.iter().any(|x| self.clip.contains(x)))
+            || self.since.get(&r.char_id).is_some_and(|s| r.started_at.as_str() >= s.as_str())
+    }
 }
 
 /// Оценка периода истории одного персонажа.
@@ -139,6 +162,32 @@ struct Estimate {
 }
 
 impl Store {
+    /// Какие забеги с известным лутом (для ISK/ч).
+    pub(crate) fn accounted(&self) -> Accounted {
+        let mut since: HashMap<u64, String> = HashMap::new();
+        for c in self.all_ids("esi_history") {
+            if let Some(h) = self.history_info(c) {
+                since.insert(c, h.baseline_at);
+            }
+        }
+        if let Ok(mut st) = self.db.prepare("SELECT char_id, MIN(from_at) FROM asset_windows GROUP BY char_id") {
+            for (c, f) in st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))).map(|it| it.flatten().collect::<Vec<_>>()).unwrap_or_default() {
+                since.entry(c as u64).or_insert(f);
+            }
+        }
+        for c in self.snapshot_chars() {
+            if let Some(s) = self.snapshot_at(c) {
+                since.entry(c).or_insert(s);
+            }
+        }
+        let clip = self
+            .db
+            .prepare("SELECT run_id FROM run_loot WHERE source='clipboard'")
+            .and_then(|mut st| st.query_map([], |r| r.get::<_, String>(0)).map(|it| it.flatten().collect()))
+            .unwrap_or_default();
+        Accounted { since, clip }
+    }
+
     /// Лут на складе в момент подключения по предметам. Для подключений до версии с
     /// `HistoryInfo.stock_items` — восстановлен из склада сейчас: минус выпавшее (точный учёт) и
     /// купленное после подключения, плюс проданное после; ISK приведён к `stock_isk`.
@@ -220,7 +269,13 @@ impl Store {
 
     /// Отчёт о профите для персонажа (`None` — все).
     pub fn profit_report(&self, char_id: Option<u64>, q: ProfitQuery) -> ProfitReport {
+        let opts = self.opts();
         let from = q.days.map(|d| (chrono::Local::now() - Duration::days(d as i64)).format("%Y-%m-%d").to_string());
+        // «начало учёта» — позже периода
+        let from = match (from, opts.stats_from.clone()) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
         let in_range = |day: &str| from.as_deref().is_none_or(|f| day >= f);
         let earned = q.mode == ProfitMode::Earned;
         // есть снимок ассетов (ESI) или лут по копиям трюма
@@ -233,7 +288,7 @@ impl Store {
             None => self.all_ids("esi_history"),
         };
         let hist_info: Vec<(u64, HistoryInfo)> = hist_ids.into_iter().filter_map(|c| self.history_info(c).map(|h| (c, h))).collect();
-        let estimated: Vec<u64> = if earned { hist_info.iter().map(|(c, _)| *c).collect() } else { vec![] };
+        let estimated: Vec<u64> = if earned && opts.include_estimate { hist_info.iter().map(|(c, _)| *c).collect() } else { vec![] };
 
         let events = self.events_since(char_id, "");
         let runs = self.all_runs(char_id);
@@ -244,7 +299,8 @@ impl Store {
         // события по датам: точный учёт; в «Деньгах» — и история продаж
         for ev in &events {
             let hist = ev.source == "history";
-            if hist && estimated.contains(&ev.char_id) {
+            // история продаж — только если включена оценка «до подключения»
+            if hist && (!opts.include_estimate || estimated.contains(&ev.char_id)) {
                 continue;
             }
             let day = local_day(&ev.at);
@@ -283,26 +339,44 @@ impl Store {
         // лут по копиям трюма, ещё не подтверждённый ESI, — сразу в день (подтвердится — уже в событиях выше)
         for cp in self.clipboard_pending(char_id) {
             let day = local_day(&cp.at);
-            let (i, o) = (cp.isk_in(), cp.isk_out());
+            let (i, o, sup) = (cp.isk_in(), cp.isk_out(), cp.isk_supplies());
             let d = days.entry(day.clone()).or_default();
             d.exact_in += i;
             d.exact_out += o;
             d.bd.dropped += i;
-            d.bd.burned += o;
+            d.bd.burned += o - sup;
+            d.bd.supplies += sup;
             d.has_exact = true;
             let burns: Vec<(i32, String, f64, f64)> = cp.burned.iter().map(|b| {
                 let name = format!("{} Filament", b.name);
                 (self.type_by_name(&name).map(|t| t.type_id).unwrap_or(0), name, b.qty, b.isk)
             }).collect();
             for it in &cp.items {
-                add_item(&mut d.items, "loot", it.type_id, &it.name, "clipboard", it.qty, it.isk);
+                let kind = if it.mutated { "mutated" } else { "loot" };
+                if it.mutated {
+                    d.mutated += it.qty.round() as i64;
+                }
+                add_item(&mut d.items, kind, it.type_id, &it.name, "clipboard", it.qty, it.isk);
             }
             for (t, name, q, isk) in &burns {
                 add_item(&mut d.items, "burn", *t, name, "clipboard", *q, Some(*isk));
             }
+            for x in &cp.supplies {
+                add_item(&mut d.items, "supply", x.type_id, &x.name, "clipboard", x.qty as f64, x.isk);
+            }
             if in_range(&day) {
+                for x in &cp.supplies {
+                    if x.isk.is_none() {
+                        unpriced += x.qty;
+                    }
+                    add_item(&mut items, "supply", x.type_id, &x.name, "clipboard", x.qty as f64, x.isk);
+                }
                 for it in &cp.items {
-                    add_item(&mut items, "loot", it.type_id, &it.name, "clipboard", it.qty, it.isk);
+                    if it.isk.is_none() && !it.mutated {
+                        unpriced += it.qty.round() as i64;
+                    }
+                    let kind = if it.mutated { "mutated" } else { "loot" };
+                    add_item(&mut items, kind, it.type_id, &it.name, "clipboard", it.qty, it.isk);
                 }
                 for (t, name, q, isk) in &burns {
                     add_item(&mut items, "burn", *t, name, "clipboard", *q, Some(*isk));
@@ -355,18 +429,28 @@ impl Store {
         }
 
         // группа своих окон — один забег
+        let acc = self.accounted();
         for r in &Store::collapse_groups(runs.clone()) {
             let d = days.entry(local_day(&r.started_at)).or_default();
+            let known = acc.has(r);
             d.runs += 1;
             d.run_time_s += r.duration_s;
+            if known {
+                d.acc_time_s += r.duration_s;
+            }
             if q.tier.is_some() && r.tier == q.tier {
                 d.tier_runs += 1;
                 d.tier_time_s += r.duration_s;
+                if known {
+                    d.tier_acc_time_s += r.duration_s;
+                }
             }
         }
 
         // дни периода; тир — доля по времени забегов тира
         let mut total = DayAcc::default();
+        // ISK/ч — по точному учёту: время дней, целиком оценённых «до подключения», не считается
+        let mut exact_time = 0i64;
         let mut out_days = vec![];
         for (date, mut a) in days {
             if !in_range(&date) {
@@ -380,6 +464,7 @@ impl Store {
                 a.scale(f);
                 a.runs = a.tier_runs;
                 a.run_time_s = a.tier_time_s;
+                a.acc_time_s = a.tier_acc_time_s;
                 a.items = BTreeMap::new();
             }
             total.exact_in += a.exact_in;
@@ -403,6 +488,9 @@ impl Store {
             } else {
                 "mixed"
             };
+            if source == "exact" || source == "mixed" {
+                exact_time += a.acc_time_s;
+            }
             out_days.push(ProfitDay {
                 date,
                 isk_in,
@@ -416,6 +504,7 @@ impl Store {
                 history_share,
                 source: source.into(),
                 breakdown: a.bd,
+                exact_net: a.exact_in - a.exact_out,
             });
         }
 
@@ -431,7 +520,7 @@ impl Store {
             isk_out,
             isk_net: net,
             run_time_s: total.run_time_s,
-            isk_per_hour: per_hour(net, total.run_time_s),
+            isk_per_hour: per_hour(total.exact_in - total.exact_out, exact_time),
             mutated: total.mutated,
             unpriced,
             days: out_days,
@@ -513,12 +602,18 @@ impl Store {
             Some(c) => vec![c],
             None => self.all_ids("esi_history"),
         };
-        let need_estimate = ids.into_iter().filter_map(|c| self.history_info(c)).any(|h| local_day(&h.baseline_at).as_str() >= since_day);
+        let opts = self.opts();
+        let since_day = match &opts.stats_from {
+            Some(f) if f.as_str() > since_day => f.as_str(),
+            _ => since_day,
+        };
+        let need_estimate = opts.include_estimate && ids.into_iter().filter_map(|c| self.history_info(c)).any(|h| local_day(&h.baseline_at).as_str() >= since_day);
         let mut m: BTreeMap<String, DayIsk> = BTreeMap::new();
         if need_estimate {
             for d in self.profit_report(char_id, ProfitQuery::earned(None)).days {
                 if d.date.as_str() >= since_day && (d.isk_in != 0.0 || d.isk_out != 0.0) {
-                    m.insert(d.date, DayIsk { isk_in: d.isk_in, isk_out: d.isk_out });
+                    let estimate = d.isk_net - d.exact_net;
+                    m.insert(d.date, DayIsk { isk_in: d.isk_in, isk_out: d.isk_out, estimate });
                 }
             }
             return m;

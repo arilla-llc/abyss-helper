@@ -1,3 +1,5 @@
+import { getLang, intlLocale, t } from './i18n';
+
 /** mm:ss, а от часа — h:mm:ss. Отрицательные — с минусом. */
 export function fmtDur(s: number | null | undefined): string {
   if (s == null || !isFinite(s)) return '—';
@@ -18,12 +20,36 @@ export function fmtShort(s: number | null | undefined): string {
   return v.replace(/^(−?)0(\d:)/, '$1$2');
 }
 
-/** 1 234 567 — неразрывные узкие пробелы. */
+const ru = () => getLang() === 'ru';
+const nfCache = new Map<string, Intl.NumberFormat>();
+function nf(opts: Intl.NumberFormatOptions): Intl.NumberFormat {
+  const k = intlLocale() + JSON.stringify(opts);
+  let f = nfCache.get(k);
+  if (!f) { f = new Intl.NumberFormat(intlLocale(), opts); nfCache.set(k, f); }
+  return f;
+}
+
+/** 1 234 567 — по правилам языка (русский: узкие неразрывные пробелы). Минус — «−». */
 export function fmtNum(n: number | null | undefined): string {
   if (n == null || !isFinite(n)) return '—';
   const sign = n < 0 ? '−' : '';
-  const int = Math.round(Math.abs(n)).toString();
-  return sign + int.replace(/\B(?=(\d{3})+(?!\d))/g, ' ');
+  if (ru()) {
+    const int = Math.round(Math.abs(n)).toString();
+    return sign + int.replace(/\B(?=(\d{3})+(?!\d))/g, ' ');
+  }
+  return sign + nf({ maximumFractionDigits: 0 }).format(Math.round(Math.abs(n)));
+}
+
+/** Дробное число с `digits` знаками после запятой (разделитель — по языку). */
+export function fmtDec(n: number, digits: number): string {
+  if (ru()) return n.toFixed(digits).replace('.', ',');
+  return nf({ minimumFractionDigits: digits, maximumFractionDigits: digits }).format(n);
+}
+
+/** Целое/дробное количество: до `max` знаков, без лишних нулей. */
+export function fmtQtyNum(n: number, max = 2): string {
+  if (ru()) return n.toLocaleString('ru-RU', { maximumFractionDigits: max });
+  return nf({ maximumFractionDigits: max }).format(n);
 }
 
 /** Со знаком: +12,3 млн / −845 тыс. */
@@ -32,13 +58,35 @@ export function fmtIskSigned(n: number | null | undefined): string {
   return (n > 0 ? '+' : n < 0 ? '−' : '') + fmtIsk(Math.abs(n));
 }
 
-/** 12,3 млн / 845 тыс. */
+const CJK = new Set(['ja', 'ko', 'zh']);
+
+/** 12,3 млн / 845 тыс. — в других языках компактная запись Intl (12.3M, 12,3 Mio., 1230万). */
 export function fmtIsk(n: number | null | undefined): string {
   if (n == null) return '—';
-  if (Math.abs(n) >= 1e9) return (n / 1e9).toFixed(2).replace('.', ',') + ' млрд';
-  if (Math.abs(n) >= 1e6) return (n / 1e6).toFixed(1).replace('.', ',') + ' млн';
-  if (Math.abs(n) >= 1e3) return fmtNum(n / 1e3) + ' тыс.';
-  return fmtNum(n);
+  const a = Math.abs(n);
+  if (ru()) {
+    if (a >= 1e9) return (n / 1e9).toFixed(2).replace('.', ',') + ' млрд';
+    if (a >= 1e6) return (n / 1e6).toFixed(1).replace('.', ',') + ' млн';
+    if (a >= 1e3) return fmtNum(n / 1e3) + ' тыс.';
+    return fmtNum(n);
+  }
+  if (a < 1e3) return fmtNum(n);
+  const digits = CJK.has(getLang()) ? (a >= 1e8 ? 2 : 0) : a >= 1e9 ? 2 : a >= 1e6 ? 1 : 0;
+  const s = nf({ notation: 'compact', compactDisplay: 'short', minimumFractionDigits: digits, maximumFractionDigits: digits }).format(a);
+  return (n < 0 ? '−' : '') + s;
+}
+
+/** Подпись оси графика: 50м / 1,2млрд (коротко). */
+export function fmtAxisIsk(v: number): string {
+  const a = Math.abs(v), sign = v < 0 ? '−' : '';
+  if (ru()) {
+    if (a >= 1e9) return `${sign}${String(+(a / 1e9).toFixed(1)).replace('.', ',')}млрд`;
+    if (a >= 1e6) return `${sign}${Math.round(a / 1e6)}м`;
+    if (a >= 1e3) return `${sign}${Math.round(a / 1e3)}т`;
+    return `${sign}${a}`;
+  }
+  if (a < 1e3) return `${sign}${a}`;
+  return sign + nf({ notation: 'compact', compactDisplay: 'short', maximumFractionDigits: 1 }).format(a).replace(/\s/g, '');
 }
 
 const MONTHS = ['янв', 'фев', 'мар', 'апр', 'мая', 'июн', 'июл', 'авг', 'сен', 'окт', 'ноя', 'дек'];
@@ -59,56 +107,53 @@ export function localDay(iso: string): string {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
 
+/** Время HH:MM (24 часа во всех языках — как в EVE). */
 export function fmtTime(iso: string | null | undefined): string {
   if (!iso) return '—';
   const d = parseLocal(iso);
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
 }
 
-export function fmtDate(iso: string): string {
-  const d = parseLocal(iso);
-  return `${d.getDate()} ${MONTHS[d.getMonth()]}`;
+const dfCache = new Map<string, Intl.DateTimeFormat>();
+function df(opts: Intl.DateTimeFormatOptions): Intl.DateTimeFormat {
+  const k = intlLocale() + JSON.stringify(opts);
+  let f = dfCache.get(k);
+  if (!f) { f = new Intl.DateTimeFormat(intlLocale(), opts); dfCache.set(k, f); }
+  return f;
 }
 
+/** «8 дек» / «Dec 8». */
+export function fmtDate(iso: string): string {
+  const d = parseLocal(iso);
+  if (ru()) return `${d.getDate()} ${MONTHS[d.getMonth()]}`;
+  return df({ day: 'numeric', month: 'short' }).format(d);
+}
+
+/** «08.12» / «12/08». */
 export function fmtDayShort(date: string): string {
   const d = parseLocal(date.length <= 10 ? date + 'T12:00:00' : date);
-  return `${String(d.getDate()).padStart(2, '0')}.${String(d.getMonth() + 1).padStart(2, '0')}`;
+  if (ru()) return `${String(d.getDate()).padStart(2, '0')}.${String(d.getMonth() + 1).padStart(2, '0')}`;
+  return df({ day: '2-digit', month: '2-digit' }).format(d);
 }
 
 export function fmtWeekday(date: string): string {
   const d = parseLocal(date.length <= 10 ? date + 'T12:00:00' : date);
-  return WD[d.getDay()];
+  if (ru()) return WD[d.getDay()];
+  return df({ weekday: 'short' }).format(d);
 }
 
 /** «5 мин назад», «2 ч назад», «вчера». */
 export function fmtAgo(iso: string | null | undefined, nowIso: string): string {
   if (!iso) return '—';
   const diff = (parseLocal(nowIso).getTime() - parseLocal(iso).getTime()) / 1000;
-  if (diff < 60) return 'только что';
-  if (diff < 3600) return `${Math.floor(diff / 60)} мин назад`;
-  if (diff < 86400) return `${Math.floor(diff / 3600)} ч назад`;
+  if (diff < 60) return t('ago.now');
+  if (diff < 3600) return t('ago.min', { n: Math.floor(diff / 60) });
+  if (diff < 86400) return t('ago.h', { n: Math.floor(diff / 3600) });
   const days = Math.floor(diff / 86400);
-  return days === 1 ? 'вчера' : `${days} дн. назад`;
+  return days === 1 ? t('ago.yesterday') : t('ago.days', { n: days });
 }
 
-export function plural(n: number, one: string, few: string, many: string): string {
-  const m10 = n % 10, m100 = n % 100;
-  if (m10 === 1 && m100 !== 11) return one;
-  if (m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14)) return few;
-  return many;
-}
-
-export const STATUS_LABEL: Record<string, string> = {
-  completed: 'Пройден',
-  single_room: 'Одна комната',
-  unclear: 'Неясно',
-  active: 'Идёт',
-  lost: 'Корабль потерян',
-};
-
-export const VERDICT_LABEL: Record<string, string> = {
-  ok: 'успеваешь',
-  tight: 'впритык',
-  danger: 'не успеваешь',
-  unknown: 'нет прогноза',
-};
+/** Подпись статуса забега. */
+export const statusLabel = (s: string) => t(`status.${s}`);
+/** Вердикт прогноза: успеваешь / впритык / не успеваешь / нет прогноза. */
+export const verdictLabel = (v: string) => t(`verdict.${v}`);

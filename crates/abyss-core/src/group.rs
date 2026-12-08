@@ -56,6 +56,8 @@ pub(crate) struct ClipPending {
     pub at: String,
     pub items: Vec<RunLootItem>,
     pub burned: Vec<RunBurn>,
+    /// Потраченные расходники: ESI их не видит — входят в итог дня всегда.
+    pub supplies: Vec<crate::model::RunSupply>,
 }
 
 impl ClipPending {
@@ -63,7 +65,10 @@ impl ClipPending {
         self.items.iter().filter_map(|i| i.isk).sum()
     }
     pub fn isk_out(&self) -> f64 {
-        self.burned.iter().map(|b| b.isk).sum()
+        self.burned.iter().map(|b| b.isk).sum::<f64>() + self.isk_supplies()
+    }
+    pub fn isk_supplies(&self) -> f64 {
+        self.supplies.iter().filter_map(|s| s.isk).sum()
     }
 }
 
@@ -273,12 +278,14 @@ impl Store {
         out
     }
 
-    /// Лут по копиям трюма, ещё не подтверждённый ESI. Забеги до точки отсчёта ESI персонажа не берём —
-    /// этот период покрывает оценка по истории.
+    /// Лут по копиям трюма, ещё не подтверждённый ESI, и расходники забегов по копиям (ESI их не видит).
+    /// Забеги до точки отсчёта ESI персонажа не берём, только если включена оценка по истории — тогда этот
+    /// период покрывает она.
     pub(crate) fn clipboard_pending(&self, char_id: Option<u64>) -> Vec<ClipPending> {
         let Ok(mut st) = self.db.prepare("SELECT char_id, json FROM run_loot WHERE source='clipboard'") else { return vec![] };
         let rows: Vec<(i64, String)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map(|it| it.flatten().collect()).unwrap_or_default();
         let mut base: HashMap<u64, Option<String>> = HashMap::new();
+        let estimate = self.opts().include_estimate;
         let mut out = vec![];
         for (c, j) in rows {
             let c = c as u64;
@@ -286,15 +293,17 @@ impl Store {
                 continue;
             }
             let Ok(l) = serde_json::from_str::<RunLoot>(&j) else { continue };
-            if l.unconfirmed.is_empty() && l.unconfirmed_burned.is_empty() {
+            if l.unconfirmed.is_empty() && l.unconfirmed_burned.is_empty() && l.supplies.is_empty() {
                 continue;
             }
             let Some(at) = l.copy_after.clone() else { continue };
-            let b = base.entry(c).or_insert_with(|| self.history_info(c).map(|h| h.baseline_at)).clone();
-            if b.is_some_and(|b| at < b) {
-                continue;
+            if estimate {
+                let b = base.entry(c).or_insert_with(|| self.history_info(c).map(|h| h.baseline_at)).clone();
+                if b.is_some_and(|b| at < b) {
+                    continue;
+                }
             }
-            out.push(ClipPending { at, items: l.unconfirmed, burned: l.unconfirmed_burned });
+            out.push(ClipPending { at, items: l.unconfirmed, burned: l.unconfirmed_burned, supplies: l.supplies });
         }
         out
     }

@@ -6,14 +6,18 @@ import NowTab from './NowTab';
 import RunsTab from './RunsTab';
 import StatsTab from './StatsTab';
 import SettingsTab from './SettingsTab';
+import { t as tr } from '../i18n';
 import '../styles/main.css';
 
+/** Подпись вкладки. */
+export const tabLabel = (id: string) => tr(`nav.${id}`);
+
 type Tab = 'now' | 'runs' | 'stats' | 'settings';
-const TABS: { id: Tab; label: string; icon: ReactNode }[] = [
-  { id: 'now', label: 'Сейчас', icon: <IconActivity size={18} /> },
-  { id: 'runs', label: 'Забеги', icon: <IconList size={18} /> },
-  { id: 'stats', label: 'Статистика', icon: <IconChart size={18} /> },
-  { id: 'settings', label: 'Настройки', icon: <IconSettings size={18} /> },
+const TABS: { id: Tab; icon: ReactNode }[] = [
+  { id: 'now', icon: <IconActivity size={18} /> },
+  { id: 'runs', icon: <IconList size={18} /> },
+  { id: 'stats', icon: <IconChart size={18} /> },
+  { id: 'settings', icon: <IconSettings size={18} /> },
 ];
 
 const tabFromHash = (): Tab => {
@@ -50,16 +54,16 @@ export default function MainWindow() {
         {TABS.map((t) => (
           <button key={t.id} className={`nav${tab === t.id ? ' active' : ''}`} onClick={() => go(t.id)}>
             {t.icon}
-            <span>{t.label}</span>
+            <span>{tabLabel(t.id)}</span>
             {t.id === 'now' && liveCount > 0 && <i className="badge">{liveCount}</i>}
           </button>
         ))}
         <div className="side-foot">
-          <button className="nav small" onClick={toggleOverlay} title="Ctrl+Shift+O — показать/скрыть из игры">
-            <IconOverlay size={16} /><span>Оверлей: {ovShown ? 'скрыть' : 'показать'}</span>
+          <button className="nav small" onClick={toggleOverlay} title={tr('nav.overlay_title')}>
+            <IconOverlay size={16} /><span>{ovShown ? tr('nav.overlay_hide') : tr('nav.overlay_show')}</span>
           </button>
           <div className={`logs-state${snap && !snap.logs_ok ? ' bad' : ''}`}>
-            <i />{snap ? (snap.logs_ok ? 'Логи читаются' : 'Логи не найдены') : '…'}
+            <i />{snap ? (snap.logs_ok ? tr('nav.logs_ok') : tr('nav.logs_bad')) : '…'}
           </div>
         </div>
       </nav>

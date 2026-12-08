@@ -158,7 +158,8 @@ fn two_snapshots_make_profit_events() {
     assert_eq!(rep.isk_out, 4_500_000.0);
     assert_eq!(rep.isk_net, 3_100_000.0);
     assert_eq!(rep.run_time_s, 12 * 60 + 10 * 60);
-    assert_eq!(rep.isk_per_hour, Some(3_100_000.0 * 3600.0 / 1320.0));
+    // ISK/ч — по забегам с известным лутом: r1 (09:30) до точки отсчёта 10:00, его время не разбавляет итог
+    assert_eq!(rep.isk_per_hour, Some(3_100_000.0 * 3600.0 / 600.0));
     assert_eq!(rep.unpriced, 0);
 
     // забег r2 помечен потерянным, и повторный разбор логов это не затирает
@@ -284,6 +285,8 @@ fn first_connect_imports_sales_history_and_stock() {
     let esi = Esi::new(&http);
     let prices = JitaPrices::new(&esi);
     let store = Store::memory().unwrap();
+    // оценка «до подключения» — по настройке (по умолчанию выключена)
+    store.set_opts(abyss_core::ReportOpts { include_estimate: true, ..Default::default() });
     // забег в день старой продажи — Stats.by_day.isk включает историю
     store.upsert_run(&run("old", "2026-11-10T09:00:00", "2026-11-10T09:15:00"), false).unwrap();
 
@@ -364,6 +367,8 @@ fn earned_spreads_history_estimate_by_time_in_abyss() {
     let esi = Esi::new(&http);
     let prices = JitaPrices::new(&esi);
     let store = Store::memory().unwrap();
+    // оценка «до подключения» — по настройке (по умолчанию выключена)
+    store.set_opts(abyss_core::ReportOpts { include_estimate: true, ..Default::default() });
     store.upsert_run(&run("b1", "2026-11-30T12:00:00", "2026-11-30T12:20:00"), false).unwrap();
     store.upsert_run(&run("b2", "2026-11-30T13:00:00", "2026-11-30T13:10:00"), false).unwrap();
     store.upsert_run(&run("c1", "2026-12-02T12:00:00", "2026-12-02T12:20:00"), false).unwrap();
@@ -398,7 +403,10 @@ fn earned_spreads_history_estimate_by_time_in_abyss() {
     assert!(near(b.breakdown.stock, stock * 0.6) && near(b.breakdown.burned, burned * 0.6) && near(b.breakdown.sold, sold * 0.6));
     assert!(day(&rep, "2026-11-28").is_none_or(|d| d.isk_net == 0.0), "покупка филаментов — не расход дня A");
     assert!(near(rep.breakdown.sold, sold) && near(rep.breakdown.stock, stock) && near(rep.breakdown.burned, burned));
-    assert!(near(rep.isk_per_hour.unwrap(), total * 3600.0 / 3000.0));
+    // ISK/ч — только по точному учёту: дни-оценки «до подключения» не входят (иначе склад, накопленный
+    // за месяцы, делится на минуты забегов — «лярды в час»)
+    assert_eq!(rep.isk_per_hour, None);
+    assert!(store.stats(None, None).by_tier.iter().all(|t| t.isk_per_hour.is_none()));
     // предмет — одна строка: продажи + склад
     let tsd = rep.items.iter().find(|i| i.name == "Triglavian Survey Database").unwrap();
     assert_eq!((tsd.qty, tsd.source.as_str()), (500, "mixed"));
@@ -431,6 +439,23 @@ fn earned_spreads_history_estimate_by_time_in_abyss() {
     assert_eq!((f.burned_qty, f.left_qty, f.spare_qty), (7, 3, 3));
     let cash2 = store.profit_report(None, ProfitQuery::cash(None));
     assert_eq!(cash2.isk_net, sold - burned + 1.0 * m);
+
+    // оценка выключена (по умолчанию): только точный учёт — история продаж и склад не входят никуда
+    store.set_opts(abyss_core::ReportOpts::default());
+    let ex = store.profit_report(None, ProfitQuery::earned(None));
+    assert_eq!((ex.isk_net, ex.history.isk_net), (1.0 * m, 0.0));
+    assert!(ex.days.iter().all(|d| d.source == "exact"), "{:?}", ex.days.iter().map(|d| &d.source).collect::<Vec<_>>());
+    assert_eq!(store.profit_report(None, ProfitQuery::cash(None)).isk_net, 1.0 * m);
+    let st = store.stats(None, None);
+    assert!(st.by_day.iter().find(|d| d.date == "2026-11-30").unwrap().isk.is_none(), "дни до подключения — без оценки");
+    assert!(st.by_tier.iter().all(|t| t.isk_per_hour.is_none()), "ISK/ч только по дням с точным учётом (забегов 05.12 нет)");
+    // «начало учёта» 05.12 (даже с оценкой): дни раньше не входят ни в профит, ни в статистику
+    store.set_opts(abyss_core::ReportOpts { include_estimate: true, stats_from: Some("2026-12-05".into()) });
+    let from = store.profit_report(None, ProfitQuery::earned(None));
+    assert!(from.days.iter().all(|d| d.date.as_str() >= "2026-12-05"));
+    assert!(near(from.isk_net, 1.0 * m), "{}", from.isk_net);
+    assert_eq!(store.stats(None, None).total_runs, 0);
+    store.set_opts(abyss_core::ReportOpts { include_estimate: true, ..Default::default() });
 
     // подключение до версии со stock_items: склад при подключении восстановлен (230 − 30 выпавших)
     let mut h = store.history_info(CHAR).unwrap();
@@ -475,6 +500,8 @@ fn wallet_history_is_paged_by_from_id() {
     let esi = Esi::new(&http);
     let prices = JitaPrices::new(&esi);
     let store = Store::memory().unwrap();
+    // оценка «до подключения» — по настройке (по умолчанию выключена)
+    store.set_opts(abyss_core::ReportOpts { include_estimate: true, ..Default::default() });
     let r = sync_character(&esi, &store, &prices, CHAR, "ACCESS", &scopes(), t("2026-12-05T10:05:00")).unwrap();
     assert_eq!(r.history, 2600);
     assert_eq!(store.history_info(CHAR).unwrap().deals, 2600);

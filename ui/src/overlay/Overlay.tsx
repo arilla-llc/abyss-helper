@@ -1,17 +1,20 @@
 import { useEffect, useRef, useState, type MouseEvent } from 'react';
-import type { Ask, CargoOutcome, CharLive, CurrentFilament, Enemy, LiveRun, RoomThreat, Snapshot } from '../types';
-import { esiCharacters, esiNeedsLogin, getSettings, isTauri, nextRoom, openMain, setClickThrough, setCurrentFilament, setGroupSplit, setOverlayVisible, setRunShare, subscribeCargo, subscribeEsi } from '../api';
-import { FilamentGrid, TierChip, useSnapshot, WeatherChip } from '../common';
-import { fmtAgo, fmtDur, fmtIsk, fmtIskSigned, fmtShort, fmtTime, parseLocal, plural } from '../format';
+import type { Ask, CargoOutcome, CharLive, CurrentFilament, Enemy, LiveRun, RoomThreat, Snapshot, SoundSettings } from '../types';
+import { esiCharacters, esiNeedsLogin, getSettings, isTauri, nextRoom, openMain, patchSettings, setClickThrough, setCurrentFilament, setGroupSplit, setOverlayVisible, setRunShare, subscribeCargo, subscribeEsi } from '../api';
+import { FilamentGrid, TierChip, useSnapshot, WeatherChip, weatherName, weatherShort } from '../common';
+import { fmtAgo, fmtDur, fmtIsk, fmtIskSigned, fmtShort, fmtTime, parseLocal } from '../format';
+import { rich, t } from '../i18n';
+import { applyPrefs } from '../prefs';
+import { useSoundPlayer } from '../sound/bridge';
+import { normalizeSounds } from '../sound/alerts';
 import { supplyText, supplyTitle } from '../supplies';
 import { dayCaption, TodayBreakdown } from '../loot';
 import { RoomMobs, ThreatBlock } from '../threats';
-import { IconAlert, IconAnchor, IconExpand, IconLayers, IconPointer, IconPointerOff, IconSkip, IconX } from '../icons';
+import { IconAlert, IconAnchor, IconExpand, IconLayers, IconPointer, IconPointerOff, IconSkip, IconVolume, IconVolumeOff, IconX } from '../icons';
 import '../styles/overlay.css';
 
 /** Сколько секунд после входа показывать быстрый выбор филамента. */
 const PICK_WINDOW_S = 60;
-const WEATHER_SHORT: Record<string, string> = { Electrical: 'Эл', Dark: 'Тьма', Firestorm: 'Огонь', Exotic: 'Экз', Gamma: 'Гам' };
 
 /** Перетаскивание окна за любое «пустое» место карточки; двойной клик — главное окно. */
 async function onCardMouseDown(e: MouseEvent) {
@@ -32,6 +35,8 @@ export default function Overlay() {
   const [menu, setMenu] = useState(false);
   const [cargoOn, setCargoOn] = useState(true);
   const [toast, setToast] = useState<CargoOutcome | null>(null);
+  const [sounds, setSounds] = useState<SoundSettings | undefined>(undefined);
+  useSoundPlayer(snap, sounds);
 
   // копия трюма → короткое уведомление на 5 с
   useEffect(() => {
@@ -45,7 +50,10 @@ export default function Overlay() {
   }, []);
 
   useEffect(() => {
-    const load = () => getSettings().then((s) => { setOpacity(s.overlay_opacity); setCf(s.current_filament ?? null); setCargoOn(s.cargo_clipboard !== false); }).catch(() => {});
+    const load = () => getSettings().then((s) => {
+      setOpacity(s.overlay_opacity); setCf(s.current_filament ?? null); setCargoOn(s.cargo_clipboard !== false);
+      setSounds(normalizeSounds(s.sounds)); applyPrefs(s); // язык меняют в главном окне
+    }).catch(() => {});
     load();
     // оверлей почти никогда не получает фокус, поэтому настройки перечитываем по таймеру —
     // ползунок в главном окне применяется в течение секунды
@@ -94,6 +102,14 @@ export default function Overlay() {
     setCurrentFilament(f, charId).catch(console.error);
   };
 
+  // быстро заглушить: общий выключатель звука (тот же, что в «Настройках → Звук»)
+  const soundOn = sounds?.enabled !== false;
+  const toggleSound = () => {
+    const next = normalizeSounds({ ...sounds, enabled: !soundOn });
+    setSounds(next);
+    patchSettings({ sounds: next }).catch(() => setSounds(sounds));
+  };
+
   const toggleThrough = () => {
     const v = !through;
     setThrough(v);
@@ -113,33 +129,37 @@ export default function Overlay() {
           <span className="ov-brand" data-tauri-drag-region><i className="logo" />Abyss Helper</span>
           <div className="ov-actions">
             <button className={`ov-btn fil${menu ? ' on' : ''}${cf ? ' set' : ''}`} onClick={() => setMenu(!menu)}
-              title={cf ? `Сейчас жгу: T${cf.tier} ${cf.weather} — сменить` : 'Какой филамент жгу (тир для прогноза)'}>
-              {cf ? <span className="num">T{cf.tier}<small>{WEATHER_SHORT[cf.weather] ?? cf.weather}</small></span> : <IconLayers size={14} />}
+              title={cf ? t('ov.fil_now', { tier: cf.tier, w: weatherName(cf.weather) }) : t('ov.fil_pick')}>
+              {cf ? <span className="num">T{cf.tier}<small>{weatherShort(cf.weather)}</small></span> : <IconLayers size={14} />}
             </button>
-            <button className={`ov-btn${through ? ' on' : ''}`} onClick={toggleThrough} title={through ? 'Клики сквозь окно включены (Ctrl+Shift+A)' : 'Клики сквозь окно (Ctrl+Shift+A)'}>
+            <button className={`ov-btn snd${soundOn ? '' : ' off'}`} onClick={toggleSound} disabled={!sounds} data-testid="ov-sound"
+              title={soundOn ? t('ov.sound_on') : t('ov.sound_off')} aria-pressed={!soundOn}>
+              {soundOn ? <IconVolume size={14} /> : <IconVolumeOff size={14} />}
+            </button>
+            <button className={`ov-btn${through ? ' on' : ''}`} onClick={toggleThrough} title={through ? t('ov.through_on') : t('ov.through')}>
               {through ? <IconPointerOff size={14} /> : <IconPointer size={14} />}
             </button>
-            <button className="ov-btn" onClick={() => openMain()} title="Открыть главное окно">
+            <button className="ov-btn" onClick={() => openMain()} title={t('ov.open_main')}>
               <IconExpand size={14} />
             </button>
-            <button className="ov-btn close" onClick={() => setOverlayVisible(false)} title="Скрыть оверлей (вернуть: Ctrl+Shift+O или трей)">
+            <button className="ov-btn close" onClick={() => setOverlayVisible(false)} title={t('ov.hide')}>
               <IconX size={14} />
             </button>
           </div>
         </header>
         {menu && (
           <div className="ov-menu">
-            <div className="ov-menu-head">Сейчас жгу <span className="muted">· для всех новых забегов</span></div>
-            <FilamentGrid value={cf} onPick={(tier, weather) => pickFilament({ tier, weather })} onReset={cf ? () => pickFilament(null) : undefined} resetLabel="Сбросить — определять сам" />
+            <div className="ov-menu-head">{rich('ov.menu_head')}</div>
+            <FilamentGrid value={cf} onPick={(tier, weather) => pickFilament({ tier, weather })} onReset={cf ? () => pickFilament(null) : undefined} resetLabel={t('ov.menu_reset')} />
           </div>
         )}
         {toast && <CargoToast o={toast} />}
         {esiMissing && (
-          <button className="ov-esi" data-nodrag onClick={() => openMain('now')} title="Подключить персонажа к EVE API — профит, лут и фит">
-            EVE API не подключён — <span>открыть</span>
+          <button className="ov-esi" data-nodrag onClick={() => openMain('now')} title={t('ov.esi_title')}>
+            {rich('ov.esi_line', undefined, { a: (c) => <span>{c}</span> })}
           </button>
         )}
-        {snap ? <OverlayBody snap={snap} onTier={() => setMenu(true)} onPick={pickFilament} cargoOn={cargoOn} /> : <div className="ov-empty">Загрузка…</div>}
+        {snap ? <OverlayBody snap={snap} onTier={() => setMenu(true)} onPick={pickFilament} cargoOn={cargoOn} /> : <div className="ov-empty">{t('common.loading')}</div>}
       </div>
     </div>
   );
@@ -151,13 +171,14 @@ type PickFn = (f: { tier: number; weather: string } | null, charId?: number) => 
 function CargoToast({ o }: { o: CargoOutcome }) {
   let body;
   if (o.kind === 'run') {
-    body = <>Лут забега: <b className={`num ${o.isk_net >= 0 ? 'isk-pos' : 'isk-neg'}`}>+{fmtIsk(o.isk_loot)}</b>{o.isk_burned > 0 && <span className="muted"> · филамент −{fmtIsk(o.isk_burned)} · итог {fmtIskSigned(o.isk_net)}</span>}</>;
+    const sup = o.isk_supplies ?? 0;
+    body = <>{t('ov.toast_run')} <b className={`num ${o.isk_net >= 0 ? 'isk-pos' : 'isk-neg'}`}>+{fmtIsk(o.isk_loot)}</b>{(o.isk_burned > 0 || sup > 0) && <span className="muted">{o.isk_burned > 0 && <> · {t('loot.filament')} −{fmtIsk(o.isk_burned)}</>}{sup > 0 && <> · {t('loot.supplies')} −{fmtIsk(sup)}</>} · {t('loot.net')} {fmtIskSigned(o.isk_net)}</span>}</>;
   } else if (o.kind === 'no_before') {
-    body = <>Трюм запомнен. <span className="muted">Копии до входа нет — лут забега посчитает ESI</span></>;
+    body = rich('ov.toast_no_before');
   } else if (o.kind === 'in_run') {
-    body = <>Трюм запомнен <span className="muted">(во время забега)</span></>;
+    body = rich('ov.toast_in_run');
   } else {
-    body = <>Запомнил трюм ✓ <span className="muted">— следующая копия после забега посчитает лут</span></>;
+    body = rich('ov.toast_baseline');
   }
   return <div className={`ov-toast k-${o.kind}`} data-tauri-drag-region>{body}</div>;
 }
@@ -166,31 +187,33 @@ function CargoToast({ o }: { o: CargoOutcome }) {
 function CargoHint({ c }: { c: CharLive }) {
   const st = c.cargo;
   if (!st) return null;
-  if (st.need === 'after') return <div className="ov-hint warn">Скопируй трюм (<kbd>Ctrl+C</kbd>), чтобы посчитать лут забега</div>;
-  if (st.need === 'before') return <div className="ov-hint">Перед заходом: <kbd>Ctrl+C</kbd> в трюме <span className="muted">(выделить всё → копировать)</span></div>;
-  return st.last_copy_at ? <div className="ov-hint ok">✓ трюм запомнен {fmtTime(st.last_copy_at)}</div> : null;
+  if (st.need === 'after') return <div className="ov-hint warn">{rich('ov.hint_after')}</div>;
+  if (st.need === 'before') return <div className="ov-hint">{rich('ov.hint_before')}</div>;
+  return st.last_copy_at ? <div className="ov-hint ok">✓ {t('ov.hint_ok', { t: fmtTime(st.last_copy_at) })}</div> : null;
 }
 
 function TodayFoot({ snap }: { snap: Snapshot }) {
-  const t = snap.today;
+  const td = snap.today;
   const [hover, setHover] = useState(false);
   const [pin, setPin] = useState(false);
   const open = hover || pin;
   return (
     <>
-      <footer className="ov-foot" data-tauri-drag-region>
-        Сегодня: <b>{t.runs}</b> {plural(t.runs, 'забег', 'забега', 'забегов')}
-        {t.avg_s != null && <> · ср. <b className="num">{fmtShort(t.avg_s)}</b></>}
-        {t.best_s != null && <> · лучший <b className="num">{fmtShort(t.best_s)}</b></>}
-        {t.isk_net != null && (
+      <footer className="ov-foot" data-tauri-drag-region data-testid="ov-foot">
+        {rich('ov.foot_runs', { n: td.runs })}
+        {td.avg_s != null && <> · {t('ov.avg')} <b className="num">{fmtShort(td.avg_s)}</b></>}
+        {td.isk_net != null && (
           <> · <button className={`ov-isk nowrap${pin ? ' on' : ''}`} onClick={() => setPin(!pin)} onMouseEnter={() => setHover(true)} onMouseLeave={() => setHover(false)}
-            title="Откуда эта цифра — клик закрепляет">
-            <b className={`num ${t.isk_net >= 0 ? 'isk-pos' : 'isk-neg'}`}>{fmtIskSigned(t.isk_net)}</b> ISK
+            title={t('ov.isk_title')}>
+            <b className={`num ${td.isk_net >= 0 ? 'isk-pos' : 'isk-neg'}`}>{fmtIskSigned(td.isk_net)}</b>
           </button></>
         )}
-        {t.isk_net != null && dayCaption(t) && <div className="ov-cap">{dayCaption(t)}</div>}
+        {td.isk_per_hour != null && (
+          <> · <b className={`num nowrap ov-iskh ${td.isk_per_hour >= 0 ? 'isk-pos' : 'isk-neg'}`} title={t('ov.iskh_title')} data-testid="ov-iskh">{t('ov.per_hour', { v: fmtIsk(td.isk_per_hour) })}</b></>
+        )}
+        {td.isk_net != null && dayCaption(td) && <div className="ov-cap">{dayCaption(td)}</div>}
       </footer>
-      {open && <div className="ov-tb"><TodayBreakdown t={t} sync={snap.esi_sync} now={snap.now} /></div>}
+      {open && <div className="ov-tb"><TodayBreakdown t={td} sync={snap.esi_sync} now={snap.now} /></div>}
     </>
   );
 }
@@ -201,10 +224,10 @@ function OverlayBody({ snap, onTier, onPick, cargoOn }: { snap: Snapshot; onTier
       <div className="ov-warn" data-tauri-drag-region>
         <IconAlert size={16} />
         <div>
-          <b>Логи не найдены</b>
-          <span>Укажите папку в настройках</span>
+          <b>{t('ov.nologs')}</b>
+          <span>{t('ov.nologs_sub')}</span>
         </div>
-        <button className="ov-link" onClick={() => openMain()}>Открыть</button>
+        <button className="ov-link" onClick={() => openMain()}>{t('ov.open')}</button>
       </div>
     );
   }
@@ -228,7 +251,7 @@ function OverlayBody({ snap, onTier, onPick, cargoOn }: { snap: Snapshot; onTier
           {idle.map((c) => <IdleRow key={c.char_id} c={c} now={snap.now} hint={cargoOn} />)}
         </div>
       )}
-      {snap.chars.length === 0 && <div className="ov-empty">Нет активных персонажей</div>}
+      {snap.chars.length === 0 && <div className="ov-empty">{t('ov.no_chars')}</div>}
       <TodayFoot snap={snap} />
     </>
   );
@@ -280,26 +303,26 @@ function Asks({ asks }: { asks: Ask[] }) {
   if (a.kind === 'group_split') {
     return (
       <div className="ov-ask" data-nodrag>
-        <div className="ov-ask-q">Забег группой (<b>{a.chars.join(' + ')}</b>): лут общий — делить поровну?</div>
+        <div className="ov-ask-q">{rich('ov.ask_split', { chars: a.chars.join(' + ') })}</div>
         <div className="ov-ask-btns">
-          <button className="ov-ask-btn main" onClick={() => { close(); setGroupSplit(a.key, 'split').catch(console.error); }}>Делить на {a.n}</button>
-          <button className="ov-ask-btn" onClick={() => { close(); setGroupSplit(a.key, 'own').catch(console.error); }}>У каждого свой</button>
-          <button className="ov-ask-x" onClick={close} title="Позже (можно выбрать в «Забегах»)"><IconX size={11} /></button>
+          <button className="ov-ask-btn main" onClick={() => { close(); setGroupSplit(a.key, 'split').catch(console.error); }}>{t('ov.split_n', { n: a.n })}</button>
+          <button className="ov-ask-btn" onClick={() => { close(); setGroupSplit(a.key, 'own').catch(console.error); }}>{t('ov.split_own')}</button>
+          <button className="ov-ask-x" onClick={close} title={t('ov.later_pick')}><IconX size={11} /></button>
         </div>
-        <div className="ov-ask-note">запомню для этой связки персонажей</div>
+        <div className="ov-ask-note">{t('ov.ask_remember')}</div>
       </div>
     );
   }
-  const seen = a.others.length ? <>видны: <b>{a.others.join(', ')}</b></> : <>флот по ESI/чату</>;
+  const seen = a.others.length ? rich('ov.seen', { who: a.others.join(', ') }) : t('ov.seen_fleet');
   return (
     <div className="ov-ask" data-nodrag>
-      <div className="ov-ask-q">Похоже, ты был в группе ({seen}). Сколько человек делили лут?</div>
+      <div className="ov-ask-q">{rich('ov.ask_party', { seen })}</div>
       <div className="ov-ask-btns">
         {[1, 2, 3, 4].map((n) => (
-          <button key={n} className={`ov-ask-btn num${n === 1 ? '' : ' main'}`} title={n === 1 ? 'Только я — лут весь мой' : `Ваша доля 1/${n}`}
+          <button key={n} className={`ov-ask-btn num${n === 1 ? '' : ' main'}`} title={n === 1 ? t('ov.only_me') : t('ov.share_n', { s: `1/${n}` })}
             onClick={() => { close(); setRunShare(a.key, n).catch(console.error); }}>{n}</button>
         ))}
-        <button className="ov-ask-x" onClick={close} title="Позже (можно поменять в «Забегах»)"><IconX size={11} /></button>
+        <button className="ov-ask-x" onClick={close} title={t('ov.later_change')}><IconX size={11} /></button>
       </div>
     </div>
   );
@@ -337,46 +360,48 @@ function LiveBlock({ c, run, members, onTier, onPick }: { c: CharLive; run: Live
   const { segs } = roomSegments(run);
   const exitIn = run.exit_in_s;
   const margin = run.predicted_left_s;
-  const verdictText = run.verdict === 'ok' ? 'успеваешь' : run.verdict === 'tight' ? 'впритык' : run.verdict === 'danger' ? 'не успеваешь' : '';
-  const roomPlan = run.room_plan_s[0];
+  const verdictText = run.verdict === 'unknown' ? '' : t(`verdict.${run.verdict}`);
+  // «из ~5:02» — обычная длительность комнаты (не растёт, когда комната затянулась)
+  const roomAvg = run.room_avg_s ?? null;
+  const slow = roomAvg != null && run.room_elapsed_s > roomAvg;
   const [mobsOpen, setMobsOpen] = useState(false);
   return (
     <section className={`ov-run v-${run.verdict}`}>
       <div className="ov-row ov-top">
         {members ? (
-          <span className="ov-name" title={`Групповой забег: ${members.map((m) => m.name).join(' + ')} — таймер от первого входа, угрозы по логам всех окон`}>
+          <span className="ov-name" title={t('ov.group_title', { names: members.map((m) => m.name).join(' + ') })}>
             <i className="live" /><span className="ov-grp num">{members.length}×</span><span className="nm">{members.map((m) => m.name).join(' + ')}</span>
           </span>
         ) : <span className="ov-name"><i className="live" /><span className="nm">{c.name}</span></span>}
         <TierChip tier={run.tier} source={run.tier_source} weather={run.weather} filament={run.filament} short onClick={onTier} />
         <WeatherChip weather={run.weather} level={run.weather_level} short />
-        <button className="ov-btn sm" onClick={() => (members ?? [c]).forEach((m) => nextRoom(m.char_id))} title="Следующая комната (ручная поправка)" disabled={run.room >= run.rooms_total}>
+        <button className="ov-btn sm" onClick={() => (members ?? [c]).forEach((m) => nextRoom(m.char_id))} title={t('ov.next_room')} disabled={run.room >= run.rooms_total}>
           <IconSkip size={12} />
         </button>
       </div>
       <div className="ov-row ov-main">
         <div className="ov-timer-box">
           <div className={`ov-timer num${left < 0 ? ' over' : ''}`}>{fmtDur(left)}</div>
-          <span className="lbl">до закрытия абисса</span>
+          <span className="lbl">{t('ov.until_close')}</span>
         </div>
         {exitIn != null && margin != null && run.verdict !== 'unknown' ? (
-          <div className="ov-forecast" title="Прогноз по твоим прошлым забегам этого тира и спавна">
-            <span className="lbl">выход по прогнозу через</span>
+          <div className="ov-forecast" title={t('ov.forecast_title')}>
+            <span className="lbl">{t('ov.exit_in')}</span>
             <span className="ov-exit num">~{fmtShort(exitIn)}</span>
             <span className={`ov-margin v-${run.verdict}`}>
               <i className="dot" />{verdictText}{' · '}
-              {margin >= 0 ? <>в запасе <b className="num">{fmtShort(margin)}</b></> : <>не хватит <b className="num">{fmtShort(-margin)}</b></>}
+              {margin >= 0 ? rich('ov.margin', { v: fmtShort(margin) }) : rich('ov.short', { v: fmtShort(-margin) })}
             </span>
           </div>
         ) : (
-          <div className="ov-forecast"><span className="lbl">прогноз появится после первых забегов</span></div>
+          <div className="ov-forecast"><span className="lbl">{t('ov.no_forecast')}</span></div>
         )}
       </div>
-      <div className="ov-plan" title="Комнаты абисса: пройденные закрашены, текущая заполняется относительно её обычной длительности">
+      <div className="ov-plan" title={t('ov.plan_title')}>
         {segs.map((g) => {
           const w = g.end - g.start;
           const frac = g.state === 'done' ? 1 : g.state === 'next' ? 0 : w > 0 ? Math.min(1, (run.elapsed_s - g.start) / w) : 0;
-          const over = g.state === 'cur' && roomPlan != null && run.room_elapsed_s > roomPlan;
+          const over = g.state === 'cur' && slow;
           return (
             <div key={g.n} className={`seg s-${g.state}${over ? ' over' : ''}`}>
               <div className="seg-fill" style={{ width: `${frac * 100}%` }} />
@@ -386,35 +411,36 @@ function LiveBlock({ c, run, members, onTier, onPick }: { c: CharLive; run: Live
         })}
       </div>
       <div className={`ov-row ov-room click${mobsOpen ? ' open' : ''}`} data-nodrag role="button" tabIndex={0}
-        onClick={() => setMobsOpen(!mobsOpen)} title={mobsOpen ? 'Свернуть список мобов' : 'Все мобы комнаты и что они делают'}>
+        onClick={() => setMobsOpen(!mobsOpen)} title={mobsOpen ? t('ov.mobs_hide') : t('ov.mobs_show')}>
         <span className="ov-room-txt">
-          <i className="ov-chev">{mobsOpen ? '▾' : '▸'}</i>Комната <b>{run.room}/{run.rooms_total}</b>
-          {run.spawn ? <> · <b>{run.spawn}</b></> : <span className="muted"> · ждём бой</span>}
+          <i className="ov-chev">{mobsOpen ? '▾' : '▸'}</i>{t('ov.room')} <b>{run.room}/{run.rooms_total}</b>
+          {run.spawn ? <> · <b>{run.spawn}</b></> : <span className="muted"> · {t('ov.wait_fight')}</span>}
         </span>
-        <span className="num muted" title="Сколько ты в этой комнате / сколько она обычно занимает">
-          {fmtShort(run.room_elapsed_s)}{roomPlan != null && <> из ~{fmtShort(roomPlan)}</>}
+        <span className={`num ov-room-t${slow ? ' slow' : ' muted'}`} data-testid="ov-room-t"
+          title={slow ? t('ov.slow_title') : t('ov.room_t_title')}>
+          {fmtShort(run.room_elapsed_s)}{roomAvg != null && (slow ? <> · {t('room.slower', { v: fmtShort(run.room_elapsed_s - roomAvg) })}</> : <> {t('room.of', { v: fmtShort(roomAvg) })}</>)}
         </span>
       </div>
       {mobsOpen ? <RoomMobs enemies={run.enemies} /> : <ThreatBlock threats={run.room_threats} />}
       {members && (
         <div className="ov-members">
           {members.map((m) => (
-            <span key={m.char_id} className="ov-member"><i className="dot" />{m.name}<span className="muted num"> · {fmtShort(m.run!.room_elapsed_s)} в к.{m.run!.room}</span></span>
+            <span key={m.char_id} className="ov-member"><i className="dot" />{m.name}<span className="muted num"> · {t('ov.member_room', { t: fmtShort(m.run!.room_elapsed_s), n: m.run!.room })}</span></span>
           ))}
         </div>
       )}
       {(run.party?.others.length ?? 0) > 0 && (
-        <div className="ov-party" title="Ремонт/чат флота с другими игроками — после забега спрошу, сколько человек делили лут">
-          👥 в группе: <b>{run.party!.others.join(', ')}</b>
+        <div className="ov-party" title={t('ov.party_title')}>
+          👥 {rich('ov.party', { who: run.party!.others.join(', ') })}
         </div>
       )}
       {run.elapsed_s < PICK_WINDOW_S && run.filament_choices.length > 0 && (
-        <div className="ov-pick" title="Какой филамент сожгли? Клик — для этого забега и дальше">
-          <span className="lbl">филамент?</span>
+        <div className="ov-pick" title={t('ov.pick_title')}>
+          <span className="lbl">{t('ov.pick')}</span>
           {run.filament_choices.map((f) => (
             <button key={`${f.tier}${f.weather}`} className={`ov-pick-chip w-${f.weather.toLowerCase()}${f.current ? ' on' : ''}`}
               title={f.label} onClick={() => onPick({ tier: f.tier, weather: f.weather }, c.char_id)}>
-              T{f.tier} {WEATHER_SHORT[f.weather] ?? f.weather}
+              T{f.tier} {weatherShort(f.weather)}
             </button>
           ))}
           <span className="ov-pick-t num">{PICK_WINDOW_S - run.elapsed_s}</span>
@@ -439,10 +465,10 @@ function IdleRow({ c, now, hint }: { c: CharLive; now: string; hint: boolean }) 
       <span className="muted">{c.system ?? '—'}</span>
       <span className="spacer" />
       {lr ? (
-        <span className="muted" title={recent ? 'Забег только что закончился' : 'Последний забег'}>
-          <b className="num">{fmtShort(lr.duration_s)}</b> · {recent ? 'вышел ' : ''}{fmtAgo(lr.ended_at ?? lr.started_at, now)}
+        <span className="muted" title={recent ? t('ov.just_ended') : t('ov.last_run')}>
+          <b className="num">{fmtShort(lr.duration_s)}</b> · {recent ? t('ov.exited', { ago: fmtAgo(lr.ended_at ?? lr.started_at, now) }) : fmtAgo(lr.ended_at ?? lr.started_at, now)}
         </span>
-      ) : <span className="muted">нет забегов</span>}
+      ) : <span className="muted">{t('ov.no_runs')}</span>}
     </div>
     {recent && <AfterRun c={c} />}
     {warn && <div className="ov-supply" title={supplyTitle(warn)} data-testid="ov-supply">⚠ {supplyText(warn)}</div>}
@@ -456,13 +482,14 @@ function AfterRun({ c }: { c: CharLive }) {
   const l = c.last_run?.loot;
   if (l && l.attribution !== 'pending') {
     return (
-      <div className="ov-after" data-testid="ov-after" title={l.attribution === 'clipboard' ? 'по копиям трюма до и после' : 'по ESI'}>
-        Лут <b className="num isk-pos">+{fmtIsk(l.isk_loot)}</b>
-        <span className="sep"> · </span>филамент <b className="num isk-neg">{l.isk_burned ? '−' + fmtIsk(l.isk_burned) : '—'}</b>
-        <span className="sep"> · </span>итог <b className={`num ${l.isk_net >= 0 ? 'isk-pos' : 'isk-neg'}`}>{fmtIskSigned(l.isk_net)}</b>
+      <div className="ov-after" data-testid="ov-after" title={l.attribution === 'clipboard' ? t('ov.after_clip') : t('ov.after_esi')}>
+        {t('loot.loot')} <b className="num isk-pos">+{fmtIsk(l.isk_loot)}</b>
+        <span className="sep"> · </span>{t('loot.filament')} <b className="num isk-neg">{l.isk_burned ? '−' + fmtIsk(l.isk_burned) : '—'}</b>
+        {!!l.isk_supplies && <><span className="sep"> · </span>{t('loot.supplies')} <b className="num isk-neg">−{fmtIsk(l.isk_supplies)}</b></>}
+        <span className="sep"> · </span>{t('loot.net')} <b className={`num ${l.isk_net >= 0 ? 'isk-pos' : 'isk-neg'}`}>{fmtIskSigned(l.isk_net)}</b>
       </div>
     );
   }
-  const wait = c.cargo?.need === 'after' ? <>ждём копию трюма (<kbd>Ctrl+C</kbd>) — посчитаю лут</> : <>ждём синхронизацию ESI — лут посчитается</>;
-  return <div className="ov-after wait" data-testid="ov-after">Забег окончен · {wait}</div>;
+  const wait = c.cargo?.need === 'after' ? rich('ov.wait_copy') : t('ov.wait_esi');
+  return <div className="ov-after wait" data-testid="ov-after">{t('ov.run_over')} · {wait}</div>;
 }

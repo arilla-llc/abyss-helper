@@ -2,22 +2,26 @@
 // Данные основаны на реальной истории пилота: Electrical 2–3, ср. забег 12:16,
 // комнаты в среднем 3:38 / 3:24 / 5:00, Tessella — самые долгие комнаты.
 // ?mock=danger — забег не успевает; ?mock=idle — никто не в абиссе; ?mock=nologs — логи не найдены;
-// ?mock=start — только что вошёл (быстрый выбор филамента); ?mock=group — два своих окна в одном абиссе.
+// ?mock=start — только что вошёл (быстрый выбор филамента); ?mock=group — два своих окна в одном абиссе;
+// ?mock=multi — два окна в разных абиссах (мультибокс: голос называет персонажа).
 // ?mock=idle — между забегами: основной вышел 4 мин назад, трюм скопирован (итог забега, ⚠ ракет может не хватить);
 // ?mock=after — только вышел, копии трюма после забега ещё нет («ждём копию трюма»).
-// ?ask=split|party — вопрос оверлея о делёжке лута. ?esi=none — ни один персонаж не подключён к ESI,
+// ?first=1 — самый первый запуск (блок «первый запуск» на «Сейчас»).
+// ?ask=split|party — вопрос оверлея о делёжке лута. ?toast=run|baseline|no_before|in_run — уведомление о копии трюма. ?esi=none — ни один персонаж не подключён к ESI,
 // ?esi=expired — у всех «вход устарел». Тиры: раньше T3/T4, последние дни — T5 Electrical.
+// ?lang=en|ru|… — язык интерфейса, ?theme=dark|light|system — тема главного окна (поверх сохранённых настроек).
 
 import type {
   Ask, CharLive, Consumable, CurrentFilament, Readiness, SupplyCheck, UseStat, DayStats, Enemy, MobRow, RoomThreat, ThreatKind, EsiAppInfo, EsiCharacter, Fit, FitModule, FitQty, FitRow, HistoryInfo, FilamentRow, ProfitBreakdown, ProfitDay, ProfitMode, ProfitSource, Stock, FilamentChoice, RunLoot, DayDetail, CargoOutcome, Fitting, LiveRun, ProfitItem, ProfitReport, RoomSummary, RunSummary, Settings, Snapshot, Stats, TierSource, Verdict,
 } from './types';
 import { filamentLabel } from './tiers';
+import { DEFAULT_SOUNDS } from './sound/alerts';
 
-export type MockMode = 'tight' | 'danger' | 'idle' | 'after' | 'nologs' | 'start' | 'group';
+export type MockMode = 'tight' | 'danger' | 'idle' | 'after' | 'nologs' | 'start' | 'group' | 'multi';
 
 export function mockMode(): MockMode {
   const q = new URLSearchParams(location.search).get('mock') ?? (location.hash.split('?')[1] ? new URLSearchParams(location.hash.split('?')[1]).get('mock') : null);
-  if (q === 'danger' || q === 'idle' || q === 'after' || q === 'nologs' || q === 'start' || q === 'group') return q;
+  if (q === 'danger' || q === 'idle' || q === 'after' || q === 'nologs' || q === 'start' || q === 'group' || q === 'multi') return q;
   return 'tight';
 }
 
@@ -277,7 +281,7 @@ let PARTY_RUN = '';
 let GROUP_RUNS: string[] = [];
 
 /** Событие учёта: history — сделка до подключения, exact — точный учёт по снимкам. */
-type Ev = { char_id: number; day: string; source: 'history' | 'exact'; kind: 'loot' | 'burn' | 'mutated'; sold: boolean; type_id: number; name: string; qty: number; isk: number };
+type Ev = { char_id: number; day: string; source: 'history' | 'exact'; kind: 'loot' | 'burn' | 'mutated' | 'supply'; sold: boolean; type_id: number; name: string; qty: number; isk: number };
 
 // точка отсчёта основного персонажа — перед третьим забегом 04.12; Alt — 30.11
 const DAY4 = HISTORY.filter((r) => r.char_id === MAIN.id && r.started_at.startsWith('2026-12-04')).map((r) => r.started_at).sort();
@@ -472,27 +476,37 @@ function itemsOut(m: Map<string, ItemAcc>): ProfitItem[] {
 }
 
 /** Как `report.rs`: «Заработано» (оценка до подключения по времени в абиссе + точный учёт) или «Деньги». */
-function mockProfit(days?: number, charId?: number, mode: ProfitMode = 'earned', tier?: number): ProfitReport {
-  const from = days ? new Date(new Date(BASE_NOW).getTime() - days * 86400_000).toISOString().slice(0, 10) : null;
-  const inRange = (d: string) => !from || d > from;
+/** Забег с известным лутом (после подключения ESI или по копиям трюма) — только его время идёт в ISK/ч. */
+const accounted = (r: RunSummary) => r.started_at >= baselineOf(r.char_id) || r.loot?.attribution === 'clipboard';
+
+/** Настройки отчётов (как `ReportOpts` в ядре): начало учёта, оценка по истории продаж. */
+type Opts = { from: string | null; est: boolean };
+const NO_OPTS: Opts = { from: null, est: false };
+const optsOf = (s: Settings): Opts => ({ from: s.stats_from ?? null, est: !!s.include_estimate });
+
+function mockProfit(days?: number, charId?: number, mode: ProfitMode = 'earned', tier?: number, o: Opts = NO_OPTS): ProfitReport {
+  const dfrom = days ? new Date(new Date(BASE_NOW).getTime() - days * 86400_000).toISOString().slice(0, 10) : null;
+  const inRange = (d: string) => (!dfrom || d > dfrom) && (!o.from || d >= o.from);
+  if (!o.est) mode = 'earned';
   const earned = mode === 'earned';
   const chars = charId == null ? [MAIN.id, ALT.id] : [charId];
   const runs = HISTORY.filter((r) => chars.includes(r.char_id));
-  type Acc = { exIn: number; exOut: number; esIn: number; esOut: number; hasExact: boolean; bd: ProfitBreakdown; runs: number; time: number; tRuns: number; tTime: number; mutated: number };
+  type Acc = { exIn: number; exOut: number; esIn: number; esOut: number; hasExact: boolean; bd: ProfitBreakdown; runs: number; time: number; tRuns: number; tTime: number; accT: number; tAccT: number; mutated: number };
   const dm = new Map<string, Acc>();
-  const day = (d: string) => { let a = dm.get(d); if (!a) { a = { exIn: 0, exOut: 0, esIn: 0, esOut: 0, hasExact: false, bd: zeroBd(), runs: 0, time: 0, tRuns: 0, tTime: 0, mutated: 0 }; dm.set(d, a); } return a; };
+  const day = (d: string) => { let a = dm.get(d); if (!a) { a = { exIn: 0, exOut: 0, esIn: 0, esOut: 0, hasExact: false, bd: zeroBd(), runs: 0, time: 0, tRuns: 0, tTime: 0, accT: 0, tAccT: 0, mutated: 0 }; dm.set(d, a); } return a; };
   const items = new Map<string, ItemAcc>();
   for (const e of EVENTS.filter((x) => chars.includes(x.char_id))) {
     const hist = e.source === 'history';
-    if (hist && earned) continue;
+    if (hist && (earned || !o.est)) continue;
     const a = day(e.day);
     if (e.kind === 'burn') { if (hist) a.esOut += e.isk; else a.exOut += e.isk; a.bd.burned += e.isk; }
+    else if (e.kind === 'supply') { a.exOut += e.isk; a.bd.supplies = (a.bd.supplies ?? 0) + e.isk; }
     else if (e.kind === 'mutated') a.mutated += e.qty;
     else { if (hist) a.esIn += e.isk; else a.exIn += e.isk; if (e.sold) a.bd.sold += e.isk; else a.bd.dropped += e.isk; }
     if (!hist && e.kind !== 'mutated') a.hasExact = true;
     if (inRange(e.day)) addItem(items, e.kind, e.type_id, e.name, e.source, e.qty, e.isk);
   }
-  if (earned && chars.includes(MAIN.id)) {
+  if (earned && o.est && chars.includes(MAIN.id)) {
     const hist = EVENTS.filter((e) => e.char_id === MAIN.id && e.source === 'history');
     const sold = hist.filter((e) => e.kind === 'loot').reduce((a, e) => a + e.isk, 0);
     const burn = hist.filter((e) => e.kind === 'burn').reduce((a, e) => a + e.isk, 0);
@@ -514,10 +528,11 @@ function mockProfit(days?: number, charId?: number, mode: ProfitMode = 'earned',
   }
   runs.forEach((r) => {
     const a = day(r.started_at.slice(0, 10));
-    a.runs++; a.time += r.duration_s;
-    if (tier != null && r.tier === tier) { a.tRuns++; a.tTime += r.duration_s; }
+    const acc = accounted(r);
+    a.runs++; a.time += r.duration_s; if (acc) a.accT += r.duration_s;
+    if (tier != null && r.tier === tier) { a.tRuns++; a.tTime += r.duration_s; if (acc) a.tAccT += r.duration_s; }
   });
-  const tot = { exIn: 0, exOut: 0, esIn: 0, esOut: 0, time: 0, mutated: 0, bd: zeroBd() };
+  const tot = { exIn: 0, exOut: 0, esIn: 0, esOut: 0, time: 0, exTime: 0, mutated: 0, bd: zeroBd() };
   const outDays: ProfitDay[] = [];
   [...dm.entries()].sort(([x], [y]) => x.localeCompare(y)).forEach(([date, a]) => {
     if (!inRange(date) || date < HIST_FROM) return;
@@ -526,15 +541,16 @@ function mockProfit(days?: number, charId?: number, mode: ProfitMode = 'earned',
       if (!a.tRuns) return;
       k = a.time ? a.tTime / a.time : 0; nRuns = a.tRuns; t = a.tTime;
     }
-    const bd: ProfitBreakdown = { sold: a.bd.sold * k, stock: a.bd.stock * k, dropped: a.bd.dropped * k, burned: a.bd.burned * k };
+    const bd: ProfitBreakdown = { sold: a.bd.sold * k, stock: a.bd.stock * k, dropped: a.bd.dropped * k, burned: a.bd.burned * k, supplies: (a.bd.supplies ?? 0) * k };
     const exIn = a.exIn * k, exOut = a.exOut * k, esIn = a.esIn * k, esOut = a.esOut * k;
     tot.exIn += exIn; tot.exOut += exOut; tot.esIn += esIn; tot.esOut += esOut; tot.time += t; tot.mutated += a.mutated;
     (Object.keys(bd) as (keyof ProfitBreakdown)[]).forEach((x) => (tot.bd[x] = (tot.bd[x] ?? 0) + (bd[x] ?? 0)));
     const isk_in = exIn + esIn, isk_out = exOut + esOut, net = isk_in - isk_out, turn = isk_in + isk_out, est = esIn + esOut;
+    const source = est <= 0 ? 'exact' : !a.hasExact && est >= turn - 0.5 ? (earned ? 'estimate' : 'history') : 'mixed';
+    if (source === 'exact' || source === 'mixed') tot.exTime += tier != null ? a.tAccT : a.accT;
     outDays.push({
       date, isk_in, isk_out, isk_net: net, runs: nRuns, run_time_s: t, isk_per_hour: t ? (net * 3600) / t : null, mutated: a.mutated, items: [],
-      history_share: turn ? Math.min(1, est / turn) : 0,
-      source: est <= 0 ? 'exact' : !a.hasExact && est >= turn - 0.5 ? (earned ? 'estimate' : 'history') : 'mixed', breakdown: bd,
+      history_share: turn ? Math.min(1, est / turn) : 0, source, breakdown: bd, exact_net: exIn - exOut,
     });
   });
   const its = itemsOut(items);
@@ -549,7 +565,7 @@ function mockProfit(days?: number, charId?: number, mode: ProfitMode = 'earned',
   }).sort((a, b) => (b.tier ?? -1) - (a.tier ?? -1));
   const isk_in = tot.exIn + tot.esIn, isk_out = tot.exOut + tot.esOut, net = isk_in - isk_out;
   return {
-    has_data: true, isk_in, isk_out, isk_net: net, run_time_s: tot.time, isk_per_hour: tot.time ? (net * 3600) / tot.time : null,
+    has_data: true, isk_in, isk_out, isk_net: net, run_time_s: tot.time, isk_per_hour: tot.exTime ? ((tot.exIn - tot.exOut) * 3600) / tot.exTime : null,
     mutated: tot.mutated, unpriced: 0, days: outDays, items: its,
     exact: { isk_in: tot.exIn, isk_out: tot.exOut, isk_net: tot.exIn - tot.exOut },
     history: { isk_in: tot.esIn, isk_out: tot.esOut, isk_net: tot.esIn - tot.esOut },
@@ -559,23 +575,36 @@ function mockProfit(days?: number, charId?: number, mode: ProfitMode = 'earned',
 }
 
 /** «Заработано» по дням (все персонажи) — для статистики: доля забега по времени в абиссе. */
-const EARNED_DAY = new Map(mockProfit().days.map((d) => [d.date, d.isk_net]));
-const DAY_TIME = HISTORY.reduce((m, r) => m.set(r.started_at.slice(0, 10), (m.get(r.started_at.slice(0, 10)) ?? 0) + r.duration_s), new Map<string, number>());
-const runShare = (r: RunSummary) => {
-  const d = r.started_at.slice(0, 10), net = EARNED_DAY.get(d), t = DAY_TIME.get(d);
-  return net == null || !t ? null : (net * r.duration_s) / t;
+const earnedCache = new Map<boolean, Map<string, ProfitDay>>();
+const earnedDay = (est: boolean) => {
+  let m = earnedCache.get(est);
+  if (!m) { m = new Map(mockProfit(undefined, undefined, 'earned', undefined, { from: null, est }).days.map((d) => [d.date, d])); earnedCache.set(est, m); }
+  return m;
+};
+let OPTS: Opts = NO_OPTS; // текущие настройки отчётов (MockBackend)
+const DAY_TIME = () => HISTORY.reduce((m, r) => m.set(r.started_at.slice(0, 10), (m.get(r.started_at.slice(0, 10)) ?? 0) + r.duration_s), new Map<string, number>());
+/** Доля дня забега: итог (с оценкой, если включена) и только точный учёт (для ISK/ч). */
+const ACC_TIME = () => HISTORY.filter(accounted).reduce((m, r) => m.set(r.started_at.slice(0, 10), (m.get(r.started_at.slice(0, 10)) ?? 0) + r.duration_s), new Map<string, number>());
+const runShare = (r: RunSummary, dt: Map<string, number>, at: Map<string, number>) => {
+  const d = r.started_at.slice(0, 10), p = earnedDay(OPTS.est).get(d), t = dt.get(d), ta = at.get(d);
+  if (!p || !t) return null;
+  const only = p.source === 'estimate' || p.source === 'history';
+  return { net: (p.isk_net * r.duration_s) / t, exact: only || !ta || !accounted(r) ? null : ((p.exact_net ?? p.isk_net) * r.duration_s) / ta };
 };
 function profitOf(rs: RunSummary[]) {
-  const shares = rs.map(runShare);
+  const dt = DAY_TIME(), at = ACC_TIME();
+  const shares = rs.map((r) => runShare(r, dt, at));
   const known = rs.filter((_, i) => shares[i] != null);
-  const net = shares.reduce<number>((a, x) => a + (x ?? 0), 0);
-  const time = known.reduce((a, r) => a + r.duration_s, 0);
-  return { isk_net: known.length ? net : null, isk_per_hour: time ? (net * 3600) / time : null };
+  const net = shares.reduce<number>((a, x) => a + (x?.net ?? 0), 0);
+  const exRuns = rs.filter((_, i) => shares[i]?.exact != null);
+  const exNet = shares.reduce<number>((a, x) => a + (x?.exact ?? 0), 0);
+  const time = exRuns.reduce((a, r) => a + r.duration_s, 0);
+  return { isk_net: known.length ? net : null, isk_per_hour: time ? (exNet * 3600) / time : null };
 }
 
 const FITS: Fitting[] = [
   {
-    fitting_id: 1, name: 'Abyss T4 Electrical', description: 'Gila, кинетика, 2 вебки', ship_type_id: 17715, ship_name: 'Gila',
+    fitting_id: 1, name: 'Abyss T4 Electrical', description: 'Gila, kinetic, 2 webs', ship_type_id: 17715, ship_name: 'Gila',
     items: [
       ['Rapid Light Missile Launcher II', 'HiSlot', 2], ['Drone Link Augmentor II', 'HiSlot', 1],
       ['Large Shield Extender II', 'MedSlot', 2], ['Multispectrum Shield Hardener II', 'MedSlot', 2], ['Abyssal Stasis Webifier', 'MedSlot', 1],
@@ -676,6 +705,26 @@ const cons = (name: string, qty: number): Consumable => ({ type_id: CONS_ID[name
   }
 }
 
+// последний забег основного — по копиям трюма: выпал такой же филамент (+1), чертёж без цены, расходники −X
+const SUPPLY_UNIT: Record<string, number> = { 'Caldari Navy Scourge Light Missile': 180, 'Nanite Repair Paste': 24_000, "Agency 'Hardshell' TB5 Dose II": 4_100_000, 'Navy Cap Booster 400': 9_500 };
+{
+  const r = LAST_MAIN;
+  const l = r?.loot;
+  if (r && l && l.attribution === 'clipboard') {
+    if (!r.consumables) r.consumables = [cons('Caldari Navy Scourge Light Missile', 1460), cons('Nanite Repair Paste', 22), cons("Agency 'Hardshell' TB5 Dose II", 1)];
+    const day = r.started_at.slice(0, 10);
+    l.items.push({ type_id: FIL.chaotic.type_id, name: FIL.chaotic.name, qty: 1, isk: FIL.chaotic.unit });
+    l.items.push({ type_id: 60001, name: 'Veles Supratidal Entropic Disintegrator Blueprint', qty: 1, isk: null });
+    EVENTS.push({ char_id: r.char_id, day, source: 'exact', kind: 'loot', sold: false, type_id: FIL.chaotic.type_id, name: FIL.chaotic.name, qty: 1, isk: FIL.chaotic.unit });
+    l.supplies = r.consumables.map((c) => ({ ...c, isk: c.qty * (SUPPLY_UNIT[c.name] ?? 0) }));
+    l.supplies.forEach((x) => EVENTS.push({ char_id: r.char_id, day, source: 'exact', kind: 'supply', sold: false, type_id: x.type_id, name: x.name, qty: x.qty, isk: x.isk ?? 0 }));
+    l.isk_loot = l.items.reduce((a, i) => a + (i.isk ?? 0), 0);
+    l.isk_supplies = l.supplies.reduce((a, x) => a + (x.isk ?? 0), 0);
+    l.isk_net = l.isk_loot - l.isk_burned - l.isk_supplies;
+    l.items.sort((a, b) => (b.isk ?? -1) - (a.isk ?? -1));
+  }
+}
+
 /** Как `supplies::use_stats` в ядре: по (корабль, тир) — среднее, максимум, p90 за забег. */
 function byConsumable(runs: RunSummary[]): UseStat[] {
   const g = new Map<string, RunSummary[]>();
@@ -701,19 +750,39 @@ function mockReadiness(last: RunSummary | null, cf: CurrentFilament | null, copy
   const fil = cf ? filamentLabel(cf.tier, cf.weather) : null;
   const esiFil = STOCK.filaments.find((f) => f.label === fil);
   const r: Readiness = {
+    runs_7d: 0, copy_runs_7d: 0,
     cargo_copy_at: copy?.at ?? null, cargo_ok: !!copy, filament: fil,
     filament_qty: fil ? (copy ? copy.items[fil] ?? 0 : esiFil?.qty ?? 0) : null, filament_src: fil ? (copy ? 'copy' : 'esi') : null, filament_at: copy ? null : STOCK.at,
     ship_type_id: last?.ship_type_id ?? null, ship_name: last?.ship_name ?? null, fit_hash: last?.fit_hash ?? null, tier,
     supplies: [], supply_runs: 0, supply_src: null, supply_at: null, warning: null,
   };
-  if (!last?.ship_type_id) return r;
   const have: Record<string, number> | null = copy ? copy.items : fit ? Object.fromEntries(fit.cargo_summary.map((x) => [x.name, x.qty])) : null;
   r.supply_src = copy ? 'copy' : fit ? 'esi' : null;
   r.supply_at = copy ? copy.at : fit ? fit.taken_at : null;
   const loaded = new Map<string, number>();
   if (fit) [...fit.high, ...fit.med, ...fit.low].forEach((m) => { if (m.charge) loaded.set(m.charge.name, (loaded.get(m.charge.name) ?? 0) + m.charge.qty); });
-  const stats = byConsumable(HISTORY.filter((x) => x.ship_type_id === last.ship_type_id && (tier == null || x.tier === tier)));
-  r.supply_runs = stats[0]?.runs ?? HISTORY.filter((x) => x.ship_type_id === last.ship_type_id && x.tier === tier && x.consumables).length;
+  // как в ядре: фит → корабль → любой корабль этого тира → все забеги с копиями
+  const withUses = HISTORY.filter((x) => x.consumables);
+  const levels: [Readiness['supply_group'], string, (x: RunSummary) => boolean][] = [];
+  if (last?.fit_hash) levels.push(['fit', `фит ${last.fit_hash.slice(0, 4).toUpperCase()}`, (x) => x.fit_hash === last.fit_hash && (tier == null || x.tier === tier)]);
+  if (last?.ship_type_id) levels.push(['ship', last.ship_name ?? 'корабль', (x) => x.ship_type_id === last.ship_type_id && (tier == null || x.tier === tier)]);
+  if (tier != null) levels.push(['any_ship', `любой корабль · T${tier}`, (x) => x.tier === tier]);
+  levels.push(['any', 'все забеги', () => true]);
+  let pick: [number, RunSummary[]] | null = null;
+  for (let i = 0; i < levels.length; i++) {
+    const rs = withUses.filter(levels[i][2]);
+    if (!pick || rs.length > pick[1].length || rs.length >= 3) pick = [i, rs];
+    if (rs.length >= 3) break;
+  }
+  const week = addS(BASE_NOW, -7 * 86400);
+  const mine = HISTORY.filter((x) => x.char_id === (last?.char_id ?? -1) && x.started_at >= week);
+  r.runs_7d = mine.length;
+  r.copy_runs_7d = mine.filter((x) => x.consumables).length;
+  if (!pick || !pick[1].length) return r;
+  r.supply_group = levels[pick[0]][0];
+  r.supply_group_label = levels[pick[0]][1];
+  const stats = byConsumable(pick[1].map((x) => ({ ...x, ship_type_id: last?.ship_type_id ?? null, ship_name: last?.ship_name ?? null, tier })));
+  r.supply_runs = pick[1].length;
   r.supplies = stats.map((st): SupplyCheck => {
     const need0 = st.runs >= 5 ? Math.min(st.p90 * 1.1, st.max) : st.max;
     const ld = st.kind === 'booster' ? 0 : fit ? loaded.get(st.name) ?? 0 : null;
@@ -855,20 +924,21 @@ function byMob(runs: RunSummary[]): MobRow[] {
 }
 
 function dayDetail(date: string, rs: RunSummary[], net: number): DayDetail {
-  const p = mockProfit().days.find((x) => x.date === date);
+  const p = mockProfit(undefined, undefined, 'earned', undefined, { from: null, est: OPTS.est }).days.find((x) => x.date === date);
   const items = new Map<string, ItemAcc>();
   EVENTS.filter((e) => e.source === 'exact' && e.day === date).forEach((e) => addItem(items, e.kind, e.type_id, e.name, 'exact', e.qty, e.isk));
   const its = itemsOut(items);
   const loot = its.filter((i) => i.kind === 'loot').reduce((a, i) => a + (i.isk ?? 0), 0);
   const burned = its.filter((i) => i.kind === 'burn').reduce((a, i) => a + (i.isk ?? 0), 0);
-  const estimate = net - (loot - burned);
+  const supplies = its.filter((i) => i.kind === 'supply').reduce((a, i) => a + (i.isk ?? 0), 0);
+  const estimate = net - (loot - burned - supplies);
   const est_stock = p?.breakdown.stock ?? 0, est_burned = Math.max(0, (p?.breakdown.burned ?? 0) - burned);
   const att = rs.map((r) => r.loot).filter((l): l is RunLoot => !!l && l.attribution !== 'pending');
   const attributed = att.reduce((a, l) => a + l.isk_net, 0);
   return {
     loot, burned, estimate: Math.abs(estimate) < 1 ? 0 : estimate,
     estimate_sold: Math.abs(estimate) < 1 ? 0 : estimate + est_burned - est_stock, estimate_stock: Math.abs(estimate) < 1 ? 0 : est_stock, estimate_burned: Math.abs(estimate) < 1 ? 0 : est_burned,
-    items: its, attributed, attributed_runs: att.length, unattributed: loot - burned - attributed,
+    items: its, attributed, attributed_runs: att.length, unattributed: loot - burned - supplies - attributed, supplies, exact_net: net - (Math.abs(estimate) < 1 ? 0 : estimate),
     pending_runs: rs.filter((r) => r.loot?.attribution === 'pending').length,
     clipboard: rs.filter((r) => r.loot?.attribution === 'clipboard').reduce((a, r) => a + r.loot!.isk_net, 0),
     clipboard_runs: rs.filter((r) => r.loot?.attribution === 'clipboard').length,
@@ -886,9 +956,14 @@ function dayStats(runs: RunSummary[], date: string): DayStats {
   return {
     date, runs: rs.length, completed: comp.length, avg_s: mean(comp), best_s: comp.length ? Math.min(...comp) : null,
     total_s: rs.reduce((a, r) => a + r.duration_s, 0),
-    ...((d) => d
-      ? { isk_in: d.isk_in, isk_out: d.isk_out, isk_net: d.isk_net + shareAdj(rs), isk_per_hour: d.run_time_s ? ((d.isk_net + shareAdj(rs)) * 3600) / d.run_time_s : null, detail: dayDetail(date, rs, d.isk_net) }
-      : { isk_in: null, isk_out: null, isk_net: null, isk_per_hour: null, detail: null })(mockProfit().days.find((x) => x.date === date && rs.length)),
+    ...((d) => {
+      if (!d) return { isk_in: null, isk_out: null, isk_net: null, isk_per_hour: null, detail: null };
+      const detail = dayDetail(date, rs, d.isk_net);
+      // ISK/ч — только точный учёт: итог дня без оценки / время в абиссе
+      const exact = (detail.exact_net ?? d.isk_net) + shareAdj(rs);
+      const accS = rs.filter(accounted).reduce((a, r) => a + r.duration_s, 0);
+      return { isk_in: d.isk_in, isk_out: d.isk_out, isk_net: d.isk_net + shareAdj(rs), isk_per_hour: accS ? (exact * 3600) / accS : null, detail };
+    })(mockProfit(undefined, undefined, 'earned', undefined, { from: null, est: OPTS.est }).days.find((x) => x.date === date && rs.length)),
   };
 }
 
@@ -927,7 +1002,7 @@ function liveFromState(st: LiveState, cf: CurrentFilament | null): LiveRun {
   const verdict: Verdict = predicted < 0 ? 'danger' : predicted < 180 ? 'tight' : 'ok';
   return {
     id: st.id, started_at: st.started_at, elapsed_s: st.elapsed, left_s: left, room: st.room, room_elapsed_s: roomEl,
-    spawn: st.spawn, spawn_avg_s: spawnAvg, predicted_left_s: Math.round(predicted), verdict,
+    spawn: st.spawn, spawn_avg_s: spawnAvg, room_avg_s: curAvg, predicted_left_s: Math.round(predicted), verdict,
     exit_in_s: Math.round(remaining), room_starts_s: starts, room_plan_s: plan, rooms_total: 3,
     weather: st.weather[0], weather_level: st.weather[1], dmg_out: st.dmgOut, dmg_in: st.dmgIn,
     enemies: st.enemies,
@@ -962,6 +1037,8 @@ export class MockBackend {
     logs_dir: 'D:\\Games\\EVE\\logs', overlay_opacity: 0.92, sharing_enabled: false, share_anonymous: true, share_server: null,
     esi_client_id: null, esi_contact: null,
     current_filament: { tier: 5, weather: 'Electrical', since: '2026-12-04T18:00:00' },
+    stats_from: null, include_estimate: false,
+    theme: 'dark', language: 'auto', sounds: structuredClone(DEFAULT_SOUNDS), start_minimized: false, first_run: false,
   };
   clickThrough = false;
   overlayVisible = true;
@@ -971,6 +1048,13 @@ export class MockBackend {
     const saved = localStorage.getItem('mock-settings');
     if (saved) try { this.settings = { ...this.settings, ...JSON.parse(saved) }; } catch { /* ignore */ }
     if (mode === 'nologs') this.settings.logs_dir = null;
+    const qs = new URLSearchParams(location.search);
+    if (qs.get('first') === '1') this.settings.first_run = true; // ?first=1 — самый первый запуск (блок «первый запуск»)
+    if (qs.get('est') === '1') this.settings.include_estimate = true; // ?est=1 — с оценкой по истории
+    if (qs.get('lang')) this.settings.language = qs.get('lang')!; // ?lang=en|ru|… — язык интерфейса
+    const th = qs.get('theme'); // ?theme=dark|light|system
+    if (th === 'dark' || th === 'light' || th === 'system') this.settings.theme = th;
+    OPTS = optsOf(this.settings);
     if (mode === 'tight') {
       // комната 2, Ephialtes: скрам и нейт в журнале, сетка/дизраптор по справочнику; прогноз впритык
       this.live = {
@@ -984,7 +1068,7 @@ export class MockBackend {
         char: MAIN, id: uuid(), started_at: addS(BASE_NOW, -14), elapsed: 14, room: 1, roomStart: 0, spawn: null,
         doneRooms: [], weather: ['Electrical', 3], enemies: [], dmgOut: 0, dmgIn: 0,
       };
-    } else if (mode === 'group') {
+    } else if (mode === 'group' || mode === 'multi') {
       // два своих окна вошли почти одновременно из одной системы: у Alt в журнале виден скрам Spearfisher-а
       this.live = {
         char: MAIN, id: uuid(), started_at: addS(BASE_NOW, -655), elapsed: 655, room: 2, roomStart: 285, spawn: 'Ephialtes',
@@ -1087,13 +1171,13 @@ export class MockBackend {
     const altLast = lastOf(ALT.id);
     const alt: CharLive = { char_id: ALT.id, name: ALT.name, system: this.live2 ? null : 'Sobaseki', run: this.live2 ? liveFromState(this.live2, cf) : null, last_run: altLast, cargo: { last_copy_at: null, need: 'before' },
       ready: this.live2 ? null : { ...mockReadiness(altLast, cf, null), cargo_copy_at: altLast ? addS(altLast.started_at, -600) : null } }; // копия была только до забега
-    if (this.live2 && mainChar.run && alt.run) {
+    if (this.live2 && mainChar.run && alt.run && this.mode === 'group') {
       mainChar.run.group_id = alt.run.group_id = mainChar.run.id;
       mainChar.run.entry_system = alt.run.entry_system = 'Jita';
       alt.run.ship_name = 'Ishtar'; alt.run.ship_type_id = 12005; alt.run.fit_hash = null;
     }
     chars.push(mainChar, alt);
-    const ok = this.mode !== 'nologs';
+    const ok = this.mode !== 'nologs' || !!this.settings.logs_dir; // ?mock=nologs: папку выбрали — логи «нашлись»
     return {
       now, chars: ok ? chars : [], today: dayStats(HISTORY, now.slice(0, 10)),
       logs_dir: this.settings.logs_dir, logs_ok: ok,
@@ -1149,6 +1233,8 @@ export class MockBackend {
 
   stats(charId?: number, days?: number, tier?: number): Stats {
     let rs = HISTORY.filter((r) => (charId == null || r.char_id === charId) && (tier == null || r.tier === tier));
+    const from = this.settings.stats_from;
+    if (from) rs = rs.filter((r) => r.started_at.slice(0, 10) >= from);
     if (days) {
       const from = new Date(new Date(BASE_NOW).getTime() - days * 86400_000).toISOString().slice(0, 10);
       rs = rs.filter((r) => r.started_at.slice(0, 10) > from);
@@ -1166,7 +1252,7 @@ export class MockBackend {
   ];
 
   profit(days?: number, charId?: number, mode: ProfitMode = 'earned', tier?: number): ProfitReport {
-    return mockProfit(days, charId, mode, tier);
+    return mockProfit(days, charId, mode, tier, optsOf(this.settings));
   }
 
   /** ?builtin=0 — сборка без встроенного Client ID. */
@@ -1210,7 +1296,7 @@ export class MockBackend {
     if (!k) return null;
     const run = k === 'run';
     return {
-      kind: run ? 'run' : 'baseline', char_id: MAIN.id, char_name: MAIN.name, at: this.now(), run_id: run ? HISTORY[0].id : null,
+      kind: run ? 'run' : k === 'no_before' || k === 'in_run' ? k : 'baseline', char_id: MAIN.id, char_name: MAIN.name, at: this.now(), run_id: run ? HISTORY[0].id : null,
       isk_loot: run ? 31_240_000 : 0, isk_burned: run ? 24_800_000 : 0, isk_net: run ? 6_440_000 : 0, items: run ? 4 : 0, paired: run,
     };
   }
@@ -1219,8 +1305,46 @@ export class MockBackend {
   fit(hash: string): Fit | null { return CUR_FITS.find((f) => f.fit_hash === hash) ?? null; }
   currentFit(charId: number): Fit | null { return charId === MAIN.id ? GILA_A : null; }
 
+  // ── свои звуки (в демо — сгенерированный WAV в localStorage, общий для окон-страниц) ──
+  /** Как `pick_sound_file`: «выбран» файл beep.wav. window.__abyssMockPick = 'cancel' | 'too_big' | 'bad_type' — другие исходы. */
+  pickSound(): { id: string; name: string } | null {
+    const how = (window as unknown as { __abyssMockPick?: string }).__abyssMockPick;
+    if (how === 'cancel') return null;
+    if (how === 'too_big' || how === 'bad_type') throw how;
+    const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('') + '.wav';
+    localStorage.setItem(`mock-sound:${id}`, mockWavBase64());
+    return { id, name: 'beep.wav' };
+  }
+  readSound(id: string): ArrayBuffer {
+    const b64 = localStorage.getItem(`mock-sound:${id}`);
+    if (!b64) throw 'not_found';
+    const bin = atob(b64);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out.buffer;
+  }
+  deleteSound(id: string) { localStorage.removeItem(`mock-sound:${id}`); }
+
   saveSettings(s: Settings) {
     this.settings = s;
+    OPTS = optsOf(s);
     localStorage.setItem('mock-settings', JSON.stringify(s));
   }
+}
+
+/** Маленький WAV для демо «своего звука»: 0,3 с, 660 Гц, 8 кГц, 16 бит, моно. */
+export function mockWavBase64(): string {
+  const rate = 8000, n = 2400;
+  const buf = new ArrayBuffer(44 + n * 2);
+  const v = new DataView(buf);
+  const str = (o: number, s: string) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
+  str(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); str(8, 'WAVE'); str(12, 'fmt ');
+  v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, rate, true); v.setUint32(28, rate * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+  str(36, 'data'); v.setUint32(40, n * 2, true);
+  for (let i = 0; i < n; i++) v.setInt16(44 + i * 2, Math.round(Math.sin((2 * Math.PI * 660 * i) / rate) * 12000 * Math.min(1, (n - i) / 400)), true);
+  let bin = '';
+  const u8 = new Uint8Array(buf);
+  for (let i = 0; i < u8.length; i++) bin += String.fromCharCode(u8[i]);
+  return btoa(bin);
 }

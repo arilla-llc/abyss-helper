@@ -1,9 +1,10 @@
 import { Fragment, useEffect, useState } from 'react';
 import type { CharLive, RunStatus, Snapshot, Verdict } from './types';
 import { subscribeSnapshot } from './api';
-import { fmtShort, STATUS_LABEL, VERDICT_LABEL } from './format';
+import { fmtShort, statusLabel, verdictLabel } from './format';
+import { t } from './i18n';
 import { WeatherIcon } from './icons';
-import { filamentLabel, TIER_SOURCE_RU, TIER_WORDS, tierSure, WEATHER_TYPES } from './tiers';
+import { filamentLabel, tierSourceLabel, TIER_WORDS, tierSure, WEATHER_TYPES } from './tiers';
 
 export function useSnapshot(): Snapshot | null {
   const [snap, setSnap] = useState<Snapshot | null>(null);
@@ -11,16 +12,17 @@ export function useSnapshot(): Snapshot | null {
   return snap;
 }
 
-export const WEATHER_RU: Record<string, string> = {
-  Electrical: 'Электро', Dark: 'Тьма', Firestorm: 'Огонь', Exotic: 'Экзотика', Gamma: 'Гамма',
-};
+/** Тип погоды на языке интерфейса («Электро»); неизвестный — как есть. */
+export const weatherName = (w: string) => (['Electrical', 'Dark', 'Firestorm', 'Exotic', 'Gamma'].includes(w) ? t(`weather.${w}`) : w);
+/** Коротко для чипов оверлея («Эл»). */
+export const weatherShort = (w: string) => (['Electrical', 'Dark', 'Firestorm', 'Exotic', 'Gamma'].includes(w) ? t(`weather.short.${w}`) : w);
 
 export function WeatherChip({ weather, level, short }: { weather: string | null; level: number | null; short?: boolean }) {
   if (!weather) return null;
   return (
-    <span className={`chip weather w-${weather.toLowerCase()}`} title={`${weather}${level ? `, сила погоды ${level}` : ''}`}>
+    <span className={`chip weather w-${weather.toLowerCase()}`} title={level ? t('weather.title', { w: weather, n: level }) : weather}>
       <WeatherIcon weather={weather} />
-      {!short && <span>{WEATHER_RU[weather] ?? weather}</span>}
+      {!short && <span>{weatherName(weather)}</span>}
       {level != null && <b>{level}</b>}
     </span>
   );
@@ -30,22 +32,20 @@ export function VerdictBadge({ verdict, predicted }: { verdict: Verdict; predict
   return (
     <span className={`verdict v-${verdict}`}>
       <i className="dot" />
-      {VERDICT_LABEL[verdict]}
+      {verdictLabel(verdict)}
       {predicted != null && verdict !== 'unknown' && <span className="num">{predicted >= 0 ? '+' : ''}{fmtShort(predicted)}</span>}
     </span>
   );
 }
 
 export function StatusChip({ status }: { status: RunStatus }) {
-  return <span className={`chip status s-${status}`}>{STATUS_LABEL[status]}</span>;
+  return <span className={`chip status s-${status}`}>{statusLabel(status)}</span>;
 }
 
 /** Цвет таймера по оставшемуся времени + вердикту. */
 export function timerTone(c: CharLive): Verdict {
   return c.run?.verdict ?? 'unknown';
 }
-
-const WEATHER_SHORT: Record<string, string> = { Electrical: 'Эл', Dark: 'Тьма', Firestorm: 'Огонь', Exotic: 'Экз', Gamma: 'Гам' };
 
 /** «T5 · Электро»; «?» — тир не подтверждён (по Овермайнду или «как в прошлый раз»). */
 export function TierChip({ tier, source, weather, filament, onClick, short, title }: {
@@ -54,13 +54,13 @@ export function TierChip({ tier, source, weather, filament, onClick, short, titl
 }) {
   const sure = tierSure(source);
   const tip = title ?? (tier == null
-    ? 'Тир неизвестен'
-    : `${filament ?? filamentLabel(tier, weather)} — ${TIER_SOURCE_RU[source ?? ''] ?? ''}`);
+    ? t('tier.unknown')
+    : `${filament ?? filamentLabel(tier, weather)} — ${tierSourceLabel(source)}`);
   const body = tier == null
-    ? <><b>T?</b>{!short && <span>тир</span>}</>
+    ? <><b>T?</b>{!short && <span>{t('tier.word')}</span>}</>
     : <>
         <b>T{tier}</b>
-        {weather && <span>· {short ? (WEATHER_SHORT[weather] ?? weather) : (WEATHER_RU[weather] ?? weather)}</span>}
+        {weather && <span>· {short ? weatherShort(weather) : weatherName(weather)}</span>}
         {!sure && <i className="q">?</i>}
       </>;
   const cls = `chip tier t${tier ?? 'x'}${sure ? ' sure' : ''}${onClick ? ' click' : ''}`;
@@ -70,7 +70,7 @@ export function TierChip({ tier, source, weather, filament, onClick, short, titl
 }
 
 /** Выбор филамента: тир 0–6 × тип погоды. */
-export function FilamentGrid({ value, onPick, onReset, resetLabel = 'Сбросить' }: {
+export function FilamentGrid({ value, onPick, onReset, resetLabel = t('common.reset') }: {
   value: { tier: number; weather: string | null } | null;
   onPick: (tier: number, weather: string) => void;
   onReset?: () => void;
@@ -82,7 +82,7 @@ export function FilamentGrid({ value, onPick, onReset, resetLabel = 'Сброс�
       {TIER_WORDS.map((w, t) => <span key={t} className="fil-th" title={w}>T{t}</span>)}
       {WEATHER_TYPES.map((wt) => (
         <Fragment key={wt}>
-          <span className={`fil-w w-${wt.toLowerCase()}`}><WeatherIcon weather={wt} size={12} />{WEATHER_RU[wt] ?? wt}</span>
+          <span className={`fil-w w-${wt.toLowerCase()}`}><WeatherIcon weather={wt} size={12} />{weatherName(wt)}</span>
           {TIER_WORDS.map((tw, t) => {
             const on = value?.tier === t && value.weather === wt;
             return (

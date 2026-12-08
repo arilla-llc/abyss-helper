@@ -34,6 +34,10 @@
 //! invoke<Fitting[]>("esi_fittings", { charId })            // нет права на фиты — []
 //! invoke<boolean>("set_group_split", { groupId, mode: "split" | "own" | null, remember: true }) // лут группы своих окон
 //! invoke<boolean>("set_run_share", { runId, size: 3 | null }) // сколько человек делили лут (доля 1/N)
+//! invoke<{ id, name } | null>("pick_sound_file")          // свой звук: диалог (WAV/MP3/OGG ≤ 2 МБ) → копия в app_data/sounds; null = отмена
+//!     // ошибки: "too_big" | "bad_type"; в настройки (sounds.custom) id добавляет интерфейс
+//! invoke<ArrayBuffer>("read_sound", { id })               // байты своего звука (сырой ответ IPC) → decodeAudioData
+//! invoke<void>("delete_sound", { id })                    // удалить файл своего звука
 //! ```
 //!
 //! # События (`listen` из `@tauri-apps/api/event`)
@@ -45,6 +49,7 @@
 
 mod clipboard;
 mod esi;
+mod sounds;
 
 use std::collections::HashSet;
 use std::fs;
@@ -118,6 +123,9 @@ impl AppState {
     }
     fn overlay_pos_path(&self) -> PathBuf {
         self.data_dir.join("overlay.json")
+    }
+    fn sounds_dir(&self) -> PathBuf {
+        self.data_dir.join("sounds")
     }
 }
 
@@ -268,6 +276,7 @@ fn get_settings(state: State<'_, AppState>) -> Settings {
 
 #[tauri::command]
 fn save_settings(
+    app: AppHandle,
     state: State<'_, AppState>,
     esi: State<'_, Arc<EsiService>>,
     settings: Settings,
@@ -277,24 +286,39 @@ fn save_settings(
     {
         let mut engine = lock(&state.engine);
         engine.set_current_filament(settings.current_filament.as_ref());
+        // «начало учёта» и оценка по истории — сразу во все отчёты
+        engine.set_report_opts(abyss_core::ReportOpts::of(&settings));
         if engine.logs_dir() != new_dir {
             engine.set_logs_dir(new_dir);
         }
     }
     write_json(&state.settings_path(), &settings)?;
+    if let Some(main) = app.get_webview_window("main") {
+        apply_window_theme(&main, &settings);
+    }
     *lock(&state.settings) = settings;
     Ok(())
 }
 
+/// Тема окна ОС (заголовок и рамка Windows) — из Rust, чтобы не давать JS права `set_theme`.
+/// Интерфейс красит себя сам (`data-theme`); оверлей без рамки — не трогаем.
+fn apply_window_theme(w: &WebviewWindow, settings: &Settings) {
+    let theme = settings.window_dark().map(|dark| if dark { tauri::Theme::Dark } else { tauri::Theme::Light });
+    if let Err(e) = w.set_theme(theme) {
+        eprintln!("тема окна: {e}");
+    }
+}
+
 #[tauri::command]
 fn set_logs_dir(
+    app: AppHandle,
     state: State<'_, AppState>,
     esi: State<'_, Arc<EsiService>>,
     path: Option<String>,
 ) -> Result<(), String> {
     let mut settings = lock(&state.settings).clone();
     settings.logs_dir = path.filter(|p| !p.trim().is_empty());
-    save_settings(state, esi, settings)
+    save_settings(app, state, esi, settings)
 }
 
 /// Диалог выбора папки логов. Только выбирает — применять через `set_logs_dir`/`save_settings`.
@@ -319,6 +343,36 @@ async fn pick_logs_dir(app: AppHandle) -> Option<String> {
         .blocking_pick_folder()
         .and_then(|p| p.into_path().ok())
         .map(|p| p.display().to_string())
+}
+
+/// Свой звук уведомления: диалог выбора файла (права `dialog` у JS нет), проверка и копия в `app_data/sounds`.
+/// Возвращает id и имя; `None` — отмена. Ошибки — коды `too_big` / `bad_type`.
+#[tauri::command]
+async fn pick_sound_file(app: AppHandle) -> Result<Option<sounds::Imported>, String> {
+    let mut dialog = app
+        .dialog()
+        .file()
+        .set_title("Свой звук уведомления (WAV, MP3, OGG — до 2 МБ)")
+        .add_filter("Audio (WAV, MP3, OGG)", &sounds::EXTS);
+    if let Some(main) = app.get_webview_window("main") {
+        dialog = dialog.set_parent(&main);
+    }
+    let Some(path) = dialog.blocking_pick_file().and_then(|p| p.into_path().ok()) else {
+        return Ok(None);
+    };
+    let dir = app.state::<AppState>().sounds_dir();
+    sounds::import(&path, &dir).map(Some)
+}
+
+/// Байты своего звука — сырым ответом IPC (в JS — `ArrayBuffer`), без asset protocol.
+#[tauri::command]
+fn read_sound(state: State<'_, AppState>, id: String) -> Result<tauri::ipc::Response, String> {
+    sounds::read(&state.sounds_dir(), &id).map(tauri::ipc::Response::new)
+}
+
+#[tauri::command]
+fn delete_sound(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    sounds::delete(&state.sounds_dir(), &id)
 }
 
 #[tauri::command]
@@ -811,10 +865,21 @@ pub fn run() {
             let data_dir = app.path().app_data_dir()?;
             fs::create_dir_all(&data_dir)?;
 
-            let settings: Settings = read_json(&data_dir.join("settings.json")).unwrap_or_default();
+            // самый первый запуск (нет settings.json) — главное окно и блок «первый запуск» на «Сейчас»
+            let settings_file = data_dir.join("settings.json");
+            let first_launch = !settings_file.exists();
+            let mut settings: Settings = read_json(&settings_file).unwrap_or_default();
+            if first_launch {
+                settings.first_run = true;
+                if let Err(e) = write_json(&settings_file, &settings) {
+                    eprintln!("settings.json: {e}");
+                }
+            }
+            let show_main = first_launch || !settings.start_minimized;
             let db_path = data_dir.join("abyss.db");
             let mut engine = Engine::open(&db_path)?;
             engine.set_current_filament(settings.current_filament.as_ref());
+            engine.set_report_opts(abyss_core::ReportOpts::of(&settings));
             let esi = Arc::new(EsiService::new(&data_dir, &db_path, &settings)?);
             engine.set_logs_dir(resolve_logs_dir(&settings));
             let overlay_file: OverlayFile =
@@ -831,7 +896,14 @@ pub fn run() {
             });
 
             build_overlay(&handle, overlay_file.pos(), overlay_file.hidden)?;
-            build_main(&handle)?;
+            let main = build_main(&handle)?;
+            apply_window_theme(&main, &lock(&handle.state::<AppState>().settings));
+            if show_main {
+                // главное окно открывается на «Сейчас» (#/main); «Запускать свёрнутым в трей» — только трей и оверлей
+                if let Err(e) = show_window(&handle, "main") {
+                    eprintln!("главное окно: {e}");
+                }
+            }
             build_tray(&handle)?;
 
             if let Err(e) = handle.global_shortcut().register(CLICK_THROUGH_SHORTCUT) {
@@ -895,6 +967,9 @@ pub fn run() {
             set_run_share,
             set_overlay_visible,
             overlay_visible,
+            pick_sound_file,
+            read_sound,
+            delete_sound,
         ])
         .run(tauri::generate_context!())
         .expect("ошибка запуска Abyss Helper");

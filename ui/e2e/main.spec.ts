@@ -27,15 +27,21 @@ test.describe('«Сейчас»', () => {
     await expect(row).toContainText('Main Pilot');
     await expect(row).toContainText('в абиссе, комната 2/3');
     await expect(row).toContainText('см. оверлей');
+    await expect(row.getByTestId('room-t')).toContainText('дольше обычного на');
     await expect(page.locator('.card.live')).toHaveCount(0);
-    // Alt — между забегами: чек-лист, копии трюма нет, EVE API устарел, заряды — мало данных
+    // Alt — между забегами: чек-лист, копии трюма нет, EVE API устарел; у Ishtar своих копий нет —
+    // расход по «любому кораблю этого тира» (откат), сколько в трюме — неизвестно
     const ready = page.getByTestId('ready');
     await expect(ready).toHaveCount(1);
     await expect(ready.locator('h3')).toHaveText('Alt Pilot');
     await expect(ready.getByTestId('chk-cargo')).toHaveClass(/bad/);
     await expect(ready.getByTestId('chk-esi')).toContainText('устарел');
-    await expect(ready.getByTestId('chk-supply')).toContainText('мало данных (0/3)');
-    await expect(page.locator('.kpis .kpi')).toHaveCount(4);
+    await expect(ready.getByTestId('chk-supply')).toContainText('не знаю, сколько в трюме');
+    await expect(ready.getByTestId('supply-diag')).toContainText(/по \d+ забег\S* с копиями до\/после \(любой корабль · T5\)/);
+    await expect(ready.getByTestId('supply-diag')).toContainText(/за 7 дней с копиями \d+ из \d+/);
+    // «Сегодня»: пять плиток, ISK в час — отдельной крупной
+    await expect(page.locator('.kpis .kpi')).toHaveCount(5);
+    await expect(page.getByTestId('today-iskh').locator('.kpi-value')).toHaveText(/млн|тыс\.|—/);
     await expect(page.getByTestId('esi-connect')).toHaveCount(0);
   });
 
@@ -59,6 +65,7 @@ test.describe('«Сейчас»', () => {
     const warn = sup.getByTestId('supply-warn').first();
     await expect(warn).toContainText('Caldari Navy Scourge Light Missile: максимум тратил');
     await expect(warn).toContainText('в трюме 1 840 (+80 в оружии) — может не хватить');
+    await expect(sup.getByTestId('supply-diag')).toContainText(/с копиями до\/после \(фит [0-9A-F]{4}\)/);
     await sup.getByRole('button', { name: /все расходники/ }).click();
     await expect(sup.locator('.st-row')).toHaveCount(3);
     await expect(sup.locator('.st-row.s-short')).toHaveCount(1);
@@ -72,6 +79,8 @@ test.describe('«Сейчас»', () => {
     const rv = page.getByTestId('last-run');
     await expect(rv).toContainText('Main Pilot');
     await expect(rv.locator('.loot-sum')).toContainText('итог');
+    // расходники — минус в итоге забега
+    await expect(rv.getByTestId('loot-supplies')).toHaveText(/^−\d/);
     await expect(rv.locator('.loot-src')).toContainText('копии трюма');
     const rooms = rv.getByTestId('review-room');
     await expect(rooms).toHaveCount(3);
@@ -83,7 +92,13 @@ test.describe('«Сейчас»', () => {
     const n = Number((await btn.textContent())!.match(/\d+/)![0]);
     await btn.click();
     await expect(rv.locator('.loot-items .li-row')).toHaveCount(n);
-    await expect(rv.locator('.loot-items .li-row.burn')).toContainText('филамент сожжён');
+    await expect(rv.locator('.loot-items .li-row.burn').first()).toContainText('филамент сожжён');
+    // те же расходники, что в «Расход за забег»
+    const nUse = await rv.getByTestId('review-use').locator('.use-chip').count();
+    expect(nUse).toBeGreaterThan(0);
+    await expect(rv.locator('.loot-items .li-row.supply')).toHaveCount(nUse);
+    await expect(rv.locator('.loot-items .li-row', { hasText: 'Blueprint' })).toContainText('без цены');
+    await expect(rv.locator('.loot-items .li-row', { hasText: 'Chaotic Electrical Filament' })).toContainText('+');
     await btn.click();
     await expect(rv.locator('.loot-items')).toHaveCount(0);
   });
@@ -93,6 +108,7 @@ test.describe('«Сейчас»', () => {
     const trig = page.locator('.isk-today .pop-trigger');
     await trig.click();
     await expect(page.locator('.isk-today .pop .tb')).toContainText('Выпало');
+    await expect(page.locator('.isk-today .pop .tb')).toContainText('Расходники');
   });
 
   test('карточка входа в EVE (?esi=none): вход, ожидание, исчезновение', async ({ page }) => {
@@ -191,7 +207,11 @@ test.describe('«Статистика»', () => {
   test('переключатели, блоки по фитам и мобам, подсказка «Сегодня»', async ({ page }) => {
     await openMain(page, 'stats');
     const h2 = page.locator('.panel h2');
-    await expect(h2.filter({ hasText: 'Заработано по дням' })).toBeVisible();
+    // по умолчанию — только точный учёт: переключателя «Заработано / Деньги» нет
+    await expect(h2.filter({ hasText: 'Профит по дням' })).toBeVisible();
+    await expect(page.locator('.profit-bar .seg')).toHaveCount(0);
+    // ISK в час — первая плитка второго ряда
+    await expect(page.locator('.kpis.isk .kpi').first()).toHaveAttribute('data-testid', 'stats-iskh');
     await expect(h2.filter({ hasText: 'Что выпало' })).toBeVisible();
     await expect(h2.filter({ hasText: 'По фитам' })).toBeVisible();
     await expect(h2.filter({ hasText: 'По мобам' })).toBeVisible();
@@ -205,7 +225,9 @@ test.describe('«Статистика»', () => {
     await expect(gila.locator('.use-row:not(.use-head)', { hasText: 'Caldari Navy Scourge Light Missile' })).toBeVisible();
     await expect(use).toContainText('Nanite Repair Paste');
 
-    // Заработано / Деньги
+    // оценка по истории продаж — по переключателю; тогда «Заработано / Деньги»
+    await page.getByTestId('acct').locator('label.toggle').click();
+    await expect(h2.filter({ hasText: 'Заработано по дням' })).toBeVisible();
     await page.locator('.profit-bar .seg button', { hasText: 'Деньги' }).click();
     await expect(h2.filter({ hasText: 'Деньги по дням' })).toBeVisible();
     await page.locator('.profit-bar .seg button', { hasText: 'Заработано' }).click();
@@ -215,6 +237,7 @@ test.describe('«Статистика»', () => {
     const filters = page.locator('.page-head .filters');
     await filters.locator('button', { hasText: /^T5$/ }).click();
     await expect(page.locator('.kpi-label', { hasText: 'Профит · T5' })).toBeVisible();
+    await expect(page.getByTestId('stats-iskh').locator('.kpi-label')).toHaveText('ISK в час · T5');
     await expect(h2.filter({ hasText: 'Заработано по дням' })).toContainText('T5');
     await filters.locator('button', { hasText: 'Все T' }).click();
     await expect(page.locator('.kpi-label', { hasText: /^Профит$/ })).toBeVisible();
@@ -228,6 +251,16 @@ test.describe('«Статистика»', () => {
     await filters.locator('button', { hasText: '30 дней' }).click();
     await expect(filters.locator('button.on', { hasText: '30 дней' })).toBeVisible();
     await filters.locator('button', { hasText: 'Всё' }).click();
+    await expect(total).toHaveText(String(all));
+
+    // «Начало учёта»: с сегодня — только сегодняшние забеги; сброс — снова всё время
+    const acct = page.getByTestId('acct');
+    await expect(acct.getByTestId('acct-from')).toHaveText('всё время');
+    await acct.getByRole('button', { name: 'Считать с сегодня' }).click();
+    await expect(acct.getByTestId('acct-from')).toHaveText(/^с \d\d\.\d\d$/);
+    await expect.poll(async () => Number(await total.textContent())).toBeLessThan(all);
+    await acct.getByRole('button', { name: 'Сбросить — всё время' }).click();
+    await expect(acct.getByTestId('acct-from')).toHaveText('всё время');
     await expect(total).toHaveText(String(all));
 
     // «Сегодня» — наведение показывает разбивку
@@ -268,6 +301,22 @@ test.describe('«Настройки»', () => {
     await expect(box).not.toBeChecked();
     await page.reload();
     await expect(page.locator('label.toggle', { hasText: 'Читать трюм из буфера обмена' }).locator('input')).not.toBeChecked();
+  });
+
+  test('«Учёт»: начало учёта и оценка по истории сохраняются', async ({ page }) => {
+    await openMain(page, 'settings');
+    const card = page.getByTestId('acct-card');
+    await expect(card.getByTestId('acct-from')).toHaveText('всё время');
+    const est = card.locator('label.toggle input');
+    await expect(est).not.toBeChecked(); // по умолчанию — только точный учёт
+    await card.getByRole('button', { name: 'Считать с сегодня' }).click();
+    await card.locator('label.toggle').click();
+    await page.reload();
+    await expect(page.getByTestId('acct-card').getByTestId('acct-from')).toHaveText(/^с \d\d\.\d\d$/);
+    await expect(page.getByTestId('acct-card').locator('label.toggle input')).toBeChecked();
+    // в «Статистике» — то же
+    await page.locator('nav.side .nav', { hasText: 'Статистика' }).click();
+    await expect(page.getByTestId('acct').getByTestId('acct-from')).toHaveText(/^с \d\d\.\d\d$/);
   });
 
   test('экспорт забегов в JSON скачивает файл', async ({ page }) => {

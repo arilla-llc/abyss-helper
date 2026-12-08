@@ -1,36 +1,40 @@
 // Лут забега и разбивка «Сегодня»: общие компоненты главного окна и оверлея.
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type { DayStats, EsiSyncInfo, RunLoot } from './types';
-import { fmtDur, fmtIsk, fmtIskSigned, fmtTime, parseLocal, plural } from './format';
+import { fmtDec, fmtDur, fmtIsk, fmtIskSigned, fmtQtyNum, fmtTime, parseLocal } from './format';
+import { kindLabel } from './supplies';
+import { rich, t } from './i18n';
+import { shareLabel } from './rust';
 
 /** Количество: целое — как есть, дробное (распределено на несколько забегов) — «≈12». */
 export function fmtQty(q: number): string {
-  if (Math.abs(q - Math.round(q)) < 1e-6) return Math.round(q).toLocaleString('ru-RU');
-  return '≈' + (q < 10 ? q.toFixed(1).replace('.', ',') : Math.round(q).toLocaleString('ru-RU'));
+  if (Math.abs(q - Math.round(q)) < 1e-6) return fmtQtyNum(Math.round(q));
+  return '≈' + (q < 10 ? fmtDec(q, 1) : fmtQtyNum(Math.round(q)));
 }
 
 /** Сколько осталось до следующей синхронизации ESI: «12:34» или null. */
 export function syncIn(sync: EsiSyncInfo | null | undefined, now: string): string | null {
   if (!sync?.next_sync) return null;
   const s = (parseLocal(sync.next_sync).getTime() - parseLocal(now).getTime()) / 1000;
-  return s > 0 ? fmtDur(s) : 'скоро';
+  return s > 0 ? fmtDur(s) : t('loot.soon');
 }
 
 /** Подпись источника лута забега. */
 export function lootSource(l: RunLoot | null | undefined, sync: EsiSyncInfo | null | undefined, now: string): string {
-  if (!l) return 'нет данных — забег до подключения ESI';
+  if (!l) return t('loot.src.none');
   switch (l.attribution) {
     case 'clipboard': {
-      const wait = (l.unconfirmed?.length ?? 0) + (l.unconfirmed_burned?.length ?? 0) > 0 ? ' · уже в итоге дня, ESI подтвердит позже' : '';
-      return (l.copy_before ? 'точно по буферу: копии трюма до входа и после выхода' : 'точно по буферу: копия трюма после выхода (сравнение с предыдущей)') + wait;
+      const wait = (l.unconfirmed?.length ?? 0) + (l.unconfirmed_burned?.length ?? 0) > 0 ? t('loot.src.clip_wait') : '';
+      const part = l.partial ? t('loot.src.clip_partial') : '';
+      return (l.copy_before ? t('loot.src.clip_pair') : t('loot.src.clip_after')) + wait + part;
     }
     case 'exact':
-      return `по ESI: единственный забег между снимками ассетов${l.late ? ' · лут пришёл со следующим снимком' : ''}`;
+      return t('loot.src.exact') + (l.late ? t('loot.src.late') : '');
     case 'split':
-      return `оценка по ESI: распределено на ${l.runs_in_window} ${plural(l.runs_in_window, 'забег', 'забега', 'забегов')} (лут — по времени, филаменты — по одному)`;
+      return t('loot.src.split', { n: l.runs_in_window });
     case 'pending': {
-      const t = syncIn(sync, now);
-      return `ждём синхронизацию ESI${t ? ` (следующая через ${t})` : ''}`;
+      const left = syncIn(sync, now);
+      return left ? t('loot.src.pending_in', { t: left }) : t('loot.src.pending');
     }
   }
   return '';
@@ -40,11 +44,12 @@ export function lootSource(l: RunLoot | null | undefined, sync: EsiSyncInfo | nu
 export function LootSummary({ l }: { l: RunLoot }) {
   return (
     <span className="loot-sum">
-      Лут <b className="num pos">+{fmtIsk(l.isk_loot)}</b>
-      <span className="sep">·</span>филамент <b className="num neg">{l.isk_burned ? '−' + fmtIsk(l.isk_burned) : '—'}</b>
-      <span className="sep">·</span>итог <b className={`num ${l.isk_net >= 0 ? 'pos' : 'neg'}`}>{fmtIskSigned(l.isk_net)}</b>
+      {t('loot.loot')} <b className="num pos">+{fmtIsk(l.isk_loot)}</b>
+      <span className="sep">·</span>{t('loot.filament')} <b className="num neg">{l.isk_burned ? '−' + fmtIsk(l.isk_burned) : '—'}</b>
+      {!!l.isk_supplies && <><span className="sep">·</span>{t('loot.supplies')} <b className="num neg" data-testid="loot-supplies">−{fmtIsk(l.isk_supplies)}</b></>}
+      <span className="sep">·</span>{t('loot.net')} <b className={`num ${l.isk_net >= 0 ? 'pos' : 'neg'}`}>{fmtIskSigned(l.isk_net)}</b>
       {l.isk_mine != null && (
-        <><span className="sep">·</span><span className="share-tag" title="С учётом делёжки лута: группа с другими игроками / общий лут своих окон">ваша доля {l.share_label ?? ''}</span>{' '}
+        <><span className="sep">·</span><span className="share-tag" title={t('loot.share_title')}>{t('loot.your_share', { s: shareLabel(l.share_label) })}</span>{' '}
           <b className={`num ${l.isk_mine >= 0 ? 'pos' : 'neg'}`}>{fmtIskSigned(l.isk_mine)}</b></>
       )}
     </span>
@@ -54,28 +59,41 @@ export function LootSummary({ l }: { l: RunLoot }) {
 /** Итог забега для пользователя: с долей, если она есть. */
 export const mineNet = (l: RunLoot) => l.isk_mine ?? l.isk_net;
 
-/** Предметы забега: лут, сожжённый филамент, мутированные. */
+/** Мутированные, не перечисленные строками (ESI считает их штуками без типа). */
+const mutatedRest = (l: RunLoot) => Math.max(0, l.mutated - l.items.filter((i) => i.mutated).reduce((a, i) => a + Math.round(i.qty), 0));
+
+/** Сколько строк в списке предметов забега. */
+export const lootRows = (l: RunLoot) => l.items.length + l.burned.length + (mutatedRest(l) ? 1 : 0) + (l.supplies?.length ?? 0);
+
+/** Предметы забега: лут, сожжённый филамент, мутированные, потраченные расходники. */
 export function LootItems({ l }: { l: RunLoot }) {
   return (
     <div className="loot-items">
       {l.items.map((i) => (
         <div className="li-row" key={i.type_id}>
-          <span className="nm" title={i.name}>{i.name}</span>
+          <span className="nm" title={i.name}>{i.name}{i.mutated && <span className="muted"> · {t('loot.mutated_one')}</span>}</span>
           <span className="r num">{fmtQty(i.qty)}</span>
-          <span className="r num pos">{i.isk != null ? '+' + fmtIsk(i.isk) : 'без цены'}</span>
+          <span className={`r num ${i.isk != null ? 'pos' : 'muted'}`}>{i.isk != null ? '+' + fmtIsk(i.isk) : t('common.no_price')}</span>
         </div>
       ))}
-      {l.mutated > 0 && (
-        <div className="li-row"><span className="nm">Мутированные модули</span><span className="r num">{l.mutated}</span><span className="r muted">без цены</span></div>
+      {mutatedRest(l) > 0 && (
+        <div className="li-row"><span className="nm">{t('loot.mutated_mods')}</span><span className="r num">{mutatedRest(l)}</span><span className="r muted">{t('common.no_price')}</span></div>
       )}
       {l.burned.map((b) => (
         <div className="li-row burn" key={'b' + b.name}>
-          <span className="nm" title={`${b.name} Filament`}>{b.name} <span className="muted">· филамент сожжён{l.burn_esi ? ' (по ESI)' : ''}</span></span>
+          <span className="nm" title={`${b.name} Filament`}>{b.name} <span className="muted">· {t('loot.burned')}{l.burn_esi ? t('loot.burned_esi') : ''}</span></span>
           <span className="r num">{fmtQty(b.qty)}</span>
           <span className="r num neg">−{fmtIsk(b.isk)}</span>
         </div>
       ))}
-      {l.items.length === 0 && l.burned.length === 0 && l.mutated === 0 && <div className="li-row"><span className="nm muted">Ничего не выпало</span></div>}
+      {(l.supplies ?? []).map((x) => (
+        <div className="li-row burn supply" key={'s' + x.type_id}>
+          <span className="nm" title={x.name}>{x.name} <span className="muted">· {t('loot.spent', { kind: kindLabel(x.kind) })}</span></span>
+          <span className="r num">{fmtQty(x.qty)}</span>
+          <span className={`r num ${x.isk != null ? 'neg' : 'muted'}`}>{x.isk != null ? '−' + fmtIsk(x.isk) : t('common.no_price')}</span>
+        </div>
+      ))}
+      {l.items.length === 0 && l.burned.length === 0 && l.mutated === 0 && <div className="li-row"><span className="nm muted">{t('loot.nothing')}</span></div>}
     </div>
   );
 }
@@ -84,8 +102,8 @@ export function LootItems({ l }: { l: RunLoot }) {
 export function CopiesNote({ l }: { l: RunLoot }) {
   return (
     <span className="copies-note">
-      Копии трюма: до входа {l.copy_before ? <b>✓ {fmtTime(l.copy_before)}</b> : <span className="muted">нет</span>}
-      {' · '}после выхода {l.copy_after ? <b>✓ {fmtTime(l.copy_after)}</b> : <span className="muted">нет</span>}
+      {t('loot.copies')} {l.copy_before ? <b>✓ {fmtTime(l.copy_before)}</b> : <span className="muted">{t('loot.copy_none')}</span>}
+      {' · '}{t('loot.copy_after')} {l.copy_after ? <b>✓ {fmtTime(l.copy_after)}</b> : <span className="muted">{t('loot.copy_none')}</span>}
     </span>
   );
 }
@@ -96,13 +114,13 @@ export function RunLootLine({ l, sync, now }: { l: RunLoot | null | undefined; s
   const has = l && l.attribution !== 'pending';
   return (
     <div className={`run-loot${l ? ' a-' + l.attribution : ''}`}>
-      {has ? <LootSummary l={l!} /> : <span className="loot-sum muted">{l ? 'Лут и расходы появятся после синхронизации ESI' : 'Лут забега неизвестен'}</span>}
+      {has ? <LootSummary l={l!} /> : <span className="loot-sum muted">{l ? t('loot.after_sync') : t('loot.unknown')}</span>}
       <div className="loot-src">
         <i className={`src-dot ${l?.attribution ?? 'none'}`} />
         <span>{lootSource(l, sync, now)}</span>
         {has && (
           <button className="link-btn" onClick={() => setOpen(!open)}>
-            {open ? 'скрыть предметы' : `предметы (${l!.items.length + l!.burned.length + (l!.mutated ? 1 : 0)})`}
+            {open ? t('loot.hide_items') : t('loot.items', { n: lootRows(l!) })}
           </button>
         )}
       </div>
@@ -131,68 +149,74 @@ export function Popover({ label, children, className, align = 'left' }: { label:
 }
 
 /** Подпись под итогом дня: «лут A − филаменты B (+ оценка C)». */
-export function dayCaption(t: DayStats): string | null {
-  const d = t.detail;
+export function dayCaption(td: DayStats): string | null {
+  const d = td.detail;
   if (!d) return null;
-  let s = `лут ${fmtIsk(d.loot)} − филаменты ${fmtIsk(d.burned)}`;
-  if (d.estimate) s += ` (${d.estimate >= 0 ? '+' : '−'} оценка ${fmtIsk(Math.abs(d.estimate))})`;
-  if (d.share_adjust) s += ` ${d.share_adjust >= 0 ? '+' : '−'} доли группы ${fmtIsk(Math.abs(d.share_adjust))}`;
-  if (d.clipboard) s += ` · по трюму ${fmtIskSigned(d.clipboard)} ждёт ESI`;
+  let s = t('day.cap', { loot: fmtIsk(d.loot), burned: fmtIsk(d.burned) });
+  if (d.supplies) s += t('day.cap_sup', { v: fmtIsk(d.supplies) });
+  if (d.estimate) s += t('day.cap_est', { sign: d.estimate >= 0 ? '+' : '−', v: fmtIsk(Math.abs(d.estimate)) });
+  if (d.share_adjust) s += t('day.cap_share', { sign: d.share_adjust >= 0 ? '+' : '−', v: fmtIsk(Math.abs(d.share_adjust)) });
+  if (d.clipboard) s += t('day.cap_clip', { v: fmtIskSigned(d.clipboard) });
   return s;
 }
 
 /** Разбивка «Сегодня +X ISK». */
-export function TodayBreakdown({ t, sync, now }: { t: DayStats; sync?: EsiSyncInfo | null; now: string }) {
-  const d = t.detail;
-  if (!d) return <div className="tb"><div className="tb-note">Учёт лута по ESI не подключён — итог дня неизвестен.</div></div>;
+export function TodayBreakdown({ t: td, sync, now }: { t: DayStats; sync?: EsiSyncInfo | null; now: string }) {
+  const d = td.detail;
+  if (!d) return <div className="tb"><div className="tb-note">{t('tb.no_esi')}</div></div>;
   const loot = d.items.filter((i) => i.kind === 'loot');
   const burn = d.items.filter((i) => i.kind === 'burn');
+  const sup = d.items.filter((i) => i.kind === 'supply');
   const mut = d.items.filter((i) => i.kind === 'mutated').reduce((a, i) => a + i.qty, 0);
   const left = syncIn(sync, now);
   return (
     <div className="tb">
-      <div className="tb-head">Сегодня <b className={`num ${(t.isk_net ?? 0) >= 0 ? 'pos' : 'neg'}`}>{fmtIskSigned(t.isk_net)} ISK</b></div>
+      <div className="tb-head">{t('tb.today')} <b className={`num ${(td.isk_net ?? 0) >= 0 ? 'pos' : 'neg'}`}>{fmtIskSigned(td.isk_net)} ISK</b></div>
       <div className="tb-sec">
-        <div className="tb-line"><span>Выпало <span className="muted">· снимки ассетов ESI и копии трюма, Jita</span></span><b className="num pos">+{fmtIsk(d.loot)}</b></div>
+        <div className="tb-line"><span>{rich('tb.dropped')}</span><b className="num pos">+{fmtIsk(d.loot)}</b></div>
         {loot.map((i) => (
-          <div className="tb-item" key={'l' + i.type_id}><span className="nm">{i.name}{i.parts.some((p) => p.source === 'clipboard') && <span className="muted" title="По копии трюма — ESI ещё не подтвердил"> · трюм</span>}</span><span className="num">{i.qty.toLocaleString('ru-RU')}</span><span className="num">{fmtIsk(i.isk)}</span></div>
+          <div className="tb-item" key={'l' + i.type_id}><span className="nm">{i.name}{i.parts.some((p) => p.source === 'clipboard') && <span className="muted" title={t('tb.clip_title')}> · {t('src.clipboard')}</span>}</span><span className="num">{fmtQtyNum(i.qty)}</span><span className="num">{fmtIsk(i.isk)}</span></div>
         ))}
-        {mut > 0 && <div className="tb-item"><span className="nm">Мутированные модули</span><span className="num">{mut}</span><span className="muted">без цены</span></div>}
-        <div className="tb-line"><span>Сожжено филаментов</span><b className="num neg">−{fmtIsk(d.burned)}</b></div>
+        {mut > 0 && <div className="tb-item"><span className="nm">{t('loot.mutated_mods')}</span><span className="num">{mut}</span><span className="muted">{t('common.no_price')}</span></div>}
+        <div className="tb-line"><span>{t('tb.burned')}</span><b className="num neg">−{fmtIsk(d.burned)}</b></div>
         {burn.map((i) => (
           <div className="tb-item" key={'b' + i.type_id}><span className="nm">{i.name}</span><span className="num">{i.qty}</span><span className="num">−{fmtIsk(i.isk)}</span></div>
+        ))}
+        {!!d.supplies && <div className="tb-line"><span>{rich('tb.supplies')}</span><b className="num neg">−{fmtIsk(d.supplies)}</b></div>}
+        {sup.map((i) => (
+          <div className="tb-item" key={'s' + i.type_id}><span className="nm">{i.name}</span><span className="num">{fmtQtyNum(i.qty)}</span><span className="num">{i.isk != null ? '−' + fmtIsk(i.isk) : t('common.no_price')}</span></div>
         ))}
       </div>
       {!!d.clipboard && (
         <div className="tb-sec">
-          <div className="tb-line"><span>По копиям трюма <span className="muted">· {d.clipboard_runs} {plural(d.clipboard_runs ?? 0, 'забег', 'забега', 'забегов')}, ESI ещё не подтвердил</span></span><b className={`num ${d.clipboard >= 0 ? 'pos' : 'neg'}`}>{fmtIskSigned(d.clipboard)}</b></div>
-          <div className="tb-note">Уже входит в итог. Когда ESI покажет те же предметы, они не добавятся второй раз — только то, чего в копии не было.</div>
+          <div className="tb-line"><span>{rich('tb.clip', { n: d.clipboard_runs ?? 0 })}</span><b className={`num ${d.clipboard >= 0 ? 'pos' : 'neg'}`}>{fmtIskSigned(d.clipboard)}</b></div>
+          <div className="tb-note">{t('tb.clip_note')}</div>
         </div>
       )}
       {!!d.share_adjust && (
         <div className="tb-sec">
-          <div className="tb-line"><span>Доли группы <span className="muted">· лут делили с другими</span></span><b className={`num ${d.share_adjust >= 0 ? 'pos' : 'neg'}`}>{fmtIskSigned(d.share_adjust)}</b></div>
+          <div className="tb-line"><span>{rich('tb.share')}</span><b className={`num ${d.share_adjust >= 0 ? 'pos' : 'neg'}`}>{fmtIskSigned(d.share_adjust)}</b></div>
         </div>
       )}
       {d.estimate !== 0 && (
         <div className="tb-sec">
-          <div className="tb-line"><span>Оценка по истории <span className="muted">· часть дня до подключения ESI{d.baseline_at ? ` (${fmtTime(d.baseline_at)})` : ''}</span></span><b className={`num ${d.estimate >= 0 ? 'pos' : 'neg'}`}>{fmtIskSigned(d.estimate)}</b></div>
+          <div className="tb-line"><span>{rich('tb.estimate', { at: d.baseline_at ? ` (${fmtTime(d.baseline_at)})` : '' })}</span><b className={`num ${d.estimate >= 0 ? 'pos' : 'neg'}`}>{fmtIskSigned(d.estimate)}</b></div>
           <div className="tb-note">
-            Доля дня по времени в абиссе от: продаж лута {fmtIsk(d.estimate_sold)} + склада при подключении {fmtIsk(d.estimate_stock)} − купленных филаментов {fmtIsk(d.estimate_burned)}.
+            {t('tb.estimate_note', { sold: fmtIsk(d.estimate_sold), stock: fmtIsk(d.estimate_stock), burned: fmtIsk(d.estimate_burned) })}
           </div>
         </div>
       )}
       <div className="tb-sec">
-        <div className="tb-line"><span>Привязано к забегам <span className="muted">· {d.attributed_runs} {plural(d.attributed_runs, 'забег', 'забега', 'забегов')}</span></span><b className="num">{fmtIskSigned(d.attributed)}</b></div>
-        <div className="tb-line"><span>Не привязано <span className="muted">· контракты, окна без забегов, лишние филаменты</span></span><b className="num">{fmtIskSigned(d.unattributed)}</b></div>
-        {d.pending_runs > 0 && <div className="tb-note">Ещё {d.pending_runs} {plural(d.pending_runs, 'забег', 'забега', 'забегов')} после последнего снимка — лут появится после синхронизации.</div>}
+        <div className="tb-line"><span>{rich('tb.attributed', { n: d.attributed_runs })}</span><b className="num">{fmtIskSigned(d.attributed)}</b></div>
+        <div className="tb-line"><span>{rich('tb.unattributed')}</span><b className="num">{fmtIskSigned(d.unattributed)}</b></div>
+        {d.pending_runs > 0 && <div className="tb-note">{t('tb.pending', { n: d.pending_runs })}</div>}
       </div>
       <div className="tb-foot">
-        ESI: снимок ассетов {d.snapshot_at ? fmtTime(d.snapshot_at) : '—'}
-        {sync?.last_sync && <> · синхронизация {fmtTime(sync.last_sync)}</>}
-        {left && <> · следующая через {left}</>}
+        {t('tb.foot_snap', { t: d.snapshot_at ? fmtTime(d.snapshot_at) : '—' })}
+        {sync?.last_sync && <> · {t('tb.foot_sync', { t: fmtTime(sync.last_sync) })}</>}
+        {left && <> · {t('tb.foot_next', { t: left })}</>}
       </div>
-      <div className="tb-note">Оценка игры «в трюме» включает и несожжённые филаменты, поэтому с этой цифрой не совпадает.</div>
+      <div className="tb-note">{t('tb.game_note')}</div>
     </div>
   );
 }

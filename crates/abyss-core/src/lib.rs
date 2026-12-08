@@ -94,6 +94,12 @@ impl Engine {
         Ok(())
     }
 
+    /// Настройки отчётов из `Settings`: «начало учёта» и оценка по истории продаж.
+    pub fn set_report_opts(&self, o: ReportOpts) {
+        self.store.set_opts(o);
+        self.invalidate_today();
+    }
+
     /// Сбросить кэш «Сегодня»: копия трюма посчитала лут забега, прошла синхронизация ESI и т.п.
     /// (база общая с потоками ESI/буфера — следующий снимок пересчитает сводку).
     pub fn invalidate_today(&self) {

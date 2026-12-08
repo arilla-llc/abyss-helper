@@ -2,7 +2,7 @@
 // Аргументы команд отправляются и в camelCase (по умолчанию Tauri 2), и в snake_case —
 // лишние ключи Tauri игнорирует, так что подойдут обе сигнатуры на стороне Rust.
 
-import type { CargoOutcome, CurrentFilament, EsiAppInfo, EsiCharacter, Fit, Fitting, ProfitMode, ProfitReport, RunSummary, Settings, Snapshot, Stats } from './types';
+import type { CargoOutcome, CurrentFilament, CustomSound, EsiAppInfo, EsiCharacter, Fit, Fitting, ProfitMode, ProfitReport, RunSummary, Settings, Snapshot, Stats } from './types';
 import { MockBackend, mockMode } from './mock';
 
 export const isTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
@@ -105,6 +105,13 @@ export async function saveSettings(settings: Settings): Promise<void> {
   await call('save_settings', { settings });
 }
 
+/** Сегодняшняя локальная дата YYYY-MM-DD (в демо — дата мок-данных): «Считать с сегодня». */
+export function todayDate(): string {
+  if (!isTauri) return getMock().now().slice(0, 10);
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
 /** Изменить часть настроек поверх актуальных (не затирая чужие поля устаревшей копией). */
 export async function patchSettings(patch: Partial<Settings>): Promise<Settings> {
   const next = { ...(await getSettings()), ...patch };
@@ -118,6 +125,12 @@ export async function setLogsDir(path: string): Promise<void> {
     return m.saveSettings({ ...m.settings, logs_dir: path });
   }
   await call('set_logs_dir', { path });
+}
+
+/** Диалог выбора папки логов (в Rust); null — отмена. Применить — `setLogsDir`. */
+export async function pickLogsDir(): Promise<string | null> {
+  if (!isTauri) return 'D:\\Games\\EVE\\logs';
+  return call('pick_logs_dir');
 }
 
 export async function nextRoom(charId: number): Promise<void> {
@@ -156,6 +169,26 @@ export function subscribeMainTab(cb: (tab: string) => void): () => void {
 export async function openOverlay(): Promise<void> {
   if (!isTauri) { location.hash = '#/overlay'; return; }
   await call('open_overlay');
+}
+
+// ── свои звуки ──
+
+/** Выбрать свой звук (диалог в Rust: WAV/MP3/OGG ≤ 2 МБ, копия в app_data/sounds). null — отмена.
+ *  Ошибка — код 'too_big' | 'bad_type' (или текст ОС). */
+export async function pickSoundFile(): Promise<CustomSound | null> {
+  if (!isTauri) return getMock().pickSound();
+  return call('pick_sound_file');
+}
+
+/** Байты своего звука (сырой ответ IPC) — для decodeAudioData. */
+export async function readSound(id: string): Promise<ArrayBuffer> {
+  if (!isTauri) return getMock().readSound(id);
+  return call('read_sound', { id });
+}
+
+export async function deleteSound(id: string): Promise<void> {
+  if (!isTauri) return getMock().deleteSound(id);
+  await call('delete_sound', { id });
 }
 
 export async function exportRuns(): Promise<string> {

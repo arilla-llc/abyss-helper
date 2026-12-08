@@ -86,11 +86,17 @@ fn static_source(s: &str) -> &'static str {
 pub(crate) struct DayIsk {
     pub isk_in: f64,
     pub isk_out: f64,
+    /// Оценка «до подключения» в итоге дня (не входит в ISK/ч).
+    pub estimate: f64,
 }
 
 impl DayIsk {
     pub fn net(&self) -> f64 {
         self.isk_in - self.isk_out
+    }
+    /// Итог дня только по точному учёту — для ISK/ч.
+    pub fn exact(&self) -> f64 {
+        self.net() - self.estimate
     }
 }
 

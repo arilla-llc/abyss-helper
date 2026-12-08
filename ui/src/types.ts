@@ -53,6 +53,7 @@ export type CargoOutcome = {
   kind: 'baseline' | 'run' | 'no_before' | 'in_run';
   char_id: number; char_name: string; at: string; run_id: string | null;
   isk_loot: number; isk_burned: number; isk_net: number; items: number;
+  isk_supplies?: number; // расходники за забег (входят в isk_net со знаком минус)
   paired: boolean; // была копия «до входа» (иначе — сравнение с предыдущей копией)
 };
 
@@ -66,7 +67,7 @@ export type CharLive = {
   ready?: Readiness | null; // «Готов к заходу?» — только не в абиссе
 };
 
-/** Расходник, потраченный за забег (по паре копий трюма; только статистика, не профит). */
+/** Расходник, потраченный за забег (по паре копий трюма): статистика расхода; по цене Jita — минус в итоге забега. */
 export type Consumable = { type_id: number; name: string; kind: ConsumableKind; qty: number };
 /** charge — категория Charge (вортон-заряды, патроны, ракеты, кап-бустеры, скрипты); paste — Nanite Repair Paste; booster — бустеры. */
 export type ConsumableKind = 'charge' | 'paste' | 'booster';
@@ -100,6 +101,10 @@ export type Readiness = {
   supply_runs: number; // забегов с парой копий (меньше 3 — мало данных)
   supply_src: 'copy' | 'esi' | null; supply_at: string | null;
   warning: SupplyCheck | null; // самое критичное «может не хватить»
+  // по какой группе забегов статистика: fit → ship → any_ship (любой корабль этого тира) → any (все забеги с копиями)
+  supply_group?: 'fit' | 'ship' | 'any_ship' | 'any' | null;
+  supply_group_label?: string | null; // «фит A3F2», «Gila», «любой корабль · T5», «все забеги»
+  runs_7d?: number; copy_runs_7d?: number; // забегов за 7 дней / из них с копиями трюма до и после
 };
 
 export type Enemy = {
@@ -126,6 +131,7 @@ export type LiveRun = {
   room_elapsed_s: number;
   spawn: string | null;
   spawn_avg_s: number | null;
+  room_avg_s?: number | null; // обычная длительность текущей комнаты (тир/спавн) — не растёт, если комната затянулась
   predicted_left_s: number | null; // запас на выходе: 1200 − время выхода по прогнозу (может быть < 0)
   exit_in_s: number | null; // через сколько секунд ожидается выход
   room_starts_s: number[]; // секунды от входа, когда началась каждая комната
@@ -192,8 +198,11 @@ export type RunSummary = {
  *  clipboard — точно по копиям трюма; pending — после последнего снимка, ждём синхронизацию ESI. */
 export type LootAttribution = 'exact' | 'split' | 'clipboard' | 'pending';
 export type RunLoot = {
-  isk_loot: number; isk_burned: number; isk_net: number;
-  items: { type_id: number; name: string; qty: number; isk: number | null }[]; // qty дробное при split
+  isk_loot: number; isk_burned: number; isk_net: number; // итог = лут − филамент − расходники
+  isk_supplies?: number; // расходники за забег (по копиям трюма, Jita)
+  supplies?: RunSupply[];
+  partial?: boolean; // копии трюма прежней версии: прочий лут (чертежи, книги…) неизвестен
+  items: { type_id: number; name: string; qty: number; isk: number | null; mutated?: boolean }[]; // qty дробное при split
   burned: { name: string; qty: number; isk: number }[];
   attribution: LootAttribution;
   mutated: number;
@@ -208,6 +217,9 @@ export type RunLoot = {
   isk_mine?: number | null; // итог с учётом доли / общего лута группы
   share_label?: string | null; // «1/3», «1/2 общего лута группы»
 };
+
+/** Потраченный за забег расходник: заряды, паста, бустеры (isk null — без цены). */
+export type RunSupply = { type_id: number; name: string; kind: ConsumableKind; qty: number; isk: number | null };
 
 export type RoomSummary = {
   idx: number;
@@ -246,6 +258,8 @@ export type DayDetail = {
   baseline_at: string | null; snapshot_at: string | null;
   clipboard?: number; clipboard_runs?: number; // по копиям трюма, ESI ещё не подтвердил (входит в loot/burned)
   share_adjust?: number; // поправка на доли (группа с другими игроками), обычно минус
+  supplies?: number; // потрачено расходников (по копиям трюма) — входит в итог со знаком минус
+  exact_net?: number; // итог дня только по точному учёту — по нему ISK/ч
 };
 
 export type Stats = {
@@ -286,13 +300,42 @@ export type Settings = {
   esi_contact: string | null; // контакт для User-Agent (переопределение); пусто — встроенный
   current_filament: CurrentFilament | null; // «сейчас жгу»
   cargo_clipboard?: boolean; // читать трюм из буфера обмена (Ctrl+C) — по умолчанию да
+  stats_from?: string | null; // «начало учёта» YYYY-MM-DD: отчёты с этой даты; null — всё время
+  include_estimate?: boolean; // учитывать оценку по истории продаж (до подключения ESI); по умолчанию нет
+  theme?: Theme; // тема главного окна; по умолчанию dark (оверлей всегда тёмный)
+  language?: string; // 'auto' — язык системы, если поддерживается, иначе английский; или код ('en', 'ru', …)
+  sounds?: SoundSettings; // звуковые уведомления (играет оверлей)
+  start_minimized?: boolean; // запускать свёрнутым в трей (по умолчанию — показывать главное окно)
+  first_run?: boolean; // показывать блок «первый запуск» на «Сейчас» (true только после самого первого запуска)
+};
+
+export type Theme = 'dark' | 'light' | 'system';
+
+/** Виды звуковых уведомлений: осталось N минут; прогноз «не успеваешь»; комната дольше обычного на N %;
+ *  после выхода — «скопируй трюм»; перед заходом не хватает зарядов. */
+export type AlertKind = 'time_left' | 'forecast_danger' | 'room_over_avg' | 'run_end_copy' | 'supply_low';
+/** sound — свой звук уведомления: id пресета ('alarm', …) или 'custom:<id>'; нет — общий пресет. */
+export type SoundAlert = { kind: AlertKind; enabled: boolean; minutes?: number; percent?: number; sound?: string };
+/** Свой звук: id — файл в app_data/sounds, name — исходное имя файла. */
+export type CustomSound = { id: string; name: string };
+/** rock — музыкальные фрагменты «Abyss Rock» (по умолчанию с 0.2.2), остальные — синтез. */
+export type SoundPreset = 'rock' | 'soft' | 'alarm' | 'siren' | 'klaxon' | 'radar';
+export type SoundSettings = {
+  rev?: number; // ревизия настроек звука (2 — с 0.2.2; миграция пресета по умолчанию)
+  enabled: boolean; volume: number;
+  voice: boolean; // false — «только сигнал»
+  preset: SoundPreset; // общий пресет сигнала
+  voice_name: string | null; // имя голоса speechSynthesis; null — лучший для языка
+  voice_rate: number; voice_pitch: number;
+  custom: CustomSound[];
+  alerts: SoundAlert[];
 };
 
 // ── профит (ESI) ──
 export type ProfitItem = {
   type_id: number;
   name: string;
-  kind: 'loot' | 'burn' | 'mutated'; // выпало / сожжённые филаменты / мутированные модули без цены
+  kind: 'loot' | 'burn' | 'mutated' | 'supply'; // выпало / сожжённые филаменты / мутированные модули без цены / расходники
   qty: number;
   isk: number | null;
   // по составу: exact — точный учёт по снимкам; history — по истории продаж до подключения;
@@ -311,6 +354,7 @@ export type ProfitBreakdown = {
   dropped: number; // выпало по Jita (точный учёт)
   burned: number; // сожжено филаментов
   shared?: number; // поправка на доли группы (минус — отдано)
+  supplies?: number; // потрачено расходников (по копиям трюма)
 };
 /** Филаменты за период по видам. */
 export type FilamentRow = {
@@ -356,6 +400,7 @@ export type ProfitDay = {
   // history — день целиком по продажам до подключения (cash); estimate — целиком оценка (earned)
   source: 'exact' | 'history' | 'estimate' | 'mixed';
   breakdown: ProfitBreakdown;
+  exact_net?: number; // только точный учёт
 };
 
 export type ProfitReport = {

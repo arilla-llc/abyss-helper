@@ -2,8 +2,9 @@
 //!
 //! **Что считается расходником** ([`consumable_kind`]): категория ESI 8 «Charge» (вортон-заряды /
 //! Condenser Pack, патроны, ракеты, кап-бустеры, скрипты), Nanite Repair Paste (группа 916 — тоже
-//! категория 8, но правило явное, по группе/названию) и бустеры (группа «Booster»). Расход —
-//! **только статистика**, в профит не входит.
+//! категория 8, но правило явное, по группе/названию) и бустеры (группа «Booster»). Категория/группа
+//! неизвестны (тип известен только по имени) — по названию ([`consumable_kind_by_name`]). Расход по цене
+//! Jita вычитается из итога забега («расходники −X», см. [`crate::cargo::run_loot_of`]).
 //!
 //! **Расход за забег** ([`consumption`]) — по паре копий трюма «до входа / после выхода» (та же пара,
 //! что и для лута, см. [`crate::cargo::pick_pair`]): убыль каждого расходника. Рост расходника —
@@ -14,7 +15,8 @@
 //! из убыли других зарядов. Фит неизвестен — не вычитается.
 //!
 //! **Статистика** ([`use_stats`]) — по (корабль или фит, тир, тип): среднее, максимум и p90 за забег
-//! по забегам с парой копий (забег без убыли типа — 0).
+//! по забегам с парой копий (забег без убыли типа — 0). Для «Готов к заходу?» группа выбирается с
+//! откатом: фит → корабль (ESI или из фита) → любой корабль этого тира → все забеги с копиями.
 //!
 //! **Проверка** ([`check_supply`]): нужно на забег = максимум (при ≥ [`P90_RUNS`] забегах —
 //! p90 × 1.1, но не больше максимума); из него вычитается заряженное в оружие (из фита; неизвестно — не вычитается).
@@ -47,7 +49,7 @@ pub(crate) fn init(db: &Connection) -> Result<(), String> {
 }
 
 /// Вид расходника: `charge` (категория 8: заряды, ракеты, кап-бустеры, скрипты), `paste` (Nanite
-/// Repair Paste), `booster`; `None` — не расходник.
+/// Repair Paste), `booster`; `None` — не расходник. Тип известен только по имени (группа 0) — по названию.
 pub fn consumable_kind(t: &TypeRow) -> Option<&'static str> {
     if t.group_name == PASTE_GROUP || t.name.contains("Nanite Repair Paste") {
         Some("paste")
@@ -55,9 +57,46 @@ pub fn consumable_kind(t: &TypeRow) -> Option<&'static str> {
         Some("charge")
     } else if t.group_name == BOOSTER_GROUP {
         Some("booster")
+    } else if t.group_id == 0 {
+        consumable_kind_by_name(&t.name)
     } else {
         None
     }
+}
+
+/// Расходник по одному названию (английский клиент), когда категория типа неизвестна:
+/// «Nanite Repair Paste» — паста; «… Cap Booster …», «… Condenser Pack M», «… Ultra M», «… Charge M»,
+/// ракеты/торпеды, «… Script» — заряды; «… Booster», «… Dose II», «… Pill …» — бустеры.
+pub fn consumable_kind_by_name(name: &str) -> Option<&'static str> {
+    let n = name.trim().trim_end_matches('*').trim();
+    if n.contains("Blueprint") {
+        return None;
+    }
+    if n.contains("Nanite Repair Paste") {
+        return Some("paste");
+    }
+    if n.contains("Cap Booster") {
+        return Some("charge");
+    }
+    let last = n.rsplit(' ').next().unwrap_or("");
+    let sized = matches!(last, "S" | "M" | "L" | "XL");
+    if sized && (n.contains(" Ultra ") || n.contains("Condenser Pack") || n.contains(" Charge ")) {
+        return Some("charge");
+    }
+    const NOT_AMMO: &[&str] = &["Launcher", "Computer", "Enhancer", "Guidance", "Disruptor", "Rig", "Bay", "Battery", "Shield", "Armor", "Capacitor"];
+    if ["Missile", "Rocket", "Torpedo"].iter().any(|w| n.contains(w)) && !NOT_AMMO.iter().any(|w| n.contains(w)) {
+        return Some("charge");
+    }
+    if n.ends_with(" Script") {
+        return Some("charge");
+    }
+    if NOT_AMMO.iter().any(|w| n.contains(w)) {
+        return None;
+    }
+    if n.ends_with(" Booster") || n.contains(" Dose") || n.contains(" Pill") {
+        return Some("booster");
+    }
+    None
 }
 
 /// Класс предмета копии трюма — расходник.
@@ -225,13 +264,15 @@ impl Store {
     }
 
     /// Расход по паре копий забега: заряженное по фиту забега учитывается при смене заряда.
-    pub(crate) fn record_consumption(&self, char_id: u64, run: &RunSummary, before: &CargoCopy, after: &CargoCopy) -> Result<(), String> {
-        // копии старых версий расходников не содержат — расход по ним неизвестен
+    /// `None` — копии прежних версий без расходников (расход неизвестен).
+    pub(crate) fn record_consumption(&self, char_id: u64, run: &RunSummary, before: &CargoCopy, after: &CargoCopy) -> Result<Option<Vec<Consumable>>, String> {
         if !before.consumables || !after.consumables {
-            return Ok(());
+            return Ok(None);
         }
         let loaded = run.fit_hash.as_deref().and_then(|h| self.fit(h)).map(|f| loaded_of(&f));
-        self.save_run_consumables(char_id, &run.id, &consumption(before, after, loaded.as_ref()))
+        let used = consumption(before, after, loaded.as_ref());
+        self.save_run_consumables(char_id, &run.id, &used)?;
+        Ok(Some(used))
     }
 
     /// Чек-лист «Готов к заходу?» персонажа между забегами.
@@ -240,11 +281,13 @@ impl Store {
         let end = last.map(run_end);
         let copy = self.cargo_copies(char_id, "").pop();
         let cargo_ok = copy.as_ref().is_some_and(|c| end.as_deref().is_none_or(|e| c.at.as_str() > e));
+        let fit_now = last.and_then(|l| l.fit_hash.as_deref()).and_then(|h| self.fit(h));
         let mut r = Readiness {
             cargo_copy_at: copy.as_ref().map(|c| c.at.clone()),
             cargo_ok,
-            ship_type_id: last.and_then(|l| l.ship_type_id),
-            ship_name: last.and_then(|l| l.ship_name.clone()),
+            // корабль: из ESI (`/ship/`), иначе из фита забега
+            ship_type_id: last.and_then(|l| l.ship_type_id).or(fit_now.as_ref().map(|f| f.ship_type_id)),
+            ship_name: last.and_then(|l| l.ship_name.clone()).or(fit_now.as_ref().map(|f| f.ship_name.clone())),
             fit_hash: last.and_then(|l| l.fit_hash.clone()),
             tier: filament.as_ref().map(|f| f.0).or(last.and_then(|l| l.tier)),
             ..Default::default()
@@ -286,28 +329,59 @@ impl Store {
         } else {
             None
         };
-        let loaded = r.fit_hash.as_deref().and_then(|h| self.fit(h)).map(|f| loaded_of(&f));
+        let loaded = fit_now.as_ref().map(loaded_of);
 
-        // статистика: по фиту, если по нему достаточно забегов, иначе по кораблю; тир — как выбран
-        let Some(ship) = r.ship_type_id else { return r };
         let runs = self.all_runs(None);
         let uses = self.run_consumables();
+        // диагностика: забеги персонажа за 7 дней и сколько из них с парой копий (записан расход)
+        let week = (chrono::Utc::now().naive_utc() - chrono::Duration::days(7)).format("%Y-%m-%dT%H:%M:%S").to_string();
+        let mine7: Vec<&RunSummary> = runs.iter().filter(|x| x.char_id == char_id && x.started_at >= week).collect();
+        r.runs_7d = mine7.len() as u32;
+        r.copy_runs_7d = mine7.iter().filter(|x| uses.contains_key(&x.id)).count() as u32;
+
+        // статистика с откатом: фит → корабль → любой корабль этого тира → все забеги с копиями
         let tier = r.tier;
-        let pick = |fit_level: bool| -> Vec<UseStat> {
-            let rs: Vec<RunSummary> = runs
-                .iter()
-                .filter(|x| x.ship_type_id == Some(ship) && (tier.is_none() || x.tier == tier))
-                .filter(|x| !fit_level || (x.fit_hash.is_some() && x.fit_hash == r.fit_hash))
-                .map(|x| RunSummary { tier, ..x.clone() })
-                .collect();
-            use_stats(&rs, &uses, fit_level)
-        };
-        let by_fit = if r.fit_hash.is_some() { pick(true) } else { vec![] };
-        let stats = if by_fit.first().is_some_and(|s| s.runs >= MIN_RUNS) { by_fit } else { pick(false) };
-        r.supply_runs = stats.first().map_or_else(
-            || runs.iter().filter(|x| x.ship_type_id == Some(ship) && (tier.is_none() || x.tier == tier) && uses.contains_key(&x.id)).count() as u32,
-            |s| s.runs,
-        );
+        let ship = r.ship_type_id;
+        let fit_of = |x: &RunSummary| x.fit_hash.clone();
+        let ship_of = |x: &RunSummary| x.ship_type_id.or_else(|| x.fit_hash.as_deref().and_then(|h| self.fit(h)).map(|f| f.ship_type_id));
+        let with_uses: Vec<&RunSummary> = runs.iter().filter(|x| uses.contains_key(&x.id)).collect();
+        type Level<'a> = (&'static str, String, Box<dyn Fn(&RunSummary) -> bool + 'a>);
+        let mut levels: Vec<Level> = vec![];
+        if let Some(h) = r.fit_hash.clone() {
+            let tl = tier;
+            levels.push(("fit", format!("фит {}", crate::fit::short(&h)), Box::new(move |x: &RunSummary| fit_of(x).as_deref() == Some(h.as_str()) && (tl.is_none() || x.tier == tl))));
+        }
+        if let Some(s) = ship {
+            let name = r.ship_name.clone().unwrap_or_else(|| "корабль".into());
+            let tl = tier;
+            levels.push(("ship", name, Box::new(move |x: &RunSummary| ship_of(x) == Some(s) && (tl.is_none() || x.tier == tl))));
+        }
+        if let Some(t) = tier {
+            levels.push(("any_ship", format!("любой корабль · T{t}"), Box::new(move |x: &RunSummary| x.tier == Some(t))));
+        }
+        levels.push(("any", "все забеги".into(), Box::new(|_: &RunSummary| true)));
+        let mut best: Option<(usize, Vec<RunSummary>)> = None;
+        for (i, (_, _, f)) in levels.iter().enumerate() {
+            let rs: Vec<RunSummary> = with_uses.iter().filter(|x| f(x)).map(|x| (*x).clone()).collect();
+            let enough = rs.len() as u32 >= MIN_RUNS;
+            if best.as_ref().is_none_or(|b| rs.len() > b.1.len()) || enough {
+                best = Some((i, rs));
+            }
+            if enough {
+                break;
+            }
+        }
+        let Some((li, rs)) = best.filter(|b| !b.1.is_empty()) else { return r };
+        r.supply_group = Some(levels[li].0.into());
+        r.supply_group_label = Some(levels[li].1.clone());
+        // одна группа: ключи статистики приводим к общему (корабль/фит/тир группы)
+        let rs: Vec<RunSummary> = rs
+            .into_iter()
+            .map(|x| RunSummary { tier, ship_type_id: ship, ship_name: r.ship_name.clone(), fit_hash: None, ..x })
+            .collect();
+        let stats = use_stats(&rs, &uses, false);
+        r.supply_runs = rs.len() as u32;
+        // заряженное в оружие — по фиту последнего забега; при группе «любой корабль» тоже он (сейчас летим на нём)
         r.supplies = stats
             .iter()
             .filter(|s| s.max > 0)
@@ -375,8 +449,9 @@ mod tests {
         assert_eq!(q("Navy Cap Booster 400"), None);
         assert_eq!(u.len(), 3);
         // лут по той же паре копий расходники не задевают
-        let (loot, burned, _) = crate::cargo::diff_copies(&b, &a);
-        assert!(loot.is_empty() && burned.len() == 1);
+        let l = crate::cargo::run_loot_of(&b, &a, &HashMap::new(), &Default::default(), Some(&u));
+        assert!(l.items.is_empty() && l.burned.len() == 1, "{l:?}");
+        assert_eq!(l.supplies.len(), 3, "расходники — отдельной строкой");
     }
 
     /// Заряженное в оружие в копии трюма не видно: сменили заряд — снятые вернулись в трюм (рост),
@@ -495,9 +570,9 @@ mod tests {
         assert_eq!(w.name, "Paste");
     }
 
-    /// Копия «после выхода» → лут забега и расход по той же паре; расход не входит в итог забега.
+    /// Копия «после выхода» → лут забега и расход по той же паре; расход по Jita вычитается из итога забега.
     #[test]
-    fn cargo_copy_records_consumption_not_profit() {
+    fn cargo_copy_records_consumption_and_subtracts_it() {
         let s = Store::memory().unwrap();
         s.upsert_run(&run("a", 17715, Some(5)), false).unwrap();
         let price = |_: &[i32]| HashMap::from([(48121, 100_000.0), (56133, 25_000_000.0), (62290, 1_000.0)]);
@@ -505,7 +580,7 @@ mod tests {
         let o = s
             .process_cargo_copy(1, "x", copy("2026-12-05T10:20:00", "BlastShot Condenser Pack M\t600\nTriglavian Survey Database\t200\nChaotic Electrical Filament\t1"), false, &price)
             .unwrap();
-        assert_eq!((o.kind.as_str(), o.isk_net), ("run", 10_000_000.0 - 25_000_000.0), "заряды в профит не входят");
+        assert_eq!((o.kind.as_str(), o.isk_net), ("run", 10_000_000.0 - 25_000_000.0 - 300_000.0), "расходники −300 × 1000");
         let mut v = s.all_runs(Some(1));
         s.attach_loot(&mut v);
         assert_eq!(v[0].consumables.as_ref().unwrap().iter().map(|c| (c.name.as_str(), c.qty)).collect::<Vec<_>>(), vec![("BlastShot Condenser Pack M", 300)]);
@@ -554,8 +629,9 @@ mod tests {
         assert_eq!(r.supply_src.as_deref(), Some("copy"));
         let w = r.warning.expect("предупреждение");
         assert_eq!((w.name.as_str(), w.need, w.have), ("BlastShot Condenser Pack M", 500, Some(320)));
-        // другой тир — мало данных
+        assert_eq!((r.supply_group.as_deref(), r.supply_runs), (Some("ship"), 3));
+        // другой тир — по нему данных нет: откат на «все забеги» с копиями
         let r = s.readiness(1, Some(&last), Some((4, "Electrical".into())));
-        assert_eq!((r.supply_runs, r.supplies.len(), r.warning.is_none()), (0, 0, true));
+        assert_eq!((r.supply_group.as_deref(), r.supply_group_label.as_deref(), r.supply_runs), (Some("any"), Some("все забеги"), 3));
     }
 }

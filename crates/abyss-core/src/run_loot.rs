@@ -111,7 +111,7 @@ fn add_item(l: &mut RunLoot, type_id: i32, name: &str, qty: f64, isk: Option<f64
                 i.isk = Some(i.isk.unwrap_or(0.0) + v);
             }
         }
-        None => l.items.push(RunLootItem { type_id, name: name.to_string(), qty, isk }),
+        None => l.items.push(RunLootItem { type_id, name: name.to_string(), qty, isk, mutated: false }),
     }
 }
 
@@ -190,9 +190,16 @@ fn confirm_item(l: &mut RunLoot, type_id: i32, k: f64) {
 fn confirm_clip(pool: &mut Pool, res: &mut Attribution, ids: &[&str]) {
     for id in ids {
         let Some(l) = res.loot.get_mut(*id) else { continue };
-        let want: Vec<(i32, f64)> = l.unconfirmed.iter().map(|u| (u.type_id, u.qty)).collect();
-        for (t, q) in want {
-            let k = pool.take(t, q);
+        let want: Vec<(i32, f64, bool)> = l.unconfirmed.iter().map(|u| (u.type_id, u.qty, u.mutated)).collect();
+        for (t, q, m) in want {
+            // мутированные модули ESI считает штуками без типа-цены (`mutated`)
+            let k = if m {
+                let k = (q.floor() as u32).min(pool.mutated);
+                pool.mutated -= k;
+                k as f64
+            } else {
+                pool.take(t, q)
+            };
             confirm_item(l, t, k);
         }
     }
@@ -253,8 +260,11 @@ pub fn attribute(windows: &[Window], runs: &[RunRef], clipboard: &HashMap<String
             let (clip, esi): (Vec<usize>, Vec<usize>) = targets.iter().partition(|&&i| clipboard.contains_key(&runs[i].id));
             let ids: Vec<&str> = clip.iter().map(|&i| runs[i].id.as_str()).collect();
             confirm_clip(&mut pool, &mut res, &ids);
+            // мутированные копии, не перечисленные предметами (копии прежних версий), — вычесть из пула
             for &i in &clip {
-                pool.mutated = pool.mutated.saturating_sub(clipboard[&runs[i].id].mutated);
+                let c = &clipboard[&runs[i].id];
+                let listed = c.items.iter().filter(|x| x.mutated).count() as u32;
+                pool.mutated = pool.mutated.saturating_sub(c.mutated.saturating_sub(listed));
             }
             if !esi.is_empty() && !clip_only {
                 let wts: Vec<f64> = esi.iter().map(|&i| runs[i].duration_s.max(0) as f64).collect();
@@ -681,7 +691,7 @@ mod tests {
         let w = [win("t0", "t9", vec![ev("drop", 1, TSD, 300, 30.0), ev("burn", 2, CE, 2, 50.0)])];
         let r = [run("a", "t1", "t2", 600), run("b", "t3", "t4", 600)];
         let mut c = blank("clipboard");
-        c.items.push(RunLootItem { type_id: 1, name: TSD.into(), qty: 120.0, isk: Some(12.0) });
+        c.items.push(RunLootItem { type_id: 1, name: TSD.into(), qty: 120.0, isk: Some(12.0), mutated: false });
         c.totals();
         let a = attribute(&w, &r, &HashMap::from([("a".to_string(), c)]));
         assert_eq!(a.loot["a"].attribution, "clipboard");
@@ -694,7 +704,7 @@ mod tests {
     #[test]
     fn clipboard_unconfirmed_is_confirmed_by_esi_even_a_window_later() {
         let mut c = blank("clipboard");
-        c.items.push(RunLootItem { type_id: 1, name: TSD.into(), qty: 300.0, isk: Some(30.0) });
+        c.items.push(RunLootItem { type_id: 1, name: TSD.into(), qty: 300.0, isk: Some(30.0), mutated: false });
         c.totals();
         let clip = HashMap::from([("a".to_string(), c)]);
         let r = [run("a", "t1", "t2", 600)];

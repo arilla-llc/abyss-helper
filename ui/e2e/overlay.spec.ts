@@ -18,6 +18,16 @@ test.describe('оверлей', () => {
     await expect(run.locator('.ov-margin')).toContainText('в запасе');
     await expect(run.locator('.ov-room')).toContainText('Комната 2/3');
     await expect(run.locator('.ov-room')).toContainText('Ephialtes');
+    // комната затянулась: «6:10 · дольше обычного на 3:10» жёлтым; обычная длительность не растёт
+    const rt = run.getByTestId('ov-room-t');
+    await expect(rt).toHaveClass(/slow/);
+    await expect(rt).toContainText('дольше обычного на');
+    const over1 = Number((await rt.textContent())!.match(/на (\d+):(\d\d)/)!.slice(1).reduce((a, x, i) => a + Number(x) * (i ? 1 : 60), 0));
+    const el1 = Number((await rt.textContent())!.match(/^(\d+):(\d\d)/)!.slice(1).reduce((a, x, i) => a + Number(x) * (i ? 1 : 60), 0));
+    await page.waitForTimeout(2100);
+    const txt = (await rt.textContent())!;
+    const toS = (m: RegExpMatchArray) => Number(m[1]) * 60 + Number(m[2]);
+    expect(toS(txt.match(/^(\d+):(\d\d)/)!) - toS(txt.match(/на (\d+):(\d\d)/)!)).toBe(el1 - over1);
 
     // угрозы: скрам и нейт из журнала, сетка по справочнику (ⓘ)
     const th = run.locator('.th-block');
@@ -41,8 +51,11 @@ test.describe('оверлей', () => {
     await run.locator('.ov-room').click();
     await expect(run.locator('.th-block')).toBeVisible();
 
-    // подвал «Сегодня»
-    await expect(page.locator('.ov-foot')).toContainText('Сегодня:');
+    // подвал «Сегодня: N забегов · ср. 10:31 · +37,1 млн · 41 млн/ч»
+    const foot = page.getByTestId('ov-foot');
+    await expect(foot).toContainText('Сегодня:');
+    await expect(foot).toHaveText(/Сегодня: \d+ забег\S* · ср\. \d+:\d\d · [+−][\d,]+ (млн|тыс\.|млрд) · [\d,]+ (млн|тыс\.|млрд)\/ч/);
+    await expect(foot.getByTestId('ov-iskh')).toBeVisible();
   });
 
   test('кнопки шапки и меню филамента', async ({ page }) => {
@@ -83,6 +96,12 @@ test.describe('оверлей', () => {
     await expect(run.locator('.ov-margin')).toContainText('не хватит');
     await expect(run.locator('.ov-room')).toContainText('Комната 3/3');
     await expect(run.locator('.ov-plan .seg.s-done')).toHaveCount(2);
+    // комната в пределах обычного: «2:30 из ~7:30», «из» не двигается
+    const rt = run.getByTestId('ov-room-t');
+    await expect(rt).not.toHaveClass(/slow/);
+    await expect(rt).toContainText('из ~7:30');
+    await page.waitForTimeout(2100);
+    await expect(rt).toContainText('из ~7:30');
   });
 
   test('никто не в абиссе (?mock=idle): итог забега и ⚠ заряды', async ({ page }) => {
@@ -92,7 +111,7 @@ test.describe('оверлей', () => {
     // вышел 4 мин назад — строка-итог вместо «последний забег»
     const after = page.getByTestId('ov-after');
     await expect(after).toHaveCount(1);
-    await expect(after).toContainText(/Лут \+.+ · филамент −.+ · итог [+−]/);
+    await expect(after).toContainText(/Лут \+.+ · филамент −.+ · расходники −.+ · итог [+−]/);
     // одна строка ⚠ — самая критичная
     const sup = page.getByTestId('ov-supply');
     await expect(sup).toHaveCount(1);

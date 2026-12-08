@@ -7,6 +7,8 @@ use std::path::Path;
 
 pub struct Store {
     pub(crate) db: Connection,
+    /// Настройки отчётов: начало учёта, оценка по истории.
+    opts: std::cell::RefCell<ReportOpts>,
 }
 
 fn e(x: rusqlite::Error) -> String {
@@ -140,11 +142,21 @@ impl Store {
         crate::cargo::init(&db)?;
         crate::group::init(&db)?;
         crate::supplies::init(&db)?;
-        let s = Self { db };
+        let s = Self { db, opts: Default::default() };
         s.migrate_tiers()?;
         s.migrate_loot()?;
         s.migrate_one_burn()?;
+        s.migrate_full_copies()?;
         Ok(s)
+    }
+
+    /// Настройки отчётов (из `Settings`): начало учёта и оценка по истории.
+    pub fn set_opts(&self, o: ReportOpts) {
+        *self.opts.borrow_mut() = o;
+    }
+
+    pub fn opts(&self) -> ReportOpts {
+        self.opts.borrow().clone()
     }
 
     /// Однократно: привязать уже учтённый лут (ESI) к старым забегам.
@@ -190,6 +202,61 @@ impl Store {
         }
         self.recompute_all_run_loot()?;
         self.db.execute_batch("PRAGMA user_version=3").map_err(e)
+    }
+
+    /// Однократно (`user_version=4`): лут забегов по копиям трюма — по новому правилу (всё, что
+    /// прибавилось, кроме расходников; сгорел и выпал такой же филамент — лут +1; расходники — минус).
+    /// Копии прежних версий хранили только абисс-предметы, филаменты и расходники: по ним пересчитываются
+    /// филаменты и расходники, прочий лут неизвестен — забег помечается `partial`. Цены — из того же
+    /// лута забега и кэша цен (`prices`, без сети); без цены — «без цены».
+    fn migrate_full_copies(&self) -> Result<(), String> {
+        let v: i64 = self.db.query_row("PRAGMA user_version", [], |r| r.get(0)).map_err(e)?;
+        if v >= 4 {
+            return Ok(());
+        }
+        let rows: Vec<(String, i64, String)> = {
+            let mut st = self.db.prepare("SELECT run_id, char_id, json FROM run_loot WHERE source='clipboard'").map_err(e)?;
+            let it = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map_err(e)?;
+            it.flatten().collect()
+        };
+        let mut copies: std::collections::HashMap<u64, Vec<crate::cargo::CargoCopy>> = Default::default();
+        for (id, c, j) in rows {
+            let Ok(old) = serde_json::from_str::<RunLoot>(&j) else { continue };
+            let (Some(b_at), Some(a_at)) = (old.copy_before.clone(), old.copy_after.clone()) else { continue };
+            let cs = copies.entry(c as u64).or_insert_with(|| self.cargo_copies(c as u64, ""));
+            let (Some(b), Some(a)) = (cs.iter().find(|x| x.at == b_at), cs.iter().find(|x| x.at == a_at)) else { continue };
+            let Some(run) = self.run_by_id(&id) else { continue };
+            // цены: из прежнего лута забега, иначе последняя цена из кэша
+            let mut price: std::collections::HashMap<i32, f64> = Default::default();
+            for i in old.items.iter().filter(|i| i.qty > 0.0) {
+                if let Some(v) = i.isk {
+                    price.insert(i.type_id, v / i.qty);
+                }
+            }
+            for bn in old.burned.iter().filter(|x| x.qty > 0.0) {
+                for x in b.items.iter().chain(a.items.iter()).filter(|x| x.class == "filament" && crate::run_loot::burn_label(&x.name) == bn.name) {
+                    price.insert(x.type_id, bn.isk / bn.qty);
+                }
+            }
+            for t in crate::cargo::price_ids(b, a) {
+                if let std::collections::hash_map::Entry::Vacant(v) = price.entry(t) {
+                    if let Ok(p) = self.db.query_row("SELECT price FROM prices WHERE type_id=?1 ORDER BY day DESC LIMIT 1", [t], |r| r.get::<_, f64>(0)) {
+                        v.insert(p);
+                    }
+                }
+            }
+            let used = if b.consumables && a.consumables { self.run_consumables_of(&id) } else { None };
+            let mut l = crate::cargo::run_loot_of(b, a, &price, &crate::run_loot::BurnHint::of(&run), used.as_deref());
+            // старая копия: лут с непосчитанными предметами (например, филаментом) всё равно не меньше прежнего
+            if l.partial && l.isk_loot + 0.5 < old.isk_loot {
+                continue;
+            }
+            l.totals();
+            let j = serde_json::to_string(&l).map_err(|x| x.to_string())?;
+            self.db.execute("UPDATE run_loot SET json=?2 WHERE run_id=?1", params![id, j]).map_err(e)?;
+        }
+        self.recompute_all_run_loot()?;
+        self.db.execute_batch("PRAGMA user_version=4").map_err(e)
     }
 
     /// Вставить или обновить забег. Забег, поправленный вручную, автоматикой не перезаписываем.
@@ -326,17 +393,21 @@ impl Store {
             d.isk_in = Some(p.isk_in);
             d.isk_out = Some(p.isk_out);
             d.isk_net = Some(p.isk_net);
-            d.isk_per_hour = per_hour(p.isk_net, d.total_s);
             let mut runs = runs;
             self.attach_loot(&mut runs);
-            d.detail = Some(self.day_detail(p, &runs));
+            let det = self.day_detail(p, &runs);
+            // ISK/ч — только по точному учёту (без оценки по истории), время — забегов с известным лутом
+            let acc = self.accounted();
+            let acc_s: i64 = Store::collapse_groups(runs.clone()).iter().filter(|r| acc.has(r)).map(|r| r.duration_s).sum();
+            d.isk_per_hour = per_hour(det.exact_net, acc_s);
+            d.detail = Some(det);
         } else if rep.has_data {
             let mut runs = runs;
             self.attach_loot(&mut runs);
             if runs.iter().any(|r| r.loot.is_some()) {
                 let empty = ProfitDay {
                     date: date.into(), isk_in: 0.0, isk_out: 0.0, isk_net: 0.0, runs: 0, run_time_s: 0, isk_per_hour: None,
-                    mutated: 0, items: vec![], history_share: 0.0, source: "exact".into(), breakdown: Default::default(),
+                    mutated: 0, items: vec![], history_share: 0.0, source: "exact".into(), breakdown: Default::default(), exact_net: 0.0,
                 };
                 d.detail = Some(self.day_detail(&empty, &runs));
                 d.isk_in = Some(0.0);
@@ -355,9 +426,10 @@ impl Store {
         // точный учёт + лут по копиям трюма, который ESI ещё не подтвердил
         let loot = part("loot", &["exact", "clipboard"]);
         let burned = part("burn", &["exact", "clipboard"]);
+        let supplies = part("supply", &["clipboard"]);
         let clipboard = part("loot", &["clipboard"]) - part("burn", &["clipboard"]);
         let shared = p.breakdown.shared;
-        let estimate = p.isk_net - (loot - burned) - shared;
+        let estimate = p.isk_net - (loot - burned - supplies) - shared;
         let est_stock = p.breakdown.stock;
         let est_burned = (p.breakdown.burned - burned).max(0.0);
         let mut items: Vec<ProfitItem> = p
@@ -381,13 +453,15 @@ impl Store {
             items,
             attributed,
             attributed_runs: att.iter().filter(|l| l.isk_loot != 0.0 || l.isk_burned != 0.0).count() as u32,
-            unattributed: (loot - burned) - attributed,
+            unattributed: (loot - burned - supplies) - attributed,
             pending_runs: runs.iter().filter(|r| r.loot.as_ref().is_some_and(|l| l.attribution == "pending")).count() as u32,
             baseline_at: self.all_ids("esi_history").into_iter().filter_map(|c| self.history_info(c)).map(|h| h.baseline_at).filter(|b| local_day(b).as_str() >= p.date.as_str()).min(),
             snapshot_at: chars.iter().chain(ids.iter()).filter_map(|c| self.snapshot_at(*c)).max(),
             clipboard: if clipboard.abs() < 0.5 { 0.0 } else { clipboard },
             clipboard_runs: runs.iter().filter(|r| r.loot.as_ref().is_some_and(|l| l.attribution == "clipboard" && !(l.unconfirmed.is_empty() && l.unconfirmed_burned.is_empty()))).count() as u32,
             share_adjust: if shared.abs() < 0.5 { 0.0 } else { shared },
+            supplies,
+            exact_net: p.isk_net - if estimate.abs() < 0.5 { 0.0 } else { estimate },
         }
     }
 
@@ -401,6 +475,10 @@ impl Store {
         if let Some(d) = days {
             let from = (chrono::Local::now() - chrono::Duration::days(d as i64)).format("%Y-%m-%d").to_string();
             runs.retain(|r| local_day(&r.started_at) >= from);
+        }
+        // «начало учёта»: забеги раньше в статистику не входят (не удаляются)
+        if let Some(f) = self.opts().stats_from {
+            runs.retain(|r| local_day(&r.started_at) >= f);
         }
         // расход зарядов — по каждому окну отдельно (до схлопывания группы), с фильтром тира
         let by_consumable = {
@@ -421,6 +499,23 @@ impl Store {
             let total = *day_time.get(&d)?;
             (total > 0).then(|| p.net() * r.duration_s as f64 / total as f64)
         };
+        // ISK/ч — только точный учёт: дни, целиком оценённые «до подключения», и забеги без известного лута
+        // (до подключения ESI, без копий трюма) не входят — ни ISK, ни время
+        let acc = self.accounted();
+        let mut acc_time: BTreeMap<String, i64> = BTreeMap::new();
+        for r in runs.iter().filter(|r| acc.has(r)) {
+            *acc_time.entry(local_day(&r.started_at)).or_default() += r.duration_s;
+        }
+        let exact_share = |r: &RunSummary| -> Option<f64> {
+            if !acc.has(r) {
+                return None;
+            }
+            let d = local_day(&r.started_at);
+            let p = profit.get(&d)?;
+            let total = *acc_time.get(&d)?;
+            let only_estimate = p.estimate.abs() >= 0.5 && p.exact().abs() < 0.5;
+            (total > 0 && !only_estimate).then(|| p.exact() * r.duration_s as f64 / total as f64)
+        };
         let by_tier = {
             let mut bt: BTreeMap<(Option<u8>, Option<String>), (u32, Vec<f64>, f64, i64)> = BTreeMap::new();
             for r in &runs {
@@ -429,7 +524,7 @@ impl Store {
                 if r.status == "completed" {
                     x.1.push(r.duration_s as f64);
                 }
-                if let Some(isk) = share(r) {
+                if let Some(isk) = exact_share(r) {
                     x.2 += isk;
                     x.3 += r.duration_s;
                 }
@@ -454,7 +549,7 @@ impl Store {
         if let Some(t) = tier {
             runs.retain(|r| r.tier == Some(t));
         }
-        let by_fit = self.by_fit(&runs, &share);
+        let by_fit = self.by_fit(&runs, &exact_share);
         let done: Vec<&RunSummary> = runs.iter().filter(|r| r.status == "completed").collect();
         let mut durs: Vec<f64> = done.iter().map(|r| r.duration_s as f64).collect();
 
@@ -604,6 +699,45 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Миграция 4: забег по копиям прежней версии (только абисс-классы + расходники) пересчитан по новому
+    /// правилу: сгорел и выпал такой же филамент — лут +1, расходники — минус; прочий лут неизвестен — `partial`.
+    #[test]
+    fn migration_recomputes_old_clipboard_runs() {
+        use crate::cargo::{CargoCopy, CopyItem};
+        let s = Store::memory().unwrap();
+        let mut r: RunSummary = serde_json::from_value(serde_json::json!({
+            "id": "a", "char_id": 1, "char_name": "x", "started_at": "2026-12-05T10:00:00", "ended_at": "2026-12-05T10:18:00",
+            "duration_s": 1080, "status": "completed", "weather": null, "weather_level": null, "rooms": [], "dmg_out": 0, "dmg_in": 0, "loot_isk": null
+        }))
+        .unwrap();
+        r.apply_tier(Some(5), Some(crate::tiers::SOURCE_MANUAL), Some("Electrical"));
+        s.upsert_run(&r, false).unwrap();
+        let it = |t: i32, n: &str, c: &str, q: i64| CopyItem { type_id: t, name: n.into(), class: c.into(), qty: q };
+        // копии 0.1.0: consumables = true, full = false
+        let b = CargoCopy { at: "2026-12-05T09:58:00".into(), items: vec![it(48121, "Triglavian Survey Database", "loot", 100), it(56133, "Chaotic Electrical Filament", "filament", 2), it(62290, "BlastShot Condenser Pack M", "charge", 900)], lines: 3, consumables: true, full: false };
+        let a = CargoCopy { at: "2026-12-05T10:20:00".into(), items: vec![it(48121, "Triglavian Survey Database", "loot", 300), it(56133, "Chaotic Electrical Filament", "filament", 2), it(62290, "BlastShot Condenser Pack M", "charge", 600)], lines: 3, consumables: true, full: false };
+        s.save_cargo_copy(1, &b).unwrap();
+        s.save_cargo_copy(1, &a).unwrap();
+        s.save_run_consumables(1, "a", &[Consumable { type_id: 62290, name: "BlastShot Condenser Pack M".into(), kind: "charge".into(), qty: 300 }]).unwrap();
+        s.db.execute("INSERT INTO prices(type_id,day,price,source) VALUES(62290,'2026-12-05',1000,'jita_buy')", []).unwrap();
+        // как считала 0.1.0: Electrical 2 → 2 — «филамент не сожжён», лут только TSD
+        let mut old = RunLoot { attribution: "clipboard".into(), runs_in_window: 1, copy_before: Some(b.at.clone()), copy_after: Some(a.at.clone()), ..Default::default() };
+        old.items.push(RunLootItem { type_id: 48121, name: "Triglavian Survey Database".into(), qty: 200.0, isk: Some(20_000_000.0), mutated: false });
+        old.burned.push(RunBurn { name: "Chaotic Electrical".into(), qty: 1.0, isk: 25_000_000.0 });
+        old.totals();
+        s.save_clipboard_loot(1, "a", &old).unwrap();
+        s.db.execute_batch("PRAGMA user_version=3").unwrap();
+        s.migrate_full_copies().unwrap();
+        let mut v = s.all_runs(Some(1));
+        s.attach_loot(&mut v);
+        let l = v[0].loot.as_ref().unwrap();
+        assert!(l.partial);
+        assert_eq!(l.items.iter().find(|i| i.type_id == 56133).map(|i| i.isk), Some(Some(25_000_000.0)), "выпал такой же филамент");
+        assert_eq!((l.isk_loot, l.isk_burned, l.isk_supplies), (45_000_000.0, 25_000_000.0, 300_000.0));
+        let ver: i64 = s.db.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(ver, 4);
+    }
 
     #[test]
     fn migration_keeps_one_burned_filament() {

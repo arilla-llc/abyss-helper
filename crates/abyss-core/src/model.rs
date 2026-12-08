@@ -145,6 +145,18 @@ pub struct Readiness {
     pub supply_at: Option<String>,
     /// Самое критичное «может не хватить».
     pub warning: Option<SupplyCheck>,
+    /// По какой группе забегов считается статистика расхода: `fit` / `ship` / `any_ship` (любой корабль
+    /// этого тира) / `any` (все забеги с копиями); `None` — забегов с копиями нет.
+    #[serde(default)]
+    pub supply_group: Option<String>,
+    /// Подпись группы: «фит A3F2», «Gila», «любой корабль · T5», «все забеги».
+    #[serde(default)]
+    pub supply_group_label: Option<String>,
+    /// Диагностика: забегов персонажа за 7 дней и сколько из них с парой копий трюма (есть расход).
+    #[serde(default)]
+    pub runs_7d: u32,
+    #[serde(default)]
+    pub copy_runs_7d: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -201,6 +213,9 @@ pub struct LiveRun {
     pub room_elapsed_s: i64,
     pub spawn: Option<String>,
     pub spawn_avg_s: Option<f64>,
+    /// Обычная длительность текущей комнаты (среднее по истории тира/спавна) — не растёт, если комната затянулась.
+    #[serde(default)]
+    pub room_avg_s: Option<f64>,
     /// Запас на выходе: сколько останется от 20:00 при выходе по прогнозу (может быть < 0).
     pub predicted_left_s: Option<f64>,
     /// Через сколько секунд от «сейчас» ожидается выход.
@@ -432,6 +447,21 @@ pub struct RunLootItem {
     pub qty: f64,
     /// `None` — цены нет.
     pub isk: Option<f64>,
+    /// Мутированный модуль (по копии трюма; цены нет).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mutated: bool,
+}
+
+/// Потраченный за забег расходник (заряды, паста, бустеры) — вычитается из итога забега.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RunSupply {
+    pub type_id: i32,
+    pub name: String,
+    /// `charge` | `paste` | `booster`.
+    pub kind: String,
+    pub qty: i64,
+    /// По Jita; `None` — цены нет (в сумму 0).
+    pub isk: Option<f64>,
 }
 
 /// Сожжённый филамент забега.
@@ -447,6 +477,10 @@ pub struct RunBurn {
 pub struct RunLoot {
     pub isk_loot: f64,
     pub isk_burned: f64,
+    /// Потрачено расходников (по копиям трюма до/после), ISK.
+    #[serde(default)]
+    pub isk_supplies: f64,
+    /// Лут − филамент − расходники.
     pub isk_net: f64,
     /// По убыванию ISK.
     pub items: Vec<RunLootItem>,
@@ -487,13 +521,21 @@ pub struct RunLoot {
     /// Подпись доли: «1/3», «½ группы».
     #[serde(default)]
     pub share_label: Option<String>,
+    /// Расходники, потраченные за забег (убыль между копиями трюма), по Jita.
+    #[serde(default)]
+    pub supplies: Vec<RunSupply>,
+    /// Лут по копиям трюма прежней версии: в копиях хранились только абисс-предметы, филаменты и
+    /// расходники — прочий лут (чертежи, книги и т.п.) неизвестен.
+    #[serde(default)]
+    pub partial: bool,
 }
 
 impl RunLoot {
     pub fn totals(&mut self) {
         self.isk_loot = self.items.iter().filter_map(|i| i.isk).sum();
         self.isk_burned = self.burned.iter().map(|b| b.isk).sum();
-        self.isk_net = self.isk_loot - self.isk_burned;
+        self.isk_supplies = self.supplies.iter().filter_map(|s| s.isk).sum();
+        self.isk_net = self.isk_loot - self.isk_burned - self.isk_supplies;
         self.items.sort_by(|a, b| b.isk.unwrap_or(0.0).total_cmp(&a.isk.unwrap_or(0.0)).then(a.name.cmp(&b.name)));
     }
 }
@@ -579,6 +621,12 @@ pub struct DayDetail {
     /// Поправка на доли: группа с другими игроками / общий лут своих окон (входит в итог дня).
     #[serde(default)]
     pub share_adjust: f64,
+    /// Потрачено расходников (по копиям трюма) — входит в итог дня со знаком минус.
+    #[serde(default)]
+    pub supplies: f64,
+    /// Итог дня только по точному учёту (без оценки по истории) — по нему ISK/ч.
+    #[serde(default)]
+    pub exact_net: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -710,11 +758,221 @@ pub struct Settings {
     pub current_filament: Option<CurrentFilament>,
     /// Читать трюм из буфера обмена (Ctrl+C в инвентаре EVE) — точный лут забега.
     pub cargo_clipboard: bool,
+    /// «Начало учёта»: локальная дата `YYYY-MM-DD`, с которой считаются отчёты (статистика, профит, ISK/ч);
+    /// `None` — за всё время. Ничего не удаляется.
+    pub stats_from: Option<String>,
+    /// Учитывать оценку по истории продаж (до подключения ESI). По умолчанию выключено — только точный учёт.
+    pub include_estimate: bool,
+    /// Тема главного окна: `dark` (по умолчанию) / `light` / `system`. Оверлей всегда тёмный.
+    pub theme: String,
+    /// Язык интерфейса: `auto` (язык системы, если поддерживается, иначе английский) или код (`en`, `ru`, …).
+    /// Язык логов EVE от него не зависит.
+    pub language: String,
+    /// Звуковые уведомления (играет оверлей).
+    pub sounds: SoundSettings,
+    /// Запускать свёрнутым в трей: главное окно при запуске не показывается (по умолчанию — показывается).
+    pub start_minimized: bool,
+    /// Показать на «Сейчас» блок «первый запуск» (выставляется при самом первом запуске, снимается кнопкой «Понятно»).
+    pub first_run: bool,
+}
+
+/// Звуковые уведомления: общий выключатель, громкость, пресет сигнала, голос и список уведомлений.
+/// Читается через [`SoundSettingsWire`] — там миграция пресета по умолчанию (см. `rev`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(from = "SoundSettingsWire")]
+pub struct SoundSettings {
+    /// Ревизия настроек звука: нет/0–1 — 0.2.0/0.2.1, [`SOUNDS_REV`] — 0.2.2+ (пресет `rock` по умолчанию).
+    pub rev: u32,
+    pub enabled: bool,
+    /// 0..1
+    pub volume: f64,
+    /// Озвучивать голосом (speechSynthesis); нет голоса для языка — только сигнал. `false` — «только сигнал».
+    pub voice: bool,
+    /// Общий пресет сигнала: `rock` (по умолчанию с 0.2.2 — музыкальные фрагменты из `ui/public/sounds`;
+    /// файл не загрузился — синтез `soft`) или синтез в интерфейсе: `soft`, `alarm`, `siren`, `klaxon`, `radar`.
+    pub preset: String,
+    /// Имя голоса `speechSynthesis` (`Microsoft Irina - Russian (Russia)`); `None` — лучший для языка интерфейса.
+    pub voice_name: Option<String>,
+    /// Скорость речи 0.5..2 (1 — обычная).
+    pub voice_rate: f64,
+    /// Высота голоса 0..2 (1 — обычная).
+    pub voice_pitch: f64,
+    /// Свои звуки: файлы в `<app_data>/sounds/<id>`.
+    pub custom: Vec<CustomSound>,
+    pub alerts: Vec<SoundAlert>,
+}
+
+/// Свой звук пользователя: `id` — имя файла в `<app_data>/sounds` (`<32 hex>.<wav|mp3|ogg>`),
+/// `name` — исходное имя файла для списка.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CustomSound {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+}
+
+/// Одно уведомление. `kind`: `time_left` (порог `minutes` до закрытия абисса), `forecast_danger`,
+/// `room_over_avg` (`percent` сверх обычной длительности комнаты), `run_end_copy`, `supply_low`.
+/// `sound` — свой звук этого уведомления: id пресета (`alarm`, …) или `custom:<id>`; `None` — общий пресет.
+/// Неизвестные поля сохраняются как есть (новые версии интерфейса).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SoundAlert {
+    pub kind: String,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minutes: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub percent: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sound: Option<String>,
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// Текущая ревизия [`SoundSettings::rev`].
+pub const SOUNDS_REV: u32 = 2;
+/// Пресет по умолчанию с 0.2.2.
+pub const DEFAULT_PRESET: &str = "rock";
+
+/// `SoundSettings` как в файле (любой версии): `rev` и `preset` могут отсутствовать.
+#[derive(Deserialize)]
+#[serde(default)]
+struct SoundSettingsWire {
+    rev: u32,
+    enabled: bool,
+    volume: f64,
+    voice: bool,
+    preset: Option<String>,
+    voice_name: Option<String>,
+    voice_rate: f64,
+    voice_pitch: f64,
+    custom: Vec<CustomSound>,
+    alerts: Vec<SoundAlert>,
+}
+
+impl Default for SoundSettingsWire {
+    fn default() -> Self {
+        let d = SoundSettings::default();
+        Self {
+            rev: 0,
+            enabled: d.enabled,
+            volume: d.volume,
+            voice: d.voice,
+            preset: None,
+            voice_name: d.voice_name,
+            voice_rate: d.voice_rate,
+            voice_pitch: d.voice_pitch,
+            custom: d.custom,
+            alerts: d.alerts,
+        }
+    }
+}
+
+/// Миграция: до 0.2.2 (`rev` < 2) пресетом по умолчанию был `soft`, и он всегда записывался в файл —
+/// отличить его от явного выбора нельзя (пресеты появились только в 0.2.1), поэтому `soft`/нет пресета →
+/// `rock`. Явно выбранные другие пресеты (`alarm`, …) не трогаем. После миграции `rev` = 2 —
+/// `soft`, выбранный в 0.2.2+, остаётся.
+impl From<SoundSettingsWire> for SoundSettings {
+    fn from(w: SoundSettingsWire) -> Self {
+        let preset = match w.preset {
+            Some(p) if w.rev >= SOUNDS_REV || p != "soft" => p,
+            _ => DEFAULT_PRESET.into(),
+        };
+        Self {
+            rev: SOUNDS_REV.max(w.rev),
+            enabled: w.enabled,
+            volume: w.volume,
+            voice: w.voice,
+            preset,
+            voice_name: w.voice_name,
+            voice_rate: w.voice_rate,
+            voice_pitch: w.voice_pitch,
+            custom: w.custom,
+            alerts: w.alerts,
+        }
+    }
+}
+
+impl SoundAlert {
+    fn new(kind: &str, enabled: bool, minutes: Option<f64>, percent: Option<f64>) -> Self {
+        Self { kind: kind.into(), enabled, minutes, percent, sound: None, extra: Default::default() }
+    }
+}
+
+impl Default for SoundSettings {
+    fn default() -> Self {
+        let mut alerts: Vec<SoundAlert> =
+            [10.0, 5.0, 2.0, 1.0].iter().map(|m| SoundAlert::new("time_left", true, Some(*m), None)).collect();
+        alerts.push(SoundAlert::new("forecast_danger", true, None, None));
+        alerts.push(SoundAlert::new("room_over_avg", false, None, Some(50.0)));
+        alerts.push(SoundAlert::new("run_end_copy", false, None, None));
+        alerts.push(SoundAlert::new("supply_low", false, None, None));
+        Self {
+            rev: SOUNDS_REV,
+            enabled: true,
+            volume: 0.7,
+            voice: true,
+            preset: DEFAULT_PRESET.into(),
+            voice_name: None,
+            voice_rate: 1.0,
+            voice_pitch: 1.0,
+            custom: Vec::new(),
+            alerts,
+        }
+    }
+}
+
+impl Settings {
+    /// Тема окна для ОС: `Some(true)` — тёмная, `Some(false)` — светлая, `None` — как в системе.
+    pub fn window_dark(&self) -> Option<bool> {
+        match self.theme.as_str() {
+            "light" => Some(false),
+            "system" => None,
+            _ => Some(true),
+        }
+    }
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { logs_dir: None, overlay_opacity: 0.85, sharing_enabled: false, share_anonymous: true, share_server: None, esi_client_id: None, esi_contact: None, current_filament: None, cargo_clipboard: true }
+        Self {
+            logs_dir: None,
+            overlay_opacity: 0.85,
+            sharing_enabled: false,
+            share_anonymous: true,
+            share_server: None,
+            esi_client_id: None,
+            esi_contact: None,
+            current_filament: None,
+            cargo_clipboard: true,
+            stats_from: None,
+            include_estimate: false,
+            theme: "dark".into(),
+            language: "auto".into(),
+            sounds: SoundSettings::default(),
+            start_minimized: false,
+            first_run: false,
+        }
+    }
+}
+
+/// Настройки отчётов (из `Settings`): начало учёта и оценка по истории.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ReportOpts {
+    /// Локальная дата `YYYY-MM-DD`, с которой считаются отчёты; `None` — всё время.
+    pub stats_from: Option<String>,
+    /// Учитывать оценку «до подключения ESI» (история продаж + склад).
+    pub include_estimate: bool,
+}
+
+impl ReportOpts {
+    pub fn of(s: &Settings) -> Self {
+        Self { stats_from: s.stats_from.clone().filter(|d| d.len() == 10), include_estimate: s.include_estimate }
     }
 }
 
@@ -725,7 +983,8 @@ impl Default for Settings {
 pub struct ProfitItem {
     pub type_id: i32,
     pub name: String,
-    /// `loot` — выпало (доход), `burn` — сожжённые филаменты (расход), `mutated` — мутированные модули без цены.
+    /// `loot` — выпало (доход), `burn` — сожжённые филаменты (расход), `mutated` — мутированные модули без цены,
+    /// `supply` — потраченные расходники (расход, по копиям трюма).
     pub kind: String,
     pub qty: i64,
     /// `None` — цену определить не удалось.
@@ -859,6 +1118,9 @@ pub struct ProfitBreakdown {
     /// Поправка на доли (группа с другими игроками / общий лут своих окон): обычно минус — отдано.
     #[serde(default)]
     pub shared: f64,
+    /// Потрачено расходников (заряды, паста, бустеры) по копиям трюма.
+    #[serde(default)]
+    pub supplies: f64,
 }
 
 /// Филаменты за период по видам: куплено / сожжено / осталось.
@@ -898,6 +1160,9 @@ pub struct ProfitDay {
     /// Из чего сложился день.
     #[serde(default)]
     pub breakdown: ProfitBreakdown,
+    /// Итог дня только по точному учёту (без оценки «до подключения»).
+    #[serde(default)]
+    pub exact_net: f64,
 }
 
 /// Команда `get_profit`.

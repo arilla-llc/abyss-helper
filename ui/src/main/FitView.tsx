@@ -4,7 +4,9 @@
 import { useEffect, useState } from 'react';
 import type { Fit, FitModule, FitQty } from '../types';
 import { copyText, getCurrentFit, getFit } from '../api';
-import { fmtTime } from '../format';
+import { fmtQtyNum, fmtTime } from '../format';
+import { t } from '../i18n';
+import { attrLabel } from '../rust';
 import { IconCheck } from '../icons';
 
 /** Короткий идентификатор фита: «A3F2». */
@@ -13,11 +15,11 @@ export const fitShort = (hash: string) => hash.slice(0, 4).toUpperCase();
 /** Подпись у забега: «Ishtar · фит A3F2». */
 export function shipFitLabel(r: { ship_name: string | null; fit_hash?: string | null; fit_stale?: boolean }): string | null {
   if (!r.ship_name) return null;
-  if (r.fit_hash) return `${r.ship_name} · фит ${fitShort(r.fit_hash)}`;
-  return r.fit_stale ? `${r.ship_name} · фит ?` : r.ship_name;
+  if (r.fit_hash) return `${r.ship_name} · ${t('fit.fit_h', { h: fitShort(r.fit_hash) })}`;
+  return r.fit_stale ? `${r.ship_name} · ${t('fit.fit_h', { h: '?' })}` : r.ship_name;
 }
 
-const fmtAttr = (v: number) => v.toLocaleString('ru-RU', { maximumFractionDigits: Math.abs(v) >= 100 ? 0 : 2 });
+const fmtAttr = (v: number) => fmtQtyNum(v, Math.abs(v) >= 100 ? 0 : 2);
 
 /** Модули одной группы слотов: одинаковые подряд (без мутации) — «×N». */
 function group(list: FitModule[]): { m: FitModule; n: number }[] {
@@ -36,12 +38,12 @@ function ModuleLine({ m, n }: { m: FitModule; n: number }) {
       <span className="fm-name">
         {n > 1 && <span className="num fm-n">{n}×</span>}
         <span className="t" title={m.name}>{m.mutated ? m.mutated.source_name : m.name}</span>
-        {m.mutated && <span className="mut-badge" title={`${m.name} · ${m.mutated.mutator_name}`}>мутирован</span>}
+        {m.mutated && <span className="mut-badge" title={`${m.name} · ${m.mutated.mutator_name}`}>{t('fit.mutated')}</span>}
         {m.charge && <span className="fm-charge muted" title={m.charge.name}>{m.charge.name}</span>}
       </span>
       {m.mutated && m.mutated.attrs.length > 0 && (
         <span className="fm-attrs">
-          {m.mutated.attrs.map(([k, v]) => <span key={k} className="attr">{k} <b className="num">{fmtAttr(v)}</b></span>)}
+          {m.mutated.attrs.map(([k, v]) => <span key={k} className="attr">{attrLabel(k)} <b className="num">{fmtAttr(v)}</b></span>)}
           <span className="muted mutator">{m.mutated.mutator_name}</span>
         </span>
       )}
@@ -65,7 +67,7 @@ function Qty({ title, list }: { title: string; list: FitQty[] }) {
     <div className="fit-group">
       <span className="lbl">{title}</span>
       {list.map((d) => (
-        <div className="fit-mod" key={d.type_id}><span className="fm-name"><span className="t">{d.name}</span><span className="num muted fm-q">×{d.qty.toLocaleString('ru-RU')}</span></span></div>
+        <div className="fit-mod" key={d.type_id}><span className="fm-name"><span className="t">{d.name}</span><span className="num muted fm-q">×{fmtQtyNum(d.qty)}</span></span></div>
       ))}
     </div>
   );
@@ -75,15 +77,15 @@ export function FitView({ fit }: { fit: Fit }) {
   return (
     <div className="fit-view">
       <div className="fit-col">
-        <Slots title="Верхние" list={fit.high} />
-        <Slots title="Средние" list={fit.med} />
-        <Slots title="Нижние" list={fit.low} />
-        <Slots title="Риги" list={fit.rig} />
-        <Slots title="Подсистемы" list={fit.subsystem} />
+        <Slots title={t('fit.high')} list={fit.high} />
+        <Slots title={t('fit.med')} list={fit.med} />
+        <Slots title={t('fit.low')} list={fit.low} />
+        <Slots title={t('fit.rig')} list={fit.rig} />
+        <Slots title={t('fit.sub')} list={fit.subsystem} />
       </div>
       <div className="fit-col">
-        <Qty title="Дроны" list={fit.drones} />
-        <Qty title="В трюме · заряды и расходники" list={fit.cargo_summary} />
+        <Qty title={t('fit.drones')} list={fit.drones} />
+        <Qty title={t('fit.cargo')} list={fit.cargo_summary} />
       </div>
     </div>
   );
@@ -93,14 +95,14 @@ export function CopyEft({ fit }: { fit: Fit }) {
   const [done, setDone] = useState(false);
   useEffect(() => { if (!done) return; const t = setTimeout(() => setDone(false), 1600); return () => clearTimeout(t); }, [done]);
   return (
-    <button className="btn sm" onClick={() => copyText(fit.eft).then(() => setDone(true)).catch(console.error)} title="Формат EFT — в игре: Фиттинг → Импорт из буфера">
-      {done ? <><IconCheck size={14} /> Скопировано</> : 'Копировать EFT'}
+    <button className="btn sm" onClick={() => copyText(fit.eft).then(() => setDone(true)).catch(console.error)} title={t('fit.eft_title')}>
+      {done ? <><IconCheck size={14} /> {t('fit.copied')}</> : t('fit.copy_eft')}
     </button>
   );
 }
 
 /** Блок «Фит»: по хэшу (забег) или текущий фит персонажа. */
-export function FitPanel({ hash, charId, stale, title = 'Фит' }: { hash?: string | null; charId?: number; stale?: boolean; title?: string }) {
+export function FitPanel({ hash, charId, stale, title = t('fit.fit') }: { hash?: string | null; charId?: number; stale?: boolean; title?: string }) {
   const [fit, setFit] = useState<Fit | null | undefined>(undefined);
   useEffect(() => {
     let off = false;
@@ -109,11 +111,11 @@ export function FitPanel({ hash, charId, stale, title = 'Фит' }: { hash?: str
     p.then((f) => !off && setFit(f)).catch(() => !off && setFit(null));
     return () => { off = true; };
   }, [hash, charId]);
-  if (fit === undefined) return <div className="fit-panel"><span className="muted">Фит загружается…</span></div>;
+  if (fit === undefined) return <div className="fit-panel"><span className="muted">{t('fit.loading')}</span></div>;
   if (!fit) {
     return (
       <div className="fit-panel">
-        <span className="muted">{stale ? 'Фит ещё не снят — появится после следующей синхронизации ассетов ESI (до часа).' : 'Фит неизвестен — нужен ESI с доступом к ассетам и кораблю.'}</span>
+        <span className="muted">{stale ? t('fit.stale') : t('fit.unknown')}</span>
       </div>
     );
   }
@@ -122,7 +124,7 @@ export function FitPanel({ hash, charId, stale, title = 'Фит' }: { hash?: str
       <div className="fit-head">
         <b>{title}</b>
         <span className="fit-id num">{fit.ship_name} · {fitShort(fit.fit_hash)}</span>
-        <span className="muted">по ассетам на {fmtTime(fit.taken_at)}{stale ? ' · уточнится после синхронизации' : ''}{!hash ? ' · текущий' : ''}</span>
+        <span className="muted">{t('fit.taken', { t: fmtTime(fit.taken_at) })}{stale ? t('fit.refine') : ''}{!hash ? t('fit.current') : ''}</span>
         <span className="spacer" />
         <CopyEft fit={fit} />
       </div>

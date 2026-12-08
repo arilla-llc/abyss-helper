@@ -1,50 +1,56 @@
 // «Сейчас» — экран между забегами: «Готов к заходу?» по каждому персонажу, разбор последнего забега,
 // итог за сегодня. Идущий забег — одной строкой (подробности — в оверлее).
 import { useEffect, useState, type ReactNode } from 'react';
-import type { CharLive, EsiCharacter, Readiness, RunSummary, Snapshot } from '../types';
-import { esiCharacters, subscribeEsi } from '../api';
+import type { CharLive, EsiCharacter, LiveRun, Readiness, RunSummary, Snapshot } from '../types';
+import { esiCharacters, esiNeedsLogin, getSettings, patchSettings, pickLogsDir, setLogsDir, subscribeEsi } from '../api';
 import { StatusChip, TierChip, WeatherChip } from '../common';
-import { fmtAgo, fmtDur, fmtIsk, fmtIskSigned, fmtNum, fmtShort, fmtTime, plural } from '../format';
-import { IconAlert, IconAnchor } from '../icons';
+import { fmtAgo, fmtDur, fmtIsk, fmtIskSigned, fmtNum, fmtShort, fmtTime } from '../format';
+import { rich, t } from '../i18n';
+import { supplyGroupLabel } from '../rust';
+import { IconAlert, IconAnchor, IconCheck, IconFolder, IconOverlay, IconWallet } from '../icons';
 import { PageHead } from './MainWindow';
 import { FitPanel, fitShort, shipFitLabel } from './FitView';
 import { dayCaption, Popover, RunLootLine, TodayBreakdown } from '../loot';
 import { EsiConnectCard } from './EsiConnectCard';
 import { threatLines } from '../threats';
-import { fmtAvg, KIND_RU, MIN_SUPPLY_RUNS, supplyText, supplyTitle } from '../supplies';
+import { fmtAvg, kindLabel, MIN_SUPPLY_RUNS, supplyText, supplyTitle } from '../supplies';
 
 export default function NowTab({ snap, onSettings }: { snap: Snapshot | null; onSettings: () => void }) {
   const [esi, setEsi] = useState<EsiCharacter[] | null>(null);
+  const [first, setFirst] = useState(false);
   useEffect(() => {
     esiCharacters().then(setEsi).catch(() => setEsi([]));
+    getSettings().then((s) => setFirst(!!s.first_run)).catch(() => {});
     return subscribeEsi(setEsi);
   }, []);
-  if (!snap) return <div className="loading">Загрузка…</div>;
+  if (!snap) return <div className="loading">{t('common.loading')}</div>;
   const live = snap.chars.filter((c) => c.run);
   const idle = snap.chars.filter((c) => !c.run);
-  const t = snap.today;
+  const td = snap.today;
   // разбор — самый свежий завершённый забег
   const last = snap.chars.map((c) => c.last_run).filter((r): r is RunSummary => !!r)
     .sort((a, b) => (b.ended_at ?? b.started_at).localeCompare(a.ended_at ?? a.started_at))[0];
   return (
     <div className="page">
       <PageHead
-        title="Сейчас"
-        sub={live.length ? `${live.length} ${plural(live.length, 'персонаж', 'персонажа', 'персонажей')} в абиссе` : 'Между забегами'}
+        title={t('nav.now')}
+        sub={live.length ? t('now.in_abyss_n', { n: live.length }) : t('now.between')}
         right={<span className="clock num">{fmtTime(snap.now)}</span>}
       />
-      <EsiConnectCard onSettings={onSettings} />
-      {!snap.logs_ok && (
+      {first
+        ? <FirstRunCard snap={snap} esi={esi} onSettings={onSettings} onDone={() => { setFirst(false); patchSettings({ first_run: false }).catch(() => {}); }} />
+        : <EsiConnectCard onSettings={onSettings} />}
+      {!first && !snap.logs_ok && (
         <div className="banner warn">
           <IconAlert size={18} />
-          <div><b>Логи не найдены.</b> Укажите папку с логами EVE в настройках — обычно это <code>Documents\EVE\logs</code>.</div>
-          <button className="btn" onClick={onSettings}>Настройки</button>
+          <div>{rich('now.nologs', { path: <code>Documents\EVE\logs</code> })}</div>
+          <button className="btn" onClick={onSettings}>{t('common.settings')}</button>
         </div>
       )}
       {live.map((c) => <InAbyssRow key={c.char_id} c={c} />)}
       {idle.length > 0 && (
         <section className="section">
-          <h2>Готов к заходу?</h2>
+          <h2>{t('now.ready')}</h2>
           <div className="ready-grid">
             {idle.map((c) => <ReadyCard key={c.char_id} c={c} esi={esi} />)}
           </div>
@@ -52,19 +58,24 @@ export default function NowTab({ snap, onSettings }: { snap: Snapshot | null; on
       )}
       {last && <LastRunReview run={last} snap={snap} />}
       <section className="section">
-        <h2>Сегодня</h2>
-        <div className="kpis">
-          <Kpi label="Забегов" value={String(t.runs)} sub={`${t.completed} ${plural(t.completed, 'пройден', 'пройдено', 'пройдено')}`} />
-          <Kpi label="Среднее" value={fmtShort(t.avg_s)} />
-          <Kpi label="В абиссе всего" value={fmtDur(t.total_s)} sub={t.best_s != null ? `лучший ${fmtShort(t.best_s)}` : undefined} />
-          <div className={`kpi isk-today${t.isk_net != null ? (t.isk_net >= 0 ? ' pos' : ' neg') : ''}`}>
-            <span className="kpi-label">Итог ISK{t.isk_per_hour != null ? ` · ${fmtIsk(t.isk_per_hour)}/час` : ''}</span>
-            {t.isk_net != null ? (
+        <h2>{t('now.today')}</h2>
+        <div className="kpis today5">
+          <Kpi label={t('now.k_runs')} value={String(td.runs)} sub={t('now.k_completed', { n: td.completed })} />
+          <Kpi label={t('now.k_avg')} value={fmtShort(td.avg_s)} />
+          <Kpi label={t('now.k_total')} value={fmtDur(td.total_s)} sub={td.best_s != null ? t('now.k_best', { v: fmtShort(td.best_s) }) : undefined} />
+          <div className={`kpi isk-today${td.isk_net != null ? (td.isk_net >= 0 ? ' pos' : ' neg') : ''}`}>
+            <span className="kpi-label">{t('now.k_isk')}</span>
+            {td.isk_net != null ? (
               <span className="kpi-value num">
-                <Popover label={fmtIskSigned(t.isk_net)} align="right"><TodayBreakdown t={t} sync={snap.esi_sync} now={snap.now} /></Popover>
+                <Popover label={fmtIskSigned(td.isk_net)} align="right"><TodayBreakdown t={td} sync={snap.esi_sync} now={snap.now} /></Popover>
               </span>
             ) : <span className="kpi-value num">—</span>}
-            <span className="kpi-sub">{t.isk_net != null ? dayCaption(t) ?? 'по учёту лута ESI' : 'подключите ESI в настройках'}</span>
+            <span className="kpi-sub">{td.isk_net != null ? dayCaption(td) ?? t('now.k_isk_sub') : t('now.k_isk_none')}</span>
+          </div>
+          <div className={`kpi iskh${td.isk_per_hour != null ? (td.isk_per_hour >= 0 ? ' pos' : ' neg') : ''}`} data-testid="today-iskh">
+            <span className="kpi-label">{t('stats.iskh')}</span>
+            <span className="kpi-value num">{td.isk_per_hour != null ? fmtIsk(td.isk_per_hour) : '—'}</span>
+            <span className="kpi-sub">{td.isk_per_hour != null ? t('now.k_iskh_sub') : t('now.k_iskh_none')}</span>
           </div>
         </div>
       </section>
@@ -90,11 +101,23 @@ function InAbyssRow({ c }: { c: CharLive }) {
     <div className={`card inabyss v-${run.verdict}`} data-testid="in-abyss">
       <i className="pulse-dot" />
       <b>{c.name}</b>
-      <span>в абиссе, комната <b className="num">{run.room}/{run.rooms_total}</b>{run.spawn ? <> · {run.spawn}</> : null}</span>
-      <span className="muted num">{fmtDur(run.left_s)} до закрытия</span>
+      <span>{rich('now.in_abyss_room', { room: `${run.room}/${run.rooms_total}` }, { n: (c) => <b className="num">{c}</b> })}{run.spawn ? <> · {run.spawn}</> : null}</span>
+      <RoomTime run={run} />
+      <span className="muted num">{t('now.left', { v: fmtDur(run.left_s) })}</span>
       <span className="spacer" />
-      <span className="muted">см. оверлей</span>
+      <span className="muted">{t('now.see_overlay')}</span>
     </div>
+  );
+}
+
+/** «3:53 из ~5:02» — по обычной длительности комнаты; затянулась — «5:40 · дольше обычного на 0:38». */
+export function RoomTime({ run }: { run: LiveRun }) {
+  const avg = run.room_avg_s ?? null;
+  const slow = avg != null && run.room_elapsed_s > avg;
+  return (
+    <span className={`num room-t${slow ? ' slow' : ' muted'}`} data-testid="room-t">
+      {fmtShort(run.room_elapsed_s)}{avg != null && (slow ? <> · {t('room.slower', { v: fmtShort(run.room_elapsed_s - avg) })}</> : <> {t('room.of', { v: fmtShort(avg) })}</>)}
+    </span>
   );
 }
 
@@ -117,7 +140,7 @@ function esiOf(esi: EsiCharacter[] | null, id: number): 'ok' | 'expired' | 'none
 }
 
 const srcText = (src: 'copy' | 'esi' | null | undefined, at?: string | null) =>
-  src === 'copy' ? 'по копии трюма' : src === 'esi' ? `по данным API на ${fmtTime(at)}` : '';
+  src === 'copy' ? t('now.src_copy') : src === 'esi' ? t('now.src_esi', { t: fmtTime(at) }) : '';
 
 /** «Готов к заходу?»: трюм скопирован, филамент, EVE API, фит, хватит ли зарядов. */
 function ReadyCard({ c, esi }: { c: CharLive; esi: EsiCharacter[] | null }) {
@@ -136,35 +159,35 @@ function ReadyCard({ c, esi }: { c: CharLive; esi: EsiCharacter[] | null }) {
       <ul className="checklist">
         {/* трюм */}
         {r?.cargo_ok
-          ? <Check mark="ok" testid="chk-cargo">Трюм скопирован <span className="muted">в {fmtTime(r.cargo_copy_at)}</span></Check>
+          ? <Check mark="ok" testid="chk-cargo">{rich('now.cargo_ok', { t: fmtTime(r.cargo_copy_at) })}</Check>
           : <Check mark="bad" testid="chk-cargo">
-              {r?.cargo_copy_at && lr ? 'После последнего забега копии трюма не было' : 'Трюм ещё не копировали'}
-              <span className="sub">в трюме: выделить всё → <kbd>Ctrl+C</kbd> — посчитаю лут и расход зарядов</span>
+              {r?.cargo_copy_at && lr ? t('now.cargo_stale') : t('now.cargo_never')}
+              <span className="sub">{rich('now.cargo_how')}</span>
             </Check>}
         {/* филамент */}
         {r?.filament
           ? <Check mark={r.filament_qty === 0 ? 'bad' : 'ok'} testid="chk-filament">
-              Филамент: <b>{r.filament}</b>
-              {r.filament_qty != null && <span className="sub">{r.filament_qty === 0 ? 'таких нет' : `${fmtNum(r.filament_qty)} шт.`} {srcText(r.filament_src, r.filament_at)}{r.filament_src === 'esi' ? ' (трюм и склад)' : ''}</span>}
+              {rich('now.filament', { f: r.filament })}
+              {r.filament_qty != null && <span className="sub">{r.filament_qty === 0 ? t('now.fil_none') : t('now.pcs', { v: fmtNum(r.filament_qty) })} {srcText(r.filament_src, r.filament_at)}{r.filament_src === 'esi' ? t('now.fil_esi') : ''}</span>}
             </Check>
-          : <Check mark="bad" testid="chk-filament">Филамент не выбран <span className="sub">кнопка «T5 Эл» в оверлее — тир для прогноза и учёта</span></Check>}
+          : <Check mark="bad" testid="chk-filament">{t('now.fil_unset')} <span className="sub">{t('now.fil_unset_sub')}</span></Check>}
         {/* EVE API */}
-        {api === 'ok' && <Check mark="ok" testid="chk-esi">EVE API подключён</Check>}
+        {api === 'ok' && <Check mark="ok" testid="chk-esi">{t('now.esi_ok')}</Check>}
         {(api === 'none' || api === 'expired') && (
-          <Check mark="bad" testid="chk-esi">{api === 'expired' ? 'Вход в EVE API устарел' : 'EVE API не подключён'} <span className="sub">без него не видно фит, корабль и склад — «Настройки → ESI»</span></Check>
+          <Check mark="bad" testid="chk-esi">{api === 'expired' ? t('now.esi_expired') : t('now.esi_none')} <span className="sub">{t('now.esi_sub')}</span></Check>
         )}
         {/* фит */}
         {r?.ship_name ? (
           <Check mark="info" testid="chk-fit">
-            <button className="link-btn inline" onClick={() => setFitOpen(!fitOpen)} title="Фит последнего забега">
-              {r.ship_name}{r.fit_hash ? ` · фит ${fitShort(r.fit_hash)}` : ' · фит ?'} {fitOpen ? '▾' : '▸'}
+            <button className="link-btn inline" onClick={() => setFitOpen(!fitOpen)} title={t('fit.last_run')}>
+              {r.ship_name} · {t('fit.fit_h', { h: r.fit_hash ? fitShort(r.fit_hash) : '?' })} {fitOpen ? '▾' : '▸'}
             </button>
           </Check>
-        ) : <Check mark="info" testid="chk-fit"><span className="muted">Корабль и фит появятся после забега с EVE API</span></Check>}
+        ) : <Check mark="info" testid="chk-fit"><span className="muted">{t('now.fit_later')}</span></Check>}
         {/* заряды */}
-        {r && r.ship_name && <SupplyCheckLine r={r} shorts={shorts} />}
+        {r && <SupplyCheckLine r={r} shorts={shorts} />}
       </ul>
-      {fitOpen && r?.ship_name && <FitPanel hash={r.fit_hash} charId={r.fit_hash ? undefined : c.char_id} stale={!r.fit_hash} title="Фит последнего забега" />}
+      {fitOpen && r?.ship_name && <FitPanel hash={r.fit_hash} charId={r.fit_hash ? undefined : c.char_id} stale={!r.fit_hash} title={t('fit.last_run')} />}
     </section>
   );
 }
@@ -172,30 +195,33 @@ function ReadyCard({ c, esi }: { c: CharLive; esi: EsiCharacter[] | null }) {
 function SupplyCheckLine({ r, shorts }: { r: Readiness; shorts: Readiness['supplies'] }) {
   const [open, setOpen] = useState(false);
   const known = r.supplies.filter((s) => s.status !== 'few');
+  const diag = <SupplyDiag r={r} />;
   if (r.supply_runs < MIN_SUPPLY_RUNS) {
     return (
       <Check mark="info" testid="chk-supply">
-        Заряды: мало данных <span className="num">({r.supply_runs}/{MIN_SUPPLY_RUNS})</span>
-        <span className="sub">нужно {MIN_SUPPLY_RUNS} забега с копией трюма до и после{r.tier != null ? ` на этом корабле в T${r.tier}` : ''}</span>
+        {t('now.sup_few')} <span className="num">({r.supply_runs}/{MIN_SUPPLY_RUNS})</span>
+        <span className="sub">{t('now.sup_few_sub', { n: MIN_SUPPLY_RUNS })}</span>
+        {diag}
       </Check>
     );
   }
   const head = shorts.length
     ? shorts.map((s) => <div key={s.type_id} className="supply-warn" title={supplyTitle(s)} data-testid="supply-warn">{supplyText(s)}</div>)
     : known.some((s) => s.status === 'unknown')
-      ? <>Заряды: не знаю, сколько в трюме <span className="sub">скопируй трюм или дождись синхронизации API</span></>
-      : <>Заряды и расходники: хватает <span className="sub">по {r.supply_runs} {plural(r.supply_runs, 'забегу', 'забегам', 'забегам')}{r.tier != null ? ` T${r.tier}` : ''} · {srcText(r.supply_src, r.supply_at)}</span></>;
+      ? <>{t('now.sup_unknown')} <span className="sub">{t('now.sup_unknown_sub')}</span></>
+      : <>{t('now.sup_ok')} <span className="sub">{srcText(r.supply_src, r.supply_at)}</span></>;
   return (
     <Check mark={shorts.length ? 'warn' : known.some((s) => s.status === 'unknown') ? 'info' : 'ok'} testid="chk-supply">
       {head}
       {shorts.length > 0 && <span className="sub">{srcText(r.supply_src, r.supply_at)}</span>}
-      <button className="link-btn" onClick={() => setOpen(!open)}>{open ? 'скрыть' : `все расходники (${r.supplies.length})`}</button>
+      {diag}
+      <button className="link-btn" onClick={() => setOpen(!open)}>{open ? t('common.hide') : t('now.sup_all', { n: r.supplies.length })}</button>
       {open && (
         <div className="supply-table">
-          <div className="st-head"><span>Расходник</span><span className="r">в трюме</span><span className="r">нужно</span><span className="r">сред. / макс</span></div>
+          <div className="st-head"><span>{t('now.st_item')}</span><span className="r">{t('now.st_have')}</span><span className="r">{t('now.st_need')}</span><span className="r">{t('now.st_avgmax')}</span></div>
           {r.supplies.map((s) => (
             <div key={s.type_id} className={`st-row s-${s.status}`} title={supplyTitle(s)}>
-              <span className="t">{s.name} <span className="muted">· {KIND_RU[s.kind]}</span></span>
+              <span className="t">{s.name} <span className="muted">· {kindLabel(s.kind)}</span></span>
               <span className="r num">{s.have != null ? fmtNum(s.have) : '?'}{s.loaded ? <span className="muted"> +{fmtNum(s.loaded)}</span> : null}</span>
               <span className="r num">{fmtNum(s.need)}</span>
               <span className="r num muted">{fmtAvg(s.avg)} / {fmtNum(s.max)}</span>
@@ -207,13 +233,25 @@ function SupplyCheckLine({ r, shorts }: { r: Readiness; shorts: Readiness['suppl
   );
 }
 
+/** Диагностика: по какой группе считается расход и сколько забегов с копиями учтено. */
+function SupplyDiag({ r }: { r: Readiness }) {
+  const n = r.supply_runs;
+  return (
+    <span className="sub supply-diag" data-testid="supply-diag">
+      {t('now.diag', { n })}
+      {r.supply_group_label ? <> ({supplyGroupLabel(r.supply_group, r.supply_group_label)})</> : null}
+      {r.runs_7d != null && <> · {t('now.diag_7d', { a: r.copy_runs_7d ?? 0, b: r.runs_7d })}</>}
+    </span>
+  );
+}
+
 /** Разбор последнего забега: итог, время по комнатам, кто скрамил/нейтил, расход, фит. */
 function LastRunReview({ run, snap }: { run: RunSummary; snap: Snapshot }) {
   const [fitOpen, setFitOpen] = useState(false);
   const maxRoom = Math.max(...run.rooms.map((r) => r.duration_s), 1);
   return (
     <section className="section">
-      <h2>Последний забег</h2>
+      <h2>{t('now.last_run')}</h2>
       <div className="card review" data-testid="last-run">
         <header className="review-head">
           <b>{run.char_name}</b>
@@ -224,7 +262,7 @@ function LastRunReview({ run, snap }: { run: RunSummary; snap: Snapshot }) {
           <WeatherChip weather={run.weather} level={run.weather_level} />
           <span className="spacer" />
           {shipFitLabel(run) && (
-            <button className="link-btn" onClick={() => setFitOpen(!fitOpen)} title="Фит забега">{shipFitLabel(run)} {fitOpen ? '▾' : '▸'}</button>
+            <button className="link-btn" onClick={() => setFitOpen(!fitOpen)} title={t('fit.run')}>{shipFitLabel(run)} {fitOpen ? '▾' : '▸'}</button>
           )}
         </header>
         <RunLootLine l={run.loot} sync={snap.esi_sync} now={snap.now} />
@@ -233,15 +271,15 @@ function LastRunReview({ run, snap }: { run: RunSummary; snap: Snapshot }) {
             const lines = threatLines(room.threats).filter((l) => !l.kinds.includes('dps') || l.log.length);
             return (
               <div key={room.idx} className="rv-room" data-testid="review-room">
-                <span className="rv-n">Комната {room.idx}</span>
+                <span className="rv-n">{t('ov.room')} {room.idx}</span>
                 <div className="rv-bar"><div className={`rv-fill r${room.idx}`} style={{ width: `${(room.duration_s / maxRoom) * 100}%` }}><span>{room.spawn}</span></div></div>
                 <b className="num rv-t">{fmtShort(room.duration_s)}</b>
                 <div className="rv-threats">
                   {lines.length ? lines.map((l) => (
                     <span key={l.title} className={`rv-th k-${l.kinds[0]}`}>
-                      {l.icon} {l.title}: {l.log.slice(0, 2).map((m) => m.name + (m.amount != null && l.kinds.includes('neut') ? ` ${fmtNum(m.amount)} ГДж` : m.amount != null && l.kinds.includes('scram') && m.amount > 1 ? ` ×${m.amount}` : m.amount != null && l.kinds.includes('dps') ? ` ${fmtNum(m.amount)}` : '')).join(', ')}
+                      {l.icon} {l.title}: {l.log.slice(0, 2).map((m) => m.name + (m.amount != null && l.kinds.includes('neut') ? ` ${fmtNum(m.amount)} ${t('th.gj')}` : m.amount != null && l.kinds.includes('scram') && m.amount > 1 ? ` ×${m.amount}` : m.amount != null && l.kinds.includes('dps') ? ` ${fmtNum(m.amount)}` : '')).join(', ')}
                     </span>
-                  )) : <span className="muted">никто не скрамил и не нейтил</span>}
+                  )) : <span className="muted">{t('now.no_threats')}</span>}
                 </div>
               </div>
             );
@@ -249,11 +287,56 @@ function LastRunReview({ run, snap }: { run: RunSummary; snap: Snapshot }) {
         </div>
         {(run.consumables?.length ?? 0) > 0 && (
           <div className="review-use" data-testid="review-use">
-            <span className="lbl">Расход за забег</span>
+            <span className="lbl">{t('now.use')}</span>
             {run.consumables!.map((x) => <span key={x.type_id} className="use-chip">{x.name} <b className="num">{fmtNum(x.qty)}</b></span>)}
           </div>
         )}
-        {fitOpen && <FitPanel hash={run.fit_hash} charId={run.fit_hash ? undefined : run.char_id} stale={run.fit_stale} title="Фит забега" />}
+        {fitOpen && <FitPanel hash={run.fit_hash} charId={run.fit_hash ? undefined : run.char_id} stale={run.fit_stale} title={t('fit.run')} />}
+      </div>
+    </section>
+  );
+}
+
+/** Самый первый запуск: логи найдены?, подключить EVE, как пользоваться оверлеем. Скрывается кнопкой «Понятно». */
+function FirstRunCard({ snap, esi, onSettings, onDone }: { snap: Snapshot; esi: EsiCharacter[] | null; onSettings: () => void; onDone: () => void }) {
+  const [busy, setBusy] = useState(false);
+  const pick = async () => {
+    setBusy(true);
+    try {
+      const p = await pickLogsDir();
+      if (p) await setLogsDir(p);
+    } finally {
+      setBusy(false);
+    }
+  };
+  const needEsi = esi != null && esiNeedsLogin(esi);
+  return (
+    <section className="card first-run" data-testid="first-run">
+      <h3>{t('first.title')}</h3>
+      <div className={`fr-step ${snap.logs_ok ? 'ok' : 'bad'}`} data-testid="first-logs">
+        <span className="fr-ico">{snap.logs_ok ? <IconCheck size={16} /> : <IconFolder size={16} />}</span>
+        <div className="fr-text">
+          {snap.logs_ok
+            ? <>{t('first.logs_ok')} <code data-raw>{snap.logs_dir ?? 'Documents\\EVE\\logs'}</code></>
+            : t('first.logs_bad')}
+        </div>
+        <button className={`btn sm${snap.logs_ok ? ' ghost' : ' primary'}`} onClick={pick} disabled={busy} data-testid="first-pick">
+          <IconFolder size={13} />{t('first.pick')}
+        </button>
+      </div>
+      {needEsi && (
+        <div className="fr-step" data-testid="first-esi">
+          <span className="fr-ico"><IconWallet size={16} /></span>
+          <div className="fr-text">{t('first.esi')}</div>
+        </div>
+      )}
+      {needEsi && <EsiConnectCard onSettings={onSettings} />}
+      <div className="fr-step" data-testid="first-overlay">
+        <span className="fr-ico"><IconOverlay size={16} /></span>
+        <div className="fr-text">{rich('first.overlay')}<br /><span className="muted">{t('first.tray')}</span></div>
+      </div>
+      <div className="fr-foot">
+        <button className="btn primary" onClick={onDone} data-testid="first-ok">{t('first.ok')}</button>
       </div>
     </section>
   );

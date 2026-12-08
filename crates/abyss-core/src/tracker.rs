@@ -622,6 +622,7 @@ impl Tracker {
             room_elapsed_s: room_elapsed,
             spawn,
             spawn_avg_s: spawn_avg,
+            room_avg_s: Some(cur_avg),
             predicted_left_s: Some(margin),
             exit_in_s: Some(predicted),
             room_starts_s: room_starts,
@@ -937,6 +938,28 @@ mod threat_tests {
         let dis = st.iter().find(|m| m.name == "Ephialtes Dissipator").unwrap();
         assert_eq!((dis.rooms, dis.neut_avg, dis.abilities.clone()), (1, 149.0, vec!["neut".to_string()]));
         assert_eq!(st.iter().find(|m| m.name == "Ephialtes Spearfisher").unwrap().scram_share, 1.0);
+    }
+
+    /// «3:53 из ~5:02»: обычная длительность комнаты (`room_avg_s`) не растёт, когда комната затянулась;
+    /// растёт только прогноз (`room_plan_s[0]`).
+    #[test]
+    fn room_avg_is_static_while_plan_grows() {
+        let mut tr = Tracker::default();
+        tr.feed(vec![
+            ev("2026-12-04T20:00:00", EventKind::System(None)),
+            ev("2026-12-04T20:00:20", c("355 из Ephialtes Lancer* - Раздробил")),
+        ]);
+        let at = |s: &str| {
+            let snap = tr.snapshot(NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S").unwrap());
+            let r = snap.chars[0].run.clone().unwrap();
+            (r.room_avg_s.unwrap(), r.room_plan_s[0], r.room_elapsed_s)
+        };
+        let (a1, p1, _) = at("2026-12-04T20:01:00");
+        let (a2, p2, e2) = at("2026-12-04T20:05:40");
+        assert_eq!(a1, DEFAULT_ROOM_S, "истории нет — среднее по умолчанию");
+        assert_eq!(a1, a2, "«из ~X» не двигается");
+        assert_eq!(p1, DEFAULT_ROOM_S);
+        assert!(p2 > p1 && e2 as f64 > a2, "комната затянулась: прогноз растёт, превышение = {}", e2 as f64 - a2);
     }
 
     fn evc(t: &str, char_id: u64, kind: EventKind) -> Event {

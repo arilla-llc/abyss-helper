@@ -1,7 +1,9 @@
 // Свои графики на SVG/HTML: тонкие метки, скруглённые концы, приглушённая сетка, тултипы.
 import { useMemo } from 'react';
 import type { ProfitDay, Stats } from '../types';
-import { fmtDayShort, fmtDur, fmtIsk, fmtIskSigned, fmtShort, fmtWeekday, plural } from '../format';
+import { fmtAxisIsk, fmtDayShort, fmtDur, fmtIsk, fmtIskSigned, fmtShort, fmtWeekday } from '../format';
+import { t } from '../i18n';
+import { shipName } from '../rust';
 import { useTip } from './tip';
 import { WeatherChip } from '../common';
 
@@ -17,13 +19,13 @@ export function RoomBars({ values }: { values: Stats['room_avg_s'] }) {
   const ticks = Array.from({ length: max / 60 + 1 }, (_, i) => i * 60);
   return (
     <div className="chart" ref={ref}>
-      <svg viewBox={`0 0 ${W} ${H}`} width="100%" role="img" aria-label="Среднее время по комнатам">
-        {ticks.map((t) => {
-          const y = padT + ih - (t / max) * ih;
+      <svg viewBox={`0 0 ${W} ${H}`} width="100%" role="img" aria-label={t('stats.h_rooms')}>
+        {ticks.map((tk) => {
+          const y = padT + ih - (tk / max) * ih;
           return (
-            <g key={t}>
+            <g key={tk}>
               <line x1={padL} x2={W - 8} y1={y} y2={y} className="grid" />
-              <text x={padL - 8} y={y + 4} className="axis" textAnchor="end">{t / 60}м</text>
+              <text x={padL - 8} y={y + 4} className="axis" textAnchor="end">{t('chart.min', { v: tk / 60 })}</text>
             </g>
           );
         })}
@@ -32,11 +34,11 @@ export function RoomBars({ values }: { values: Stats['room_avg_s'] }) {
           const h = v ? (v / max) * ih : 0;
           const y = padT + ih - h;
           return (
-            <g key={i} {...bind(<><b>Комната {i + 1}</b><span>в среднем {fmtShort(v)}</span></>)}>
+            <g key={i} {...bind(<><b>{t('ov.room')} {i + 1}</b><span>{t('chart.avg_v', { v: fmtShort(v) })}</span></>)}>
               <rect x={cx - iw / 6} y={padT} width={iw / 3} height={ih} fill="transparent" />
               <path d={roundTop(cx - bw / 2, y, bw, h, 5)} className={`bar r${i + 1}`} />
               <text x={cx} y={y - 7} textAnchor="middle" className="val">{fmtShort(v)}</text>
-              <text x={cx} y={H - 8} textAnchor="middle" className="axis">Комната {i + 1}</text>
+              <text x={cx} y={H - 8} textAnchor="middle" className="axis">{t('ov.room')} {i + 1}</text>
             </g>
           );
         })}
@@ -59,11 +61,11 @@ export function SpawnBars({ rows }: { rows: Stats['by_spawn'] }) {
   return (
     <div className="hbars" ref={ref}>
       <div className="legend">
-        <span><i className="sw bar" />среднее</span>
-        <span><i className="sw tick" />максимум</span>
+        <span><i className="sw bar" />{t('chart.avg')}</span>
+        <span><i className="sw tick" />{t('chart.max')}</span>
       </div>
       {rows.map((r) => (
-        <div className="hbar-row" key={r.spawn} {...bind(<><b>{r.spawn}</b><span>среднее {fmtShort(r.avg_s)} · макс {fmtShort(r.max_s)}</span><span>{r.rooms} {plural(r.rooms, 'комната', 'комнаты', 'комнат')}</span></>)}>
+        <div className="hbar-row" key={r.spawn} {...bind(<><b>{r.spawn}</b><span>{t('chart.avg_max', { a: fmtShort(r.avg_s), m: fmtShort(r.max_s) })}</span><span>{t('chart.rooms', { n: r.rooms })}</span></>)}>
           <span className="lbl" title={r.spawn}>{r.spawn}</span>
           <div className="track">
             <div className={`fill${r.avg_s >= 360 ? ' hot' : ''}`} style={{ width: `${(r.avg_s / max) * 100}%` }} />
@@ -77,7 +79,7 @@ export function SpawnBars({ rows }: { rows: Stats['by_spawn'] }) {
         <span />
         <div className="ticks">
           {Array.from({ length: max / 120 + 1 }, (_, i) => (
-            <span key={i} style={{ left: `${((i * 120) / max) * 100}%` }}>{i * 2}м</span>
+            <span key={i} style={{ left: `${((i * 120) / max) * 100}%` }}>{t('chart.min', { v: i * 2 })}</span>
           ))}
         </div>
       </div>
@@ -97,16 +99,16 @@ export function DayColumns({ rows }: { rows: Stats['by_day'] }) {
   const ticks = Array.from({ length: max / 2 + 1 }, (_, i) => i * 2);
   return (
     <div className="chart" ref={ref}>
-      <svg viewBox={`0 0 ${W} ${H}`} width="100%" role="img" aria-label="Забегов по дням">
-        {ticks.map((t) => {
-          const y = padT + ih - (t / max) * ih;
-          return <g key={t}><line x1={padL} x2={W - 6} y1={y} y2={y} className="grid" /><text x={padL - 7} y={y + 4} textAnchor="end" className="axis">{t}</text></g>;
+      <svg viewBox={`0 0 ${W} ${H}`} width="100%" role="img" aria-label={t('stats.h_per_day')}>
+        {ticks.map((tk) => {
+          const y = padT + ih - (tk / max) * ih;
+          return <g key={tk}><line x1={padL} x2={W - 6} y1={y} y2={y} className="grid" /><text x={padL - 7} y={y + 4} textAnchor="end" className="axis">{tk}</text></g>;
         })}
         {rows.map((r, i) => {
           const cx = padL + step * (i + 0.5);
           const h = (r.runs / max) * ih;
           return (
-            <g key={r.date} {...bind(<><b>{fmtDayShort(r.date)}, {fmtWeekday(r.date)}</b><span>{r.runs} {plural(r.runs, 'забег', 'забега', 'забегов')}</span><span>среднее {fmtShort(r.avg_s)}</span></>)}>
+            <g key={r.date} {...bind(<><b>{fmtDayShort(r.date)}, {fmtWeekday(r.date)}</b><span>{t('runs.n', { n: r.runs })}</span><span>{t('chart.avg_is', { v: fmtShort(r.avg_s) })}</span></>)}>
               <rect x={cx - step / 2} y={padT} width={step} height={ih} fill="transparent" />
               <path d={roundTop(cx - bw / 2, padT + ih - h, bw, h, 4)} className="bar r1" />
               <text x={cx} y={H - 18} textAnchor="middle" className="axis">{fmtDayShort(r.date)}</text>
@@ -138,18 +140,18 @@ export function IskColumns({ rows, height = 170, estimate = false }: { rows: Pro
   for (let t = bottom; t <= top + 1; t += step0) ticks.push(t);
   // estimate — режим «Заработано»: до подключения оценка (продажи + склад − филаменты) по времени в абиссе
   const srcLabel = (r: ProfitDay) => r.source === 'history'
-    ? 'по истории продаж (до подключения)'
-    : r.source === 'estimate' ? 'оценка до подключения — доля по времени в абиссе'
-    : r.source === 'mixed' ? `${Math.round(r.history_share * 100)}% — ${estimate ? 'оценка до подключения' : 'по истории продаж'}` : null;
+    ? t('chart.src_hist')
+    : r.source === 'estimate' ? t('chart.src_est')
+    : r.source === 'mixed' ? `${Math.round(r.history_share * 100)}% — ${estimate ? t('chart.src_mix_est') : t('chart.src_mix_hist')}` : null;
   const parts = (r: ProfitDay) => {
     const b = r.breakdown;
-    if (!estimate || !b) return `лут ${fmtIsk(r.isk_in)} · филаменты −${fmtIsk(r.isk_out)}`;
-    const p = [b.sold ? `продано ${fmtIsk(b.sold)}` : '', b.stock ? `склад ${fmtIsk(b.stock)}` : '', b.dropped ? `выпало ${fmtIsk(b.dropped)}` : '', `филаменты −${fmtIsk(b.burned)}`];
+    if (!estimate || !b) return t('chart.parts', { loot: fmtIsk(r.isk_in), fil: fmtIsk(r.isk_out) });
+    const p = [b.sold ? t('bd.sold', { v: fmtIsk(b.sold) }) : '', b.stock ? t('chart.stock', { v: fmtIsk(b.stock) }) : '', b.dropped ? t('bd.dropped', { v: fmtIsk(b.dropped) }) : '', t('bd.burned', { v: fmtIsk(b.burned) })];
     return p.filter(Boolean).join(' · ');
   };
   return (
     <div className="chart" ref={ref}>
-      <svg viewBox={`0 0 ${W} ${H}`} width="100%" role="img" aria-label="Профит по дням">
+      <svg viewBox={`0 0 ${W} ${H}`} width="100%" role="img" aria-label={t('stats.h_profit')}>
         <defs>
           <pattern id="hatch-pos" width="5" height="5" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
             <rect width="5" height="5" className="hatch-bg pos" /><line x1="0" y1="0" x2="0" y2="5" className="hatch-ln pos" />
@@ -158,10 +160,10 @@ export function IskColumns({ rows, height = 170, estimate = false }: { rows: Pro
             <rect width="5" height="5" className="hatch-bg neg" /><line x1="0" y1="0" x2="0" y2="5" className="hatch-ln neg" />
           </pattern>
         </defs>
-        {ticks.map((t) => (
-          <g key={t}>
-            <line x1={padL} x2={W - 6} y1={y(t)} y2={y(t)} className={t === 0 ? 'ref' : 'grid'} />
-            <text x={padL - 7} y={y(t) + 4} textAnchor="end" className="axis">{fmtAxisIsk(t)}</text>
+        {ticks.map((tk) => (
+          <g key={tk}>
+            <line x1={padL} x2={W - 6} y1={y(tk)} y2={y(tk)} className={tk === 0 ? 'ref' : 'grid'} />
+            <text x={padL - 7} y={y(tk) + 4} textAnchor="end" className="axis">{fmtAxisIsk(tk)}</text>
           </g>
         ))}
         {rows.map((r, i) => {
@@ -172,7 +174,7 @@ export function IskColumns({ rows, height = 170, estimate = false }: { rows: Pro
           const part = r.source === 'mixed' ? h * r.history_share : 0;
           const note = srcLabel(r);
           return (
-            <g key={r.date} {...bind(<><b>{fmtDayShort(r.date)}, {fmtWeekday(r.date)}</b><span>итог {fmtIskSigned(r.isk_net)} ISK</span><span>{parts(r)}</span>{note && <span className="tip-hist">{note}</span>}<span>{r.isk_per_hour != null ? `${fmtIsk(r.isk_per_hour)} ISK/час · ` : ''}{r.runs} {plural(r.runs, 'забег', 'забега', 'забегов')}</span></>)}>
+            <g key={r.date} {...bind(<><b>{fmtDayShort(r.date)}, {fmtWeekday(r.date)}</b><span>{t('chart.net', { v: fmtIskSigned(r.isk_net) })}</span><span>{parts(r)}</span>{note && <span className="tip-hist">{note}</span>}<span>{r.isk_per_hour != null ? t('chart.iskh', { v: fmtIsk(r.isk_per_hour) }) + ' · ' : ''}{t('runs.n', { n: r.runs })}</span></>)}>
               <rect x={cx - step / 2} y={padT} width={step} height={ih} fill="transparent" />
               {pos
                 ? <path d={roundTop(cx - bw / 2, y(r.isk_net), bw, h, 4)} className={`bar isk-pos${hist ? ' hist' : ''}`} />
@@ -197,14 +199,6 @@ function niceStep(raw: number) {
   return (m <= 1 ? 1 : m <= 2 ? 2 : m <= 5 ? 5 : 10) * p;
 }
 
-/** Подпись оси: 50м / 1,2млрд. */
-function fmtAxisIsk(v: number) {
-  const a = Math.abs(v), sign = v < 0 ? '−' : '';
-  if (a >= 1e9) return `${sign}${String(+(a / 1e9).toFixed(1)).replace('.', ',')}млрд`;
-  if (a >= 1e6) return `${sign}${Math.round(a / 1e6)}м`;
-  if (a >= 1e3) return `${sign}${Math.round(a / 1e3)}т`;
-  return `${sign}${a}`;
-}
 
 function roundBottom(x: number, y: number, w: number, h: number, r: number) {
   if (h <= 0) return '';
@@ -219,11 +213,11 @@ export function ShipRows({ rows }: { rows: Stats['by_ship'] }) {
   return (
     <div className="wrows" ref={ref}>
       {rows.map((r) => (
-        <div className="wrow" key={r.ship} {...bind(<><b>{r.ship}</b><span>{r.runs} {plural(r.runs, 'забег', 'забега', 'забегов')}</span><span>среднее {fmtShort(r.avg_s)} · лучший {fmtShort(r.best_s)}</span></>)}>
-          <span className="w ship">{r.ship}</span>
+        <div className="wrow" key={r.ship} {...bind(<><b>{shipName(r.ship)}</b><span>{t('runs.n', { n: r.runs })}</span><span>{t('chart.avg_best', { a: fmtShort(r.avg_s), b: fmtShort(r.best_s) })}</span></>)}>
+          <span className="w ship">{shipName(r.ship)}</span>
           <div className="track"><div className="fill" style={{ width: `${(r.runs / max) * 100}%` }} /></div>
           <span className="val num">{r.runs}</span>
-          <span className="sub num">ср. {fmtShort(r.avg_s)}</span>
+          <span className="sub num">{t('ov.avg')} {fmtShort(r.avg_s)}</span>
         </div>
       ))}
       {node}
@@ -247,12 +241,12 @@ export function DayLine({ rows, overall }: { rows: Stats['by_day']; overall: num
   for (let t = lo; t <= hi; t += 120) ticks.push(t);
   return (
     <div className="chart" ref={ref}>
-      <svg viewBox={`0 0 ${W} ${H}`} width="100%" role="img" aria-label="Среднее время забега по дням">
-        {ticks.map((t) => <g key={t}><line x1={padL} x2={W - 10} y1={y(t)} y2={y(t)} className="grid" /><text x={padL - 7} y={y(t) + 4} textAnchor="end" className="axis">{t / 60}м</text></g>)}
-        {overall != null && <><line x1={padL} x2={W - 10} y1={y(overall)} y2={y(overall)} className="ref" /><text x={padL + 6} y={y(overall) - 6} textAnchor="start" className="axis">ср. {fmtShort(overall)}</text></>}
+      <svg viewBox={`0 0 ${W} ${H}`} width="100%" role="img" aria-label={t('stats.h_avg_day')}>
+        {ticks.map((tk) => <g key={tk}><line x1={padL} x2={W - 10} y1={y(tk)} y2={y(tk)} className="grid" /><text x={padL - 7} y={y(tk) + 4} textAnchor="end" className="axis">{t('chart.min', { v: tk / 60 })}</text></g>)}
+        {overall != null && <><line x1={padL} x2={W - 10} y1={y(overall)} y2={y(overall)} className="ref" /><text x={padL + 6} y={y(overall) - 6} textAnchor="start" className="axis">{t('ov.avg')} {fmtShort(overall)}</text></>}
         <path d={path} className="line" />
         {pts.map((p) => (
-          <g key={p.r.date} {...bind(<><b>{fmtDayShort(p.r.date)}, {fmtWeekday(p.r.date)}</b><span>среднее {fmtShort(p.r.avg_s)}</span><span>{p.r.runs} {plural(p.r.runs, 'забег', 'забега', 'забегов')}</span></>)}>
+          <g key={p.r.date} {...bind(<><b>{fmtDayShort(p.r.date)}, {fmtWeekday(p.r.date)}</b><span>{t('chart.avg_is', { v: fmtShort(p.r.avg_s) })}</span><span>{t('runs.n', { n: p.r.runs })}</span></>)}>
             <rect x={p.x - step / 2} y={padT} width={step} height={ih} fill="transparent" />
             {p.y != null && <circle cx={p.x} cy={p.y} r={4.5} className="dot" />}
             <text x={p.x} y={H - 18} textAnchor="middle" className="axis">{fmtDayShort(p.r.date)}</text>
@@ -272,11 +266,11 @@ export function WeatherRows({ rows }: { rows: Stats['by_weather'] }) {
   return (
     <div className="wrows" ref={ref}>
       {rows.map((r) => (
-        <div className="wrow" key={`${r.weather}${r.level}`} {...bind(<><b>{r.weather} {r.level ?? ''}</b><span>{r.runs} {plural(r.runs, 'забег', 'забега', 'забегов')}</span><span>среднее {fmtShort(r.avg_s)}</span></>)}>
+        <div className="wrow" key={`${r.weather}${r.level}`} {...bind(<><b>{r.weather} {r.level ?? ''}</b><span>{t('runs.n', { n: r.runs })}</span><span>{t('chart.avg_is', { v: fmtShort(r.avg_s) })}</span></>)}>
           <span className="w"><WeatherChip weather={r.weather} level={r.level} /></span>
           <div className="track"><div className="fill" style={{ width: `${(r.runs / max) * 100}%` }} /></div>
           <span className="val num">{r.runs}</span>
-          <span className="sub num">ср. {fmtShort(r.avg_s)}</span>
+          <span className="sub num">{t('ov.avg')} {fmtShort(r.avg_s)}</span>
         </div>
       ))}
       {node}
@@ -304,7 +298,7 @@ export function TimerRing({ elapsed, left, predictedEnd, verdict, size = 168 }: 
       </svg>
       <div className="ring-center">
         <span className={`ring-time num${left < 0 ? ' over' : ''}`}>{fmtDur(left)}</span>
-        <span className="ring-lbl">осталось</span>
+        <span className="ring-lbl">{t('chart.left')}</span>
       </div>
     </div>
   );

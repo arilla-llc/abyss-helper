@@ -1,14 +1,17 @@
 import { useEffect, useMemo, useState } from 'react';
-import type { ProfitItem, ProfitMode, ProfitReport, RunSummary, Snapshot, Stats, UseStat } from '../types';
-import { fmtAvg, KIND_RU, MIN_SUPPLY_RUNS } from '../supplies';
-import { getProfit, getRuns, getSnapshot, getStats } from '../api';
+import type { ProfitItem, ProfitMode, ProfitReport, RunSummary, Settings, Snapshot, Stats, UseStat } from '../types';
+import { fmtAvg, kindLabel, MIN_SUPPLY_RUNS } from '../supplies';
+import { getProfit, getRuns, getSettings, getSnapshot, getStats } from '../api';
+import { AccountingControls } from './Accounting';
 import { dayCaption, Popover, TodayBreakdown } from '../loot';
-import { fmtDayShort, fmtIsk, fmtIskSigned, fmtNum, fmtShort, fmtTime, localDay, plural } from '../format';
-import { TierChip, WEATHER_RU } from '../common';
+import { fmtDayShort, fmtDec, fmtIsk, fmtIskSigned, fmtNum, fmtQtyNum, fmtShort, fmtTime, localDay } from '../format';
+import { rich, t } from '../i18n';
+import { fitDiff, shipName } from '../rust';
+import { TierChip, weatherName } from '../common';
 import { PageHead, Segmented } from './MainWindow';
 import { Kpi } from './NowTab';
 import { FitPanel, fitShort } from './FitView';
-import { THREAT_LABEL } from '../threats';
+import { threatLabel } from '../threats';
 import { DayColumns, DayLine, IskColumns, RoomBars, ShipRows, SpawnBars, WeatherRows } from './charts';
 
 export default function StatsTab({ onSettings }: { onSettings?: () => void }) {
@@ -21,13 +24,17 @@ export default function StatsTab({ onSettings }: { onSettings?: () => void }) {
   const [mode, setMode] = useState<ProfitMode>('earned');
 
   const [snap, setSnap] = useState<Snapshot | null>(null);
-  useEffect(() => { getRuns(500, 0).then(setRuns).catch(() => {}); getSnapshot().then(setSnap).catch(() => {}); }, []);
+  const [settings, setSettings] = useState<Settings | null>(null);
+  useEffect(() => { getRuns(500, 0).then(setRuns).catch(() => {}); getSnapshot().then(setSnap).catch(() => {}); getSettings().then(setSettings).catch(() => {}); }, []);
+  // начало учёта и оценка по истории меняют все отчёты
+  const acct = `${settings?.stats_from ?? ''}|${settings?.include_estimate ? 1 : 0}`;
+  const est = !!settings?.include_estimate;
   useEffect(() => {
     getStats(who || undefined, days || undefined, tier >= 0 ? tier : undefined).then(setStats).catch(() => setStats(null));
-  }, [who, days, tier]);
+  }, [who, days, tier, acct]);
   useEffect(() => {
-    getProfit(days || undefined, who || undefined, mode, tier >= 0 ? tier : undefined).then(setProfit).catch(() => setProfit(null));
-  }, [who, days, tier, mode]);
+    getProfit(days || undefined, who || undefined, est ? mode : 'earned', tier >= 0 ? tier : undefined).then(setProfit).catch(() => setProfit(null));
+  }, [who, days, tier, mode, acct]);
 
   // только тиры, которые встречаются в истории
   const tiers = useMemo(() => [...new Set(runs.map((r) => r.tier).filter((t): t is number => t != null))].sort((a, b) => a - b), [runs]);
@@ -41,78 +48,79 @@ export default function StatsTab({ onSettings }: { onSettings?: () => void }) {
   return (
     <div className="page">
       <PageHead
-        title="Статистика"
-        sub="Время считается по пройденным забегам"
+        title={t('nav.stats')}
+        sub={t('stats.sub')}
         right={
           <div className="filters">
-            {chars.length > 1 && <Segmented value={who} onChange={setWho} options={[{ v: 0, label: 'Все' }, ...chars.map(([id, n]) => ({ v: id, label: n }))]} />}
-            {tiers.length > 0 && <Segmented value={tier} onChange={setTier} options={[{ v: -1, label: 'Все T' }, ...tiers.map((t) => ({ v: t, label: `T${t}` }))]} />}
-            <Segmented value={days} onChange={setDays} options={[{ v: 7, label: '7 дней' }, { v: 30, label: '30 дней' }, { v: 0, label: 'Всё' }]} />
+            {chars.length > 1 && <Segmented value={who} onChange={setWho} options={[{ v: 0, label: t('common.all') }, ...chars.map(([id, n]) => ({ v: id, label: n }))]} />}
+            {tiers.length > 0 && <Segmented value={tier} onChange={setTier} options={[{ v: -1, label: t('stats.all_t') }, ...tiers.map((t) => ({ v: t, label: `T${t}` }))]} />}
+            <Segmented value={days} onChange={setDays} options={[{ v: 7, label: t('stats.d7') }, { v: 30, label: t('stats.d30') }, { v: 0, label: t('stats.all_time') }]} />
           </div>
         }
       />
-      {!stats ? <div className="loading">Загрузка…</div> : stats.total_runs === 0 ? (
-        <div className="empty card">За выбранный период забегов нет.</div>
+      <AccountingControls s={settings} onChange={setSettings} compact />
+      {!stats ? <div className="loading">{t('common.loading')}</div> : stats.total_runs === 0 ? (
+        <div className="empty card">{settings?.stats_from ? t('stats.empty_from', { d: fmtDayShort(settings.stats_from) }) : t('stats.empty')}</div>
       ) : (
         <>
           <div className="kpis">
-            <Kpi label="Всего забегов" value={String(stats.total_runs)} />
-            <Kpi label="Среднее" value={fmtShort(stats.avg_s)} />
-            <Kpi label="Медиана" value={fmtShort(stats.median_s)} />
-            <Kpi label="Лучший" value={fmtShort(stats.best_s)} accent />
+            <Kpi label={t('stats.k_total')} value={String(stats.total_runs)} />
+            <Kpi label={t('now.k_avg')} value={fmtShort(stats.avg_s)} />
+            <Kpi label={t('stats.k_median')} value={fmtShort(stats.median_s)} />
+            <Kpi label={t('stats.k_best')} value={fmtShort(stats.best_s)} accent />
           </div>
-          {profit && <ProfitBlock p={profit} mode={mode} onMode={setMode} tier={tier >= 0 ? tier : null} onSettings={onSettings} today={snap} />}
+          {profit && <ProfitBlock p={profit} mode={est ? mode : 'earned'} onMode={setMode} est={est} tier={tier >= 0 ? tier : null} onSettings={onSettings} today={snap} />}
           {stats.by_tier.length > 0 && (
             <section className="card panel">
-              <h2>По тирам <span className="muted">· филамент вручную, по ESI или по Овермайнду</span></h2>
+              <h2>{rich('stats.h_tiers')}</h2>
               <TierTable rows={stats.by_tier} />
             </section>
           )}
           {(stats.by_fit?.length ?? 0) > 0 && (
             <section className="card panel">
-              <h2>По фитам <span className="muted">· фит корабля на входе в абисс (ассеты ESI)</span></h2>
+              <h2>{rich('stats.h_fits')}</h2>
               <FitTable rows={stats.by_fit!} />
             </section>
           )}
           {(stats.by_mob?.length ?? 0) > 0 && (
             <section className="card panel">
-              <h2>По мобам <span className="muted">· за комнату, где встречался; сверху — кто больнее бьёт и сильнее нейтит</span></h2>
+              <h2>{rich('stats.h_mobs')}</h2>
               <MobTable rows={stats.by_mob!} />
             </section>
           )}
           {(stats.by_consumable?.length ?? 0) > 0 && (
             <section className="card panel" data-testid="use-stats">
-              <h2>Расход за забег <span className="muted">· заряды и расходники по копиям трюма до и после; в профит не входит</span></h2>
+              <h2>{rich('stats.h_use')}</h2>
               <UseTable rows={stats.by_consumable!} />
             </section>
           )}
           <div className="grid-2">
             <section className="card panel">
-              <h2>Среднее по комнатам</h2>
+              <h2>{t('stats.h_rooms')}</h2>
               <RoomBars values={stats.room_avg_s} />
             </section>
             <section className="card panel">
-              <h2>Погода</h2>
+              <h2>{t('stats.h_weather')}</h2>
               <WeatherRows rows={stats.by_weather} />
             </section>
           </div>
           <section className="card panel">
-            <h2>Спавны <span className="muted">· время комнаты</span></h2>
+            <h2>{rich('stats.h_spawns')}</h2>
             <SpawnBars rows={stats.by_spawn} />
           </section>
           {stats.by_ship.some((r) => r.ship !== 'Неизвестно') && (
             <section className="card panel">
-              <h2>Корабли <span className="muted">· по данным ESI на входе в абисс</span></h2>
+              <h2>{rich('stats.h_ships')}</h2>
               <ShipRows rows={stats.by_ship} />
             </section>
           )}
           <div className="grid-2">
             <section className="card panel">
-              <h2>Забегов в день</h2>
+              <h2>{t('stats.h_per_day')}</h2>
               <DayColumns rows={stats.by_day} />
             </section>
             <section className="card panel">
-              <h2>Среднее время по дням</h2>
+              <h2>{t('stats.h_avg_day')}</h2>
               <DayLine rows={stats.by_day} overall={stats.avg_s} />
             </section>
           </div>
@@ -122,28 +130,24 @@ export default function StatsTab({ onSettings }: { onSettings?: () => void }) {
   );
 }
 
-const SRC_TAG: Record<string, string> = { history: 'продажи', stock: 'склад', exact: 'точно', clipboard: 'трюм' };
-const SRC_TIP: Record<string, string> = {
-  history: 'продано до подключения ESI (история кошелька)',
-  stock: 'лежало на складе в момент подключения (по Jita)',
-  exact: 'точный учёт по снимкам ассетов (по Jita или цене продажи)',
-  clipboard: 'по копиям трюма (Ctrl+C) — ESI ещё не подтвердил; подтвердит — второй раз не посчитается',
-};
+const SRCS = ['history', 'stock', 'exact', 'clipboard'];
+const srcTag = (s: string) => (SRCS.includes(s) ? t(`src.${s}`) : s);
+const srcTip = (s: string) => (SRCS.includes(s) ? t(`src.tip.${s}`) : '');
 
 /** Метка состава строки: «продажи», «склад», «точно» или их сочетание. */
 function SrcTag({ i }: { i: ProfitItem }) {
   const parts = i.parts?.length ? i.parts : [{ source: i.source === 'mixed' ? 'exact' : i.source, qty: i.qty, isk: i.isk }];
-  const label = parts.map((p) => SRC_TAG[p.source] ?? p.source).join(' + ');
-  const tip = parts.map((p) => `${SRC_TAG[p.source] ?? p.source}: ${p.qty.toLocaleString('ru-RU')} шт · ${fmtIsk(p.isk)} — ${SRC_TIP[p.source] ?? ''}`).join('\n');
+  const label = parts.map((p) => srcTag(p.source)).join(' + ');
+  const tip = parts.map((p) => t('src.line', { src: srcTag(p.source), q: fmtQtyNum(p.qty), isk: fmtIsk(p.isk), tip: srcTip(p.source) })).join('\n');
   return <span className={`src-tag${parts.length === 1 && parts[0].source === 'exact' ? ' exact' : ''}`} title={tip}>{label}</span>;
 }
 
-function ProfitBlock({ p, mode, onMode, tier, onSettings, today }: { p: ProfitReport; mode: ProfitMode; onMode: (m: ProfitMode) => void; tier: number | null; onSettings?: () => void; today?: Snapshot | null }) {
+function ProfitBlock({ p, mode, onMode, est, tier, onSettings, today }: { p: ProfitReport; mode: ProfitMode; onMode: (m: ProfitMode) => void; est: boolean; tier: number | null; onSettings?: () => void; today?: Snapshot | null }) {
   if (!p.has_data) {
     return (
       <div className="card esi-empty">
-        <span>Подключите EVE API — появятся профит по дням, ISK в час и список того, что выпало.</span>
-        {onSettings && <button className="btn" onClick={onSettings}>Настройки</button>}
+        <span>{t('stats.no_esi')}</span>
+        {onSettings && <button className="btn" onClick={onSettings}>{t('common.settings')}</button>}
       </div>
     );
   }
@@ -161,76 +165,83 @@ function ProfitBlock({ p, mode, onMode, tier, onSettings, today }: { p: ProfitRe
   const stock = p.stock;
   const baseDay = p.baseline_at ? fmtDayShort(localDay(p.baseline_at)) : null;
   const split = [
-    bd.sold ? `продано ${fmtIsk(bd.sold)}` : '',
-    bd.stock ? `на складе ${fmtIsk(bd.stock)}` : '',
-    bd.dropped ? `выпало ${fmtIsk(bd.dropped)}` : '',
-    `филаменты −${fmtIsk(bd.burned)}`,
-    bd.shared ? `доли группы ${fmtIskSigned(bd.shared)}` : '',
+    bd.sold ? t('bd.sold', { v: fmtIsk(bd.sold) }) : '',
+    bd.stock ? t('bd.stock', { v: fmtIsk(bd.stock) }) : '',
+    bd.dropped ? t('bd.dropped', { v: fmtIsk(bd.dropped) }) : '',
+    t('bd.burned', { v: fmtIsk(bd.burned) }),
+    bd.supplies ? t('bd.supplies', { v: fmtIsk(bd.supplies) }) : '',
+    bd.shared ? t('bd.shared', { v: fmtIskSigned(bd.shared) }) : '',
   ].filter(Boolean).join(' · ');
-  const hint = earned
-    ? 'Сколько заработано в каждый день игры: до подключения ESI — оценка (продажи + склад − филаменты) по времени в абиссе, после — точный учёт.'
-    : 'Реальные ISK по датам сделок: продажи лута − покупки филаментов (до подключения), после — точный учёт. Склад не учитывается.';
+  const hint = !est
+    ? t('stats.hint_exact')
+    : earned
+      ? t('stats.hint_earned')
+      : t('stats.hint_cash');
   return (
     <>
       <div className="profit-bar">
-        <div className="hint">{hint}{tier != null && <> <b>T{tier}: оценка по доле времени</b> забегов этого тира в каждом дне; предметы и филаменты — за все тиры.</>}</div>
+        <div className="hint">{hint}{tier != null && <> {rich('stats.hint_tier', { tier })}</>}</div>
         {today?.today.isk_net != null && (
           <span className="today-chip" title={dayCaption(today.today) ?? undefined}>
-            Сегодня <Popover align="right" label={<b className={`num ${today.today.isk_net >= 0 ? 'pos' : 'neg'}`}>{fmtIskSigned(today.today.isk_net)}</b>}>
+            {t('tb.today')} <Popover align="right" label={<b className={`num ${today.today.isk_net >= 0 ? 'pos' : 'neg'}`}>{fmtIskSigned(today.today.isk_net)}</b>}>
               <TodayBreakdown t={today.today} sync={today.esi_sync} now={today.now} />
             </Popover>
           </span>
         )}
-        <Segmented value={mode} onChange={onMode} options={[{ v: 'earned' as ProfitMode, label: 'Заработано' }, { v: 'cash' as ProfitMode, label: 'Деньги' }]} />
+        {est && <Segmented value={mode} onChange={onMode} options={[{ v: 'earned' as ProfitMode, label: t('stats.earned') }, { v: 'cash' as ProfitMode, label: t('stats.cash') }]} />}
       </div>
       <div className={`kpis isk${stock ? ' five' : ''}`}>
-        <Kpi label={tier != null ? `Профит · T${tier}` : 'Профит'} value={fmtIskSigned(p.isk_net)} sub={split} tone={p.isk_net >= 0 ? 'pos' : 'neg'}
-          title={earned ? 'Заработано за период: продано + лут на складе в момент подключения + выпало после − сожжённые филаменты' : 'Денежный поток: продажи и выпавшее − филаменты по датам сделок'} />
-        <Kpi label="ISK в час" value={fmtIsk(p.isk_per_hour)} sub={earned ? 'заработано / время в абиссе' : 'деньги / время в абиссе'} />
-        <Kpi label="Лут" value={fmtIsk(p.isk_in)} sub={earned ? (bd.stock ? 'продано + на складе при подключении' : 'продано + выпало по Jita') : 'продано + выпало по Jita'}
-          title={earned ? 'Продано до подключения (по цене сделок) + лут на складе в момент подключения (по Jita) + выпало после подключения' : undefined} />
-        <Kpi label="Филаменты" value={bd.burned ? '−' + fmtIsk(bd.burned) : '0'} sub={tier != null ? `доля T${tier} по времени забегов` : `${burnQty} ${plural(burnQty, 'сожжён', 'сожжено', 'сожжено')}${!earned && hasHist ? ' · до подключения — по датам покупки' : ''}`}
-          sub2={tier == null && spareQty > 0 ? `куплено впрок: ${spareQty} шт на ${fmtIsk(spareIsk)}` : undefined} />
+        <div className="kpi iskh-big" data-testid="stats-iskh" title={t('stats.iskh_title')}>
+          <span className="kpi-label">{t('stats.iskh')}{tier != null ? ` · T${tier}` : ''}</span>
+          <span className="kpi-value num">{fmtIsk(p.isk_per_hour)}</span>
+          <span className="kpi-sub">{t('stats.iskh_sub')}</span>
+        </div>
+        <Kpi label={tier != null ? `${t('stats.profit')} · T${tier}` : t('stats.profit')} value={fmtIskSigned(p.isk_net)} sub={split} tone={p.isk_net >= 0 ? 'pos' : 'neg'}
+          title={!est ? t('stats.profit_t_exact') : earned ? t('stats.profit_t_earned') : t('stats.profit_t_cash')} />
+        <Kpi label={t('loot.loot')} value={fmtIsk(p.isk_in)} sub={earned && bd.stock ? t('stats.loot_sub_stock') : t('stats.loot_sub')}
+          title={earned ? t('stats.loot_title') : undefined} />
+        <Kpi label={t('stats.filaments')} value={bd.burned ? '−' + fmtIsk(bd.burned) : '0'} sub={tier != null ? t('stats.fil_tier', { tier }) : t('stats.fil_burned', { n: burnQty }) + (!earned && hasHist ? t('stats.fil_hist') : '')}
+          sub2={tier == null && spareQty > 0 ? t('stats.spare', { n: spareQty, v: fmtIsk(spareIsk) }) : undefined} />
         {stock && (
-          <Kpi label="Лут на складе" value={fmtIsk(stock.isk)} sub={`по Jita на ${fmtTime(stock.at)}${earned ? '' : ' · не доход'}`}
-            title={earned ? 'Склад сейчас. В «Заработано» входит склад в момент подключения; выпавшее после — в точном учёте' : undefined} />
+          <Kpi label={t('stats.stock')} value={fmtIsk(stock.isk)} sub={t('stats.stock_at', { t: fmtTime(stock.at) }) + (earned ? '' : t('stats.not_income'))}
+            title={earned ? t('stats.stock_title') : undefined} />
         )}
       </div>
       <div className="grid-2">
         <section className="card panel">
-          <h2>{earned ? 'Заработано по дням' : 'Деньги по дням'} <span className="muted">· ISK{tier != null ? ` · T${tier}` : ''}</span></h2>
-          {p.days.length ? <IskColumns rows={p.days} height={290} estimate={earned} /> : <div className="empty">Пока нет данных — первый снимок ассетов только запомнил состояние.</div>}
+          <h2>{!est ? t('stats.h_profit') : earned ? t('stats.h_earned') : t('stats.h_cash')} <span className="muted">· ISK{tier != null ? ` · T${tier}` : ''}</span></h2>
+          {p.days.length ? <IskColumns rows={p.days} height={290} estimate={earned} /> : <div className="empty">{t('stats.no_days')}</div>}
           {p.days.length > 0 && (
             <div className="isk-legend">
-              <span><i className="sw" />точный учёт <b>{fmtIskSigned(p.exact.isk_net)}</b></span>
+              <span><i className="sw" />{t('stats.lg_exact')} <b>{fmtIskSigned(p.exact.isk_net)}</b></span>
               {hasHist && (earned
-                ? <span className="wrap"><i className="sw hist" /><span>оценка: продажи + склад − филаменты, распределено по времени в абиссе (до подключения{baseDay ? ` ${baseDay}` : ''})&nbsp;<b>{fmtIskSigned(p.history.isk_net)}</b></span></span>
-                : <span><i className="sw hist" />по истории продаж (до подключения{baseDay ? ` ${baseDay}` : ''})&nbsp;<b>{fmtIskSigned(p.history.isk_net)}</b></span>)}
+                ? <span className="wrap"><i className="sw hist" /><span>{t('stats.lg_est', { d: baseDay ? ` ${baseDay}` : '' })}&nbsp;<b>{fmtIskSigned(p.history.isk_net)}</b></span></span>
+                : <span><i className="sw hist" />{t('stats.lg_hist', { d: baseDay ? ` ${baseDay}` : '' })}&nbsp;<b>{fmtIskSigned(p.history.isk_net)}</b></span>)}
             </div>
           )}
         </section>
         <section className="card panel">
-          <h2>Что выпало <span className="muted">· по стоимости{tier != null ? ' · все тиры' : ''}</span></h2>
+          <h2>{t('stats.h_drops')} <span className="muted">· {t('stats.by_value')}{tier != null ? t('stats.all_tiers') : ''}</span></h2>
           <div className="loot-table">
-            <div className="loot-head"><span>Предмет</span><span className="r">Кол-во</span><span className="r">ISK</span></div>
+            <div className="loot-head"><span>{t('stats.c_item')}</span><span className="r">{t('stats.c_qty')}</span><span className="r">ISK</span></div>
             {top.map((i) => (
               <div className="loot-row" key={`l${i.type_id}`}>
                 <span className="nm stacked" title={i.name}><span className="t">{i.name}</span>{(hasHist || i.source !== 'exact') && <SrcTag i={i} />}</span>
-                <span className="r num">{i.qty.toLocaleString('ru-RU')}</span>
+                <span className="r num">{fmtQtyNum(i.qty)}</span>
                 <span className="r num isk">{fmtIsk(i.isk)}</span>
               </div>
             ))}
             {rest.length > 0 && (
-              <div className="loot-row"><span className="nm muted">Ещё {rest.length} {plural(rest.length, 'предмет', 'предмета', 'предметов')}</span><span /><span className="r num isk">{fmtIsk(restIsk)}</span></div>
+              <div className="loot-row"><span className="nm muted">{t('stats.more_items', { n: rest.length })}</span><span /><span className="r num isk">{fmtIsk(restIsk)}</span></div>
             )}
-            {loot.length === 0 && <div className="empty">За период ничего не выпало.</div>}
+            {loot.length === 0 && <div className="empty">{t('stats.no_drops')}</div>}
             {(p.mutated > 0 || p.unpriced > 0 || hasHist) && (
               <div className="loot-note">
-                {p.mutated > 0 && <>Выпало {p.mutated} {plural(p.mutated, 'мутированный модуль', 'мутированных модуля', 'мутированных модулей')} — цена не определена. </>}
-                {p.unpriced > 0 && <>Без цены: {p.unpriced} шт. </>}
+                {p.mutated > 0 && <>{t('stats.mut_dropped', { n: p.mutated })} </>}
+                {p.unpriced > 0 && <>{t('stats.unpriced', { n: p.unpriced })} </>}
                 {hasHist && (earned
-                  ? <>«продажи» — продано до подключения ESI (по цене сделки), «склад» — лежало на складе в момент подключения (по Jita), «точно» — по снимкам ассетов.</>
-                  : <>«продажи» — сделки кошелька до подключения ESI по цене продажи, «точно» — по снимкам ассетов.</>)}
+                  ? t('stats.src_note_earned')
+                  : t('stats.src_note_cash'))}
               </div>
             )}
           </div>
@@ -243,12 +254,12 @@ function ProfitBlock({ p, mode, onMode, tier, onSettings, today }: { p: ProfitRe
 }
 
 function FilamentPanel({ rows }: { rows: NonNullable<ProfitReport['filaments']> }) {
-  const t = rows.reduce((a, r) => ({ b: a.b + r.bought_isk, s: a.s + r.burned_isk }), { b: 0, s: 0 });
+  const tot = rows.reduce((a, r) => ({ b: a.b + r.bought_isk, s: a.s + r.burned_isk }), { b: 0, s: 0 });
   return (
     <section className="card panel">
-      <h2>Филаменты <span className="muted">· куплено / сожжено за период, осталось — на складе сейчас</span></h2>
+      <h2>{rich('stats.h_fils')}</h2>
       <div className="fil-table">
-        <div className="fil-head"><span>Вид</span><span className="r">Куплено</span><span className="r">На сумму</span><span className="r">Сожжено</span><span className="r">ISK</span><span className="r">Осталось</span></div>
+        <div className="fil-head"><span>{t('stats.f_kind')}</span><span className="r">{t('stats.f_bought')}</span><span className="r">{t('stats.f_spent')}</span><span className="r">{t('stats.f_burned')}</span><span className="r">ISK</span><span className="r">{t('stats.f_left')}</span></div>
         {rows.map((r) => (
           <div className="fil-row" key={r.type_id}>
             <span className="nm" title={r.label}>
@@ -259,12 +270,12 @@ function FilamentPanel({ rows }: { rows: NonNullable<ProfitReport['filaments']> 
             <span className="r num">{r.bought_isk ? fmtIsk(r.bought_isk) : '—'}</span>
             <span className="r num">{r.burned_qty || '—'}</span>
             <span className="r num isk out">{r.burned_isk ? '−' + fmtIsk(r.burned_isk) : '—'}</span>
-            <span className="r num">{r.left_qty}{r.spare_qty > 0 && <span className="spare" title={`куплено впрок: ${r.spare_qty} шт на ${fmtIsk(r.spare_isk)}`}> · впрок {r.spare_qty}</span>}</span>
+            <span className="r num">{r.left_qty}{r.spare_qty > 0 && <span className="spare" title={t('stats.spare', { n: r.spare_qty, v: fmtIsk(r.spare_isk) })}> · {t('stats.spare_short', { n: r.spare_qty })}</span>}</span>
           </div>
         ))}
-        <div className="fil-row total"><span className="nm muted">Итого</span><span /><span className="r num">{fmtIsk(t.b)}</span><span /><span className="r num isk out">−{fmtIsk(t.s)}</span><span /></div>
+        <div className="fil-row total"><span className="nm muted">{t('stats.total')}</span><span /><span className="r num">{fmtIsk(tot.b)}</span><span /><span className="r num isk out">−{fmtIsk(tot.s)}</span><span /></div>
       </div>
-      <div className="loot-note">Сожжённые до подключения ESI = куплено − осталось на складе в момент подключения (по цене покупки). Покупка сама по себе не расход: в профит идут только сожжённые.</div>
+      <div className="loot-note">{t('stats.fil_note')}</div>
     </section>
   );
 }
@@ -275,28 +286,28 @@ function StockPanel({ s, baseline, baseDay }: { s: NonNullable<ProfitReport['sto
   const fils = s.filaments.reduce((a, f) => a + f.qty, 0);
   return (
     <section className="card panel">
-      <h2>На складе <span className="muted">· оценка по Jita на {fmtTime(s.at)}{baseline != null && baseDay ? ` · при подключении ${baseDay} — ${fmtIsk(baseline)}` : ''}</span></h2>
+      <h2>{t('stats.h_stock')} <span className="muted">· {t('stats.stock_jita', { t: fmtTime(s.at) })}{baseline != null && baseDay ? t('stats.stock_base', { d: baseDay, v: fmtIsk(baseline) }) : ''}</span></h2>
       <div className="stock-panel">
         <div className="loot-table">
-          <div className="loot-head"><span>Лут</span><span className="r">Кол-во</span><span className="r">ISK</span></div>
+          <div className="loot-head"><span>{t('loot.loot')}</span><span className="r">{t('stats.c_qty')}</span><span className="r">ISK</span></div>
           {top.map((i) => (
             <div className="loot-row" key={i.type_id}>
               <span className="nm" title={i.name}>{i.name}</span>
-              <span className="r num">{i.qty.toLocaleString('ru-RU')}</span>
+              <span className="r num">{fmtQtyNum(i.qty)}</span>
               <span className="r num isk">{fmtIsk(i.isk)}</span>
             </div>
           ))}
-          {rest.length > 0 && <div className="loot-row"><span className="nm muted">Ещё {rest.length} {plural(rest.length, 'предмет', 'предмета', 'предметов')}</span><span /><span className="r num isk">{fmtIsk(rest.reduce((a, i) => a + (i.isk ?? 0), 0))}</span></div>}
-          {s.items.length === 0 && <div className="empty">Абисс-лута на складе нет.</div>}
+          {rest.length > 0 && <div className="loot-row"><span className="nm muted">{t('stats.more_items', { n: rest.length })}</span><span /><span className="r num isk">{fmtIsk(rest.reduce((a, i) => a + (i.isk ?? 0), 0))}</span></div>}
+          {s.items.length === 0 && <div className="empty">{t('stats.stock_empty')}</div>}
           {(s.mutated > 0 || s.unpriced > 0) && (
             <div className="loot-note">
-              {s.mutated > 0 && <>Мутированных модулей: {s.mutated} — без цены. </>}
-              {s.unpriced > 0 && <>Без цены: {s.unpriced} шт.</>}
+              {s.mutated > 0 && <>{t('stats.stock_mut', { n: s.mutated })} </>}
+              {s.unpriced > 0 && <>{t('stats.unpriced', { n: s.unpriced })}</>}
             </div>
           )}
         </div>
         <div>
-          <span className="lbl">Филаменты · {fils} шт.</span>
+          <span className="lbl">{t('stats.filaments')} · {t('now.pcs', { v: fils })}</span>
           <div className="stock-fils">
             {s.filaments.map((f) => (
               <span className="fil" key={f.type_id} title={f.label}>
@@ -304,7 +315,7 @@ function StockPanel({ s, baseline, baseDay }: { s: NonNullable<ProfitReport['sto
                 <span className="num">×{f.qty}</span>
               </span>
             ))}
-            {s.filaments.length === 0 && <span className="muted">Филаментов нет.</span>}
+            {s.filaments.length === 0 && <span className="muted">{t('stats.no_fils')}</span>}
           </div>
         </div>
       </div>
@@ -317,17 +328,17 @@ function TierTable({ rows }: { rows: Stats['by_tier'] }) {
   const anyIsk = rows.some((r) => r.isk_per_hour != null);
   return (
     <div className="tier-table">
-      <div className="tier-head"><span>Тир</span><span>Забегов</span><span className="r">Кол-во</span><span className="r">Среднее</span><span className="r">ISK в час</span></div>
+      <div className="tier-head"><span>{t('stats.c_tier')}</span><span>{t('now.k_runs')}</span><span className="r">{t('stats.c_qty')}</span><span className="r">{t('now.k_avg')}</span><span className="r">{t('stats.iskh')}</span></div>
       {rows.map((r) => (
         <div className="tier-row" key={`${r.tier}|${r.weather}`}>
-          <span>{r.tier == null ? <span className="muted">Тир неизвестен{r.weather ? ` · ${WEATHER_RU[r.weather] ?? r.weather}` : ''}</span> : <TierChip tier={r.tier} source="manual" weather={r.weather} title={`T${r.tier} ${r.weather ?? ''}`} />}</span>
+          <span>{r.tier == null ? <span className="muted">{t('tier.unknown')}{r.weather ? ` · ${weatherName(r.weather)}` : ''}</span> : <TierChip tier={r.tier} source="manual" weather={r.weather} title={`T${r.tier} ${r.weather ?? ''}`} />}</span>
           <div className="track"><div className="fill" style={{ width: `${(r.runs / max) * 100}%` }} /></div>
           <span className="r num">{r.runs}</span>
           <span className="r num">{fmtShort(r.avg_s)}</span>
           <span className="r num">{fmtIsk(r.isk_per_hour)}</span>
         </div>
       ))}
-      {anyIsk && <div className="tier-note">ISK в час по тиру — доля дневного профита (ESI) пропорционально времени забегов этого тира.</div>}
+      {anyIsk && <div className="tier-note">{t('stats.tier_note')}</div>}
     </div>
   );
 }
@@ -337,29 +348,29 @@ function FitTable({ rows }: { rows: NonNullable<Stats['by_fit']> }) {
   const anyIsk = rows.some((r) => r.isk_per_hour != null);
   return (
     <div className="fit-table">
-      <div className="fit-thead"><span>Корабль</span><span>Фит</span><span className="r">Забегов</span><span className="r">Среднее</span><span className="r">Лучший</span><span className="r">ISK в час</span></div>
+      <div className="fit-thead"><span>{t('stats.c_ship')}</span><span>{t('fit.fit')}</span><span className="r">{t('now.k_runs')}</span><span className="r">{t('now.k_avg')}</span><span className="r">{t('stats.k_best')}</span><span className="r">{t('stats.iskh')}</span></div>
       {rows.map((r, i) => {
         const cont = i > 0 && rows[i - 1].ship === r.ship;
         return (
           <div key={r.fit_hash}>
             <div className="fit-trow">
-              <span className={`ship${cont ? ' cont' : ''}`} title={r.ship}>{cont ? '〃' : r.ship}</span>
+              <span className={`ship${cont ? ' cont' : ''}`} title={shipName(r.ship)}>{cont ? '〃' : shipName(r.ship)}</span>
               <span className="fitc">
-                <button className={`chip tier click${open === r.fit_hash ? ' sure' : ''}`} onClick={() => setOpen(open === r.fit_hash ? null : r.fit_hash)} title="Показать фит">
+                <button className={`chip tier click${open === r.fit_hash ? ' sure' : ''}`} onClick={() => setOpen(open === r.fit_hash ? null : r.fit_hash)} title={t('stats.show_fit')}>
                   <b>{fitShort(r.fit_hash)}</b>
                 </button>
-                {r.diff && <span className="diff" title={r.diff}>{r.diff.split(/ (?=[+−])/).map((d, k) => <span key={k} className={d.startsWith('+') ? 'add' : d.startsWith('−') ? 'del' : ''}>{d}</span>)}</span>}
+                {r.diff && <span className="diff" title={fitDiff(r.diff)}>{fitDiff(r.diff).split(/ (?=[+−])/).map((d, k) => <span key={k} className={d.startsWith('+') ? 'add' : d.startsWith('−') ? 'del' : ''}>{d}</span>)}</span>}
               </span>
               <span className="r num">{r.runs}</span>
               <span className="r num">{fmtShort(r.avg_s)}</span>
               <span className="r num">{fmtShort(r.best_s)}</span>
               <span className="r num">{fmtIsk(r.isk_per_hour)}</span>
             </div>
-            {open === r.fit_hash && <div className="fit-open"><FitPanel hash={r.fit_hash} title="Фит" /></div>}
+            {open === r.fit_hash && <div className="fit-open"><FitPanel hash={r.fit_hash} title={t('fit.fit')} /></div>}
           </div>
         );
       })}
-      <div className="fit-note">Фиты одного корабля сравниваются с самым частым: «+» — добавлено, «−» — убрано.{anyIsk ? ' ISK в час — доля дневного профита (ESI) пропорционально времени забегов с этим фитом.' : ''}</div>
+      <div className="fit-note">{t('stats.fit_note')}{anyIsk ? t('stats.fit_note_isk') : ''}</div>
     </div>
   );
 }
@@ -373,14 +384,14 @@ function UseTable({ rows }: { rows: UseStat[] }) {
       {[...groups.values()].map((g) => (
         <div key={`${g[0].ship}|${g[0].tier}`} className="use-group">
           <div className="use-gh">
-            <b>{g[0].ship}</b>
-            {g[0].tier != null ? <TierChip tier={g[0].tier} source="manual" short /> : <span className="muted">тир ?</span>}
-            <span className="muted">{g[0].runs} {plural(g[0].runs, 'забег', 'забега', 'забегов')} с копиями трюма{g[0].runs < MIN_SUPPLY_RUNS ? ' · мало данных для предупреждений' : ''}</span>
+            <b>{shipName(g[0].ship)}</b>
+            {g[0].tier != null ? <TierChip tier={g[0].tier} source="manual" short /> : <span className="muted">{t('stats.tier_q')}</span>}
+            <span className="muted">{t('stats.use_runs', { n: g[0].runs })}{g[0].runs < MIN_SUPPLY_RUNS ? t('stats.use_few') : ''}</span>
           </div>
-          <div className="use-row use-head"><span>Расходник</span><span className="r">Среднее</span><span className="r">Максимум</span><span className="r" title="9 забегов из 10 тратили не больше">p90</span></div>
+          <div className="use-row use-head"><span>{t('now.st_item')}</span><span className="r">{t('now.k_avg')}</span><span className="r">{t('stats.c_max')}</span><span className="r" title={t('stats.p90_title')}>p90</span></div>
           {[...g].sort((a, b) => b.avg - a.avg).map((r) => (
             <div key={r.type_id} className="use-row">
-              <span className="t">{r.name} <span className="muted">· {KIND_RU[r.kind]}</span></span>
+              <span className="t">{r.name} <span className="muted">· {kindLabel(r.kind)}</span></span>
               <span className="r num">{fmtAvg(r.avg)}</span>
               <span className="r num">{fmtNum(r.max)}</span>
               <span className="r num muted">{fmtNum(r.p90)}</span>
@@ -388,7 +399,7 @@ function UseTable({ rows }: { rows: UseStat[] }) {
           ))}
         </div>
       ))}
-      <div className="tier-note">Расход — убыль в трюме между копиями до входа и после выхода (заряженное в оружие копия не видит: смена заряда не считается расходом). Предупреждение «может не хватить» — от {MIN_SUPPLY_RUNS} забегов: по максимуму, с 5 забегов — p90 × 1,1.</div>
+      <div className="tier-note">{t('stats.use_note', { n: MIN_SUPPLY_RUNS })}</div>
     </div>
   );
 }
@@ -398,13 +409,13 @@ function MobTable({ rows }: { rows: NonNullable<Stats['by_mob']> }) {
   const [all, setAll] = useState(false);
   const shown = all ? rows : rows.slice(0, 15);
   const max = Math.max(...rows.map((r) => r.danger), 1);
-  const k = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(1).replace('.', ',')}к` : String(Math.round(n)));
+  const k = (n: number) => (n >= 1000 ? t('num.k', { v: fmtDec(n / 1000, 1) }) : String(Math.round(n)));
   return (
     <div className="mob-table">
       <div className="mob-head">
-        <span>Моб</span><span className="r">Комнат</span><span className="r" title="Средний урон по нам за комнату">Урон по нам</span>
-        <span className="r" title="Средний нейт за комнату, ГДж">Нейт, ГДж</span><span className="r" title="Доля комнат, где скрамил нас">Скрам</span>
-        <span className="r" title="Наш средний урон по нему за комнату">Наш урон</span><span>Способности <span className="muted">(ⓘ справочник)</span></span>
+        <span>{t('th.mob')}</span><span className="r">{t('stats.m_rooms')}</span><span className="r" title={t('stats.m_in_t')}>{t('stats.m_in')}</span>
+        <span className="r" title={t('stats.m_neut_t')}>{t('stats.m_neut')}</span><span className="r" title={t('stats.m_scram_t')}>{t('stats.m_scram')}</span>
+        <span className="r" title={t('stats.m_out_t')}>{t('stats.m_out')}</span><span>{rich('stats.m_abil')}</span>
       </div>
       {shown.map((r) => {
         const nolog = r.rooms_logged === 0;
@@ -419,13 +430,13 @@ function MobTable({ rows }: { rows: NonNullable<Stats['by_mob']> }) {
             <span className="r num">{nolog || !r.scram_share ? '—' : `${Math.round(r.scram_share * 100)}%`}</span>
             <span className="r num">{nolog ? '—' : k(r.dmg_out_avg)}</span>
             <span className="mob-abil">
-              {r.abilities.length ? r.abilities.map((a) => <span key={a} className="th-tag ref" title="по справочнику">ⓘ {THREAT_LABEL[a]}</span>) : <span className="muted">—</span>}
+              {r.abilities.length ? r.abilities.map((a) => <span key={a} className="th-tag ref" title={t('th.by_ref')}>ⓘ {threatLabel(a)}</span>) : <span className="muted">—</span>}
             </span>
           </div>
         );
       })}
-      {rows.length > 15 && <button className="btn ghost sm mob-more" onClick={() => setAll(!all)}>{all ? 'Свернуть' : `Ещё ${rows.length - 15}`}</button>}
-      <div className="tier-note">Нейт, урон и скрам — по журналу боя (у забегов до этой версии их нет — «—»). Сетки, пейнтеры, дампы и ремонт своих в журнал не пишутся — это справочник (EVE University, Signal Cartel wiki).</div>
+      {rows.length > 15 && <button className="btn ghost sm mob-more" onClick={() => setAll(!all)}>{all ? t('common.collapse') : t('common.more', { n: rows.length - 15 })}</button>}
+      <div className="tier-note">{t('stats.mob_note')}</div>
     </div>
   );
 }

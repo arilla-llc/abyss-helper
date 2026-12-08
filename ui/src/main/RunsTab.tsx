@@ -3,7 +3,9 @@ import type { Enemy, EsiSyncInfo, RoomSummary, RunSummary } from '../types';
 import { getRuns, getSnapshot, setGroupSplit, setRunShare, setRunTier } from '../api';
 import { FilamentGrid, StatusChip, TierChip, WeatherChip } from '../common';
 import { parseFilament } from '../tiers';
-import { fmtDate, fmtIsk, fmtIskSigned, fmtNum, fmtShort, fmtTime, fmtWeekday, localDay, plural } from '../format';
+import { fmtDate, fmtIsk, fmtIskSigned, fmtNum, fmtShort, fmtTime, fmtWeekday, localDay } from '../format';
+import { t } from '../i18n';
+import { shareLabel } from '../rust';
 import { MobAbilities } from '../threats';
 import { CopiesNote, LootItems, LootSummary, lootSource, mineNet } from '../loot';
 import { IconChevron } from '../icons';
@@ -24,13 +26,13 @@ function roomLabel(spawn: string, frac: number): string {
 /** Комнаты полосками пропорционально длительности на шкале 20 минут. */
 export function RoomStrip({ run, labels = true }: { run: RunSummary; labels?: boolean }) {
   return (
-    <div className="strip" title="Шкала — 20 минут">
+    <div className="strip" title={t('runs.strip_title')}>
       {run.rooms.map((r) => (
         <div
           key={r.idx}
           className={`seg-room r${r.idx}${r.duration_s >= 360 ? ' long' : ''}`}
           style={{ width: `${(r.duration_s / LIMIT) * 100}%` }}
-          title={`Комната ${r.idx}: ${r.spawn} — ${fmtShort(r.duration_s)}`}
+          title={t('runs.room_title', { n: r.idx, spawn: r.spawn, t: fmtShort(r.duration_s) })}
         >
           {labels && <span>{roomLabel(r.spawn, r.duration_s / LIMIT)}</span>}
         </div>
@@ -52,22 +54,22 @@ function enemiesShort(room: RoomSummary) {
   const e = roomEnemies(room);
   if (!e.length) return '—';
   const first = e.slice(0, 2).map((x) => x.name).join(', ');
-  return `${e.length} ${plural(e.length, 'тип', 'типа', 'типов')} · ${first}${e.length > 2 ? ', …' : ''}`;
+  return `${t('runs.types', { n: e.length })} · ${first}${e.length > 2 ? ', …' : ''}`;
 }
 
 /** Итог забега в строке списка. */
 function NetCell({ r }: { r: RunSummary }) {
   const l = r.loot;
-  if (!l) return <span className="net num muted" title="Нет данных о луте — забег до подключения ESI">—</span>;
-  if (l.attribution === 'pending') return <span className="net num muted" title="Ждём синхронизацию ESI">…</span>;
+  if (!l) return <span className="net num muted" title={t('runs.net_none')}>—</span>;
+  if (l.attribution === 'pending') return <span className="net num muted" title={t('runs.net_pending')}>…</span>;
   const mark = l.attribution === 'split' ? '≈' : '';
   const net = mineNet(l);
-  const tip = `Лут +${fmtIsk(l.isk_loot)} · филамент −${fmtIsk(l.isk_burned)} — ${lootSource(l, null, '')}`
-    + (l.isk_mine != null ? `\nИтог забега ${fmtIskSigned(l.isk_net)} · ваша доля ${l.share_label ?? ''}: ${fmtIskSigned(l.isk_mine)}` : '');
+  const tip = `${t('loot.loot')} +${fmtIsk(l.isk_loot)} · ${t('loot.filament')} −${fmtIsk(l.isk_burned)}${l.isk_supplies ? ` · ${t('loot.supplies')} −${fmtIsk(l.isk_supplies)}` : ''} — ${lootSource(l, null, '')}`
+    + (l.isk_mine != null ? '\n' + t('runs.net_share', { net: fmtIskSigned(l.isk_net), s: shareLabel(l.share_label), mine: fmtIskSigned(l.isk_mine) }) : '');
   return (
     <span className={`net num ${net >= 0 ? 'pos' : 'neg'}`} title={tip}>
       {l.isk_mine != null && <i className="share-mark">{l.share_label?.split(' ')[0]}</i>}
-      {mark}{fmtIskSigned(net)}{l.attribution === 'clipboard' && <i className="clip-mark" title="Точно по копиям трюма">✓</i>}
+      {mark}{fmtIskSigned(net)}{l.attribution === 'clipboard' && <i className="clip-mark" title={t('runs.clip_mark')}>✓</i>}
     </span>
   );
 }
@@ -79,11 +81,11 @@ function GroupBox({ r, onChange }: { r: RunSummary; onChange: () => void }) {
   const pick = (m: 'split' | 'own') => setGroupSplit(g.id, m).then(onChange).catch(console.error);
   return (
     <div className="rd-group">
-      <span className="lbl">Забег группой</span>
+      <span className="lbl">{t('runs.group')}</span>
       <b>{g.chars.join(' + ')}</b>
-      <span className="muted">· время группы <span className="num">{fmtShort(g.duration_s)}</span>{g.isk_net != null && <> · общий итог <b className={`num ${g.isk_net >= 0 ? 'pos' : 'neg'}`}>{fmtIskSigned(g.isk_net)}</b></>}</span>
+      <span className="muted">· {t('runs.group_time')} <span className="num">{fmtShort(g.duration_s)}</span>{g.isk_net != null && <> · {t('runs.group_net')} <b className={`num ${g.isk_net >= 0 ? 'pos' : 'neg'}`}>{fmtIskSigned(g.isk_net)}</b></>}</span>
       <span className="spacer" />
-      <Segmented value={g.split ?? 'own'} onChange={pick} options={[{ v: 'split' as const, label: `Делить на ${g.run_ids.length}` }, { v: 'own' as const, label: 'У каждого свой' }]} />
+      <Segmented value={g.split ?? 'own'} onChange={pick} options={[{ v: 'split' as const, label: t('ov.split_n', { n: g.run_ids.length }) }, { v: 'own' as const, label: t('ov.split_own') }]} />
     </div>
   );
 }
@@ -94,18 +96,18 @@ function ShareBox({ r, onChange }: { r: RunSummary; onChange: () => void }) {
   const size = p?.size ?? null;
   const own = r.group?.run_ids.length ?? 1;
   const set = (n: number | null) => setRunShare(r.id, n).then(onChange).catch(console.error);
-  const seen = p?.others.length ? `видны: ${p.others.join(', ')}` : p?.sources.length ? 'флот (ESI / чат флота)' : null;
+  const seen = p?.others.length ? t('runs.seen', { who: p.others.join(', ') }) : p?.sources.length ? t('runs.seen_fleet') : null;
   return (
     <div className="rd-share">
-      <span className="lbl">Делили лут</span>
+      <span className="lbl">{t('runs.shared')}</span>
       <div className="seg-mini">
         {[1, 2, 3, 4, 5].filter((n) => n >= own).map((n) => (
-          <button key={n} className={(size ?? own) === n ? 'on' : ''} onClick={() => set(n)} title={n === own ? 'Только свои окна' : `Ваша доля ${own}/${n}`}>{n}</button>
+          <button key={n} className={(size ?? own) === n ? 'on' : ''} onClick={() => set(n)} title={n === own ? t('runs.own_only') : t('ov.share_n', { s: `${own}/${n}` })}>{n}</button>
         ))}
       </div>
-      {size != null && size > own && <span className="share-tag">ваша доля {own}/{size}</span>}
-      {seen && <span className="muted">· похоже на группу — {seen}</span>}
-      {size != null && <button className="link-btn" onClick={() => set(null)}>сбросить</button>}
+      {size != null && size > own && <span className="share-tag">{t('loot.your_share', { s: `${own}/${size}` })}</span>}
+      {seen && <span className="muted">· {t('runs.looks_group', { seen })}</span>}
+      {size != null && <button className="link-btn" onClick={() => set(null)}>{t('runs.reset')}</button>}
     </div>
   );
 }
@@ -116,7 +118,7 @@ function LootBlock({ r, sync, now, onChange }: { r: RunSummary; sync: EsiSyncInf
     <div className="rd-loot">
       <GroupBox r={r} onChange={onChange} />
       <div className="rd-loot-head">
-        {l && l.attribution !== 'pending' ? <LootSummary l={l} /> : <span className="muted">{l ? 'Лут появится после синхронизации ESI' : 'Лут: нет данных'}</span>}
+        {l && l.attribution !== 'pending' ? <LootSummary l={l} /> : <span className="muted">{l ? t('runs.loot_after_sync') : t('runs.loot_none')}</span>}
       </div>
       <div className="loot-src"><i className={`src-dot ${l?.attribution ?? 'none'}`} /><span>{lootSource(l, sync, now)}</span></div>
       {l && l.attribution !== 'pending' && <LootItems l={l} />}
@@ -162,19 +164,19 @@ export default function RunsTab() {
   return (
     <div className="page">
       <PageHead
-        title="Забеги"
-        sub={runs ? `${runs.length} ${plural(runs.length, 'забег', 'забега', 'забегов')} в истории` : '…'}
+        title={t('nav.runs')}
+        sub={runs ? t('runs.in_history', { n: runs.length }) : '…'}
         right={chars.length > 1 && (
-          <Segmented value={who} onChange={setWho} options={[{ v: 0, label: 'Все' }, ...chars.map(([id, n]) => ({ v: id, label: n }))]} />
+          <Segmented value={who} onChange={setWho} options={[{ v: 0, label: t('common.all') }, ...chars.map(([id, n]) => ({ v: id, label: n }))]} />
         )}
       />
       <div className="legend-row">
-        <span><i className="sw r1" />Комната 1</span>
-        <span><i className="sw r2" />Комната 2</span>
-        <span><i className="sw r3" />Комната 3</span>
-        <span className="muted">· длина полосы — доля от 20 минут · справа итог ISK: ✓ точно по трюму, ≈ поделено между забегами, ⅓ — ваша доля в группе</span>
+        <span><i className="sw r1" />{t('ov.room')} 1</span>
+        <span><i className="sw r2" />{t('ov.room')} 2</span>
+        <span><i className="sw r3" />{t('ov.room')} 3</span>
+        <span className="muted">· {t('runs.legend')}</span>
       </div>
-      {runs && runs.length === 0 && <div className="empty card">Забегов пока нет. Они появятся, как только трекер увидит вход в абисс в логах.</div>}
+      {runs && runs.length === 0 && <div className="empty card">{t('runs.empty')}</div>}
       {days.map(([day, list]) => {
         const comp = list.filter((r) => r.status === 'completed');
         const avg = comp.length ? comp.reduce((a, r) => a + r.duration_s, 0) / comp.length : null;
@@ -183,7 +185,7 @@ export default function RunsTab() {
             <header className="day-head">
               <b>{fmtDate(day + 'T12:00:00')}</b><span className="muted">{fmtWeekday(day)}</span>
               <span className="spacer" />
-              <span className="muted">{list.length} {plural(list.length, 'забег', 'забега', 'забегов')}{avg != null && <> · ср. <span className="num">{fmtShort(avg)}</span></>}</span>
+              <span className="muted">{t('runs.n', { n: list.length })}{avg != null && <> · {t('ov.avg')} <span className="num">{fmtShort(avg)}</span></>}</span>
             </header>
             <div className="card runs">
               {list.map((r) => (
@@ -192,10 +194,10 @@ export default function RunsTab() {
                     onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setOpen(open === r.id ? null : r.id); } }}>
                     <IconChevron size={14} className="chev" />
                     <span className="num t">{fmtTime(r.started_at)}</span>
-                    <span className="char">{r.char_name}{r.group_id && <small className="grp-tag" title="Забег группой своих окон">👥 {r.group?.run_ids.length ?? 2}</small>}{r.ship_name && <small className="fit-tag" title={r.fit_stale && !r.fit_hash ? 'Фит не снят — уточнится после синхронизации ассетов' : undefined}>{shipFitLabel(r)}</small>}</span>
+                    <span className="char">{r.char_name}{r.group_id && <small className="grp-tag" title={t('runs.grp_title')}>👥 {r.group?.run_ids.length ?? 2}</small>}{r.ship_name && <small className="fit-tag" title={r.fit_stale && !r.fit_hash ? t('runs.fit_stale') : undefined}>{shipFitLabel(r)}</small>}</span>
                     <span className="st"><StatusChip status={r.status} /></span>
                     <span className="tr"><TierChip tier={r.tier} source={r.tier_source} weather={r.weather} filament={r.filament} short
-                      title={r.tier == null ? 'Тир неизвестен — нажмите, чтобы указать' : undefined}
+                      title={r.tier == null ? t('runs.tier_set') : undefined}
                       onClick={() => setEdit(edit === r.id ? null : r.id)} /></span>
                     <span className="wt"><WeatherChip weather={r.weather} level={r.weather_level} short /></span>
                     <RoomStrip run={r} />
@@ -204,7 +206,7 @@ export default function RunsTab() {
                   </div>
                   {r.filament_candidates.length > 0 && edit !== r.id && (
                     <div className="run-cands">
-                      <span className="muted">Филамент по ESI — один из:</span>
+                      <span className="muted">{t('runs.cands')}</span>
                       {r.filament_candidates.map((c) => {
                         const f = parseFilament(c);
                         return (
@@ -216,14 +218,14 @@ export default function RunsTab() {
                   {edit === r.id && (
                     <div className="run-tier-edit">
                       <div className="rte-head">
-                        <b>Филамент забега</b>
-                        <span className="muted">{r.tier_source === 'manual' ? 'выбран вручную' : r.tier_source === 'esi' ? 'по ESI' : r.tier_source === 'overmind' ? 'сейчас — по Овермайнду' : 'тир не определён'}</span>
+                        <b>{t('runs.fil_head')}</b>
+                        <span className="muted">{t(`runs.fil_src.${r.tier_source === 'manual' || r.tier_source === 'esi' || r.tier_source === 'overmind' ? r.tier_source : 'none'}`)}</span>
                         <span className="spacer" />
-                        <button className="btn ghost sm" onClick={() => setEdit(null)}>Закрыть</button>
+                        <button className="btn ghost sm" onClick={() => setEdit(null)}>{t('common.close')}</button>
                       </div>
                       {r.filament_candidates.length > 0 && (
                         <div className="run-cands inline">
-                          <span className="muted">Варианты по ESI:</span>
+                          <span className="muted">{t('runs.cands_esi')}</span>
                           {r.filament_candidates.map((c) => {
                             const f = parseFilament(c);
                             return <button key={c} className="cand" disabled={!f} onClick={() => f && saveTier(r.id, f.tier, f.weather)}>{c}</button>;
@@ -233,12 +235,12 @@ export default function RunsTab() {
                       <FilamentGrid value={r.tier != null && r.tier_source === 'manual' ? { tier: r.tier, weather: r.weather } : null}
                         onPick={(t, w) => saveTier(r.id, t, w)}
                         onReset={r.tier_source === 'manual' ? () => saveTier(r.id, null, null) : undefined}
-                        resetLabel="Сбросить — определять автоматически" />
+                        resetLabel={t('runs.tier_reset')} />
                     </div>
                   )}
                   {open === r.id && (
                     <div className="run-detail">
-                      <div className="rd-head"><span>#</span><span>Спавн</span><span>Враги</span><span className="r">Время</span><span className="r">Нанесено</span><span className="r">Получено</span></div>
+                      <div className="rd-head"><span>#</span><span>{t('runs.h_spawn')}</span><span>{t('runs.h_enemies')}</span><span className="r">{t('runs.h_time')}</span><span className="r">{t('runs.h_out')}</span><span className="r">{t('runs.h_in')}</span></div>
                       {r.rooms.map((room) => {
                         const k = `${r.id}:${room.idx}`;
                         const on = rooms.has(k);
@@ -247,7 +249,7 @@ export default function RunsTab() {
                           <Fragment key={room.idx}>
                             <div className={`rd-row click${on ? ' open' : ''}`} role="button" tabIndex={0} onClick={() => toggleRoom(k)}
                               onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggleRoom(k); } }}
-                              title={on ? 'Свернуть' : 'Показать всех врагов'}>
+                              title={on ? t('common.collapse') : t('runs.show_enemies')}>
                               <span><i className={`sw r${room.idx}`} />{room.idx}</span>
                               <b>{room.spawn}</b>
                               <span className="muted en"><IconChevron size={11} className="rchev" />{enemiesShort(room)}</span>
@@ -257,26 +259,26 @@ export default function RunsTab() {
                             </div>
                             {on && (
                               <div className="rd-enemies">
-                                <div className="re-head"><span>Враг</span><span>Что делает</span><span className="r">Наши попадания</span><span className="r">По нам</span></div>
+                                <div className="re-head"><span>{t('runs.e_enemy')}</span><span>{t('runs.e_does')}</span><span className="r">{t('runs.e_hits')}</span><span className="r">{t('runs.e_in')}</span></div>
                                 {en.map((e) => (
                                   <div className="re-row" key={e.name}>
                                     <span className="en-name">{e.name}</span>
                                     <span className="re-abil"><MobAbilities e={e} /></span>
                                     <span className="r num">{e.hits_out || e.hits_in ? fmtNum(e.hits_out) : '—'}</span>
-                                    <span className="r num" title={e.dmg_in ? `${fmtNum(e.hits_in)} попаданий` : undefined}>{e.dmg_in ? fmtNum(e.dmg_in) : e.hits_out || e.hits_in ? fmtNum(e.hits_in) : '—'}</span>
+                                    <span className="r num" title={e.dmg_in ? t('runs.hits', { n: e.hits_in, v: fmtNum(e.hits_in) }) : undefined}>{e.dmg_in ? fmtNum(e.dmg_in) : e.hits_out || e.hits_in ? fmtNum(e.hits_in) : '—'}</span>
                                   </div>
                                 ))}
-                                {en.length === 0 && <div className="re-row"><span className="muted">Боя не было</span></div>}
+                                {en.length === 0 && <div className="re-row"><span className="muted">{t('runs.no_fight')}</span></div>}
                               </div>
                             )}
                           </Fragment>
                         );
                       })}
                       <div className="rd-foot muted">
-                        {r.ship_name && <>Корабль {r.ship_name} · </>}Вход {fmtTime(r.started_at)} · выход {fmtTime(r.ended_at)} · получено урона {fmtNum(r.dmg_in)}
+                        {r.ship_name && <>{t('runs.ship', { s: r.ship_name })} · </>}{t('runs.foot', { a: fmtTime(r.started_at), b: fmtTime(r.ended_at), d: fmtNum(r.dmg_in) })}
                       </div>
                       <LootBlock r={r} sync={sync.s} now={sync.now} onChange={reload} />
-                      {(r.fit_hash || r.ship_item_id) && <FitPanel hash={r.fit_hash} stale={r.fit_stale} title="Фит на входе" />}
+                      {(r.fit_hash || r.ship_item_id) && <FitPanel hash={r.fit_hash} stale={r.fit_stale} title={t('fit.entry')} />}
                     </div>
                   )}
                 </Fragment>

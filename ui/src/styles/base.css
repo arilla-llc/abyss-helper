@@ -29,34 +29,34 @@
   --neutral-soft: rgba(15, 18, 40, 0.06);
 
   --r-sm: 8px; --r: 12px; --r-lg: 16px;
-  color-scheme: light dark;
+  color-scheme: light;
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #101116;
-    --bg-grad-1: rgba(120, 119, 255, 0.10);
-    --bg-grad-2: rgba(56, 189, 248, 0.05);
-    --surface: rgba(30, 31, 40, 0.62);
-    --surface-solid: #1b1c24;
-    --surface-2: rgba(255, 255, 255, 0.035);
-    --surface-hover: rgba(255, 255, 255, 0.055);
-    --border: rgba(255, 255, 255, 0.07);
-    --border-strong: rgba(255, 255, 255, 0.13);
-    --text: #ececf1;
-    --text-2: #a3a5b3;
-    --text-3: #6f7180;
-    --accent: #9394f7;
-    --accent-soft: rgba(147, 148, 247, 0.14);
-    --accent-2: #5d5ec4;
-    --grid: rgba(255, 255, 255, 0.06);
-    --shadow: 0 1px 2px rgba(0, 0, 0, 0.3), 0 8px 24px -8px rgba(0, 0, 0, 0.4);
-    --shadow-lg: 0 2px 6px rgba(0, 0, 0, 0.3), 0 24px 48px -16px rgba(0, 0, 0, 0.55);
-    --ok: #3ad29a;   --ok-soft: rgba(58, 210, 154, 0.13);
-    --tight: #f5bd3c; --tight-soft: rgba(245, 189, 60, 0.13);
-    --danger: #ff6b6b; --danger-soft: rgba(255, 107, 107, 0.14);
-    --neutral-soft: rgba(255, 255, 255, 0.06);
-  }
+/* тёмная тема: Settings.theme = dark (по умолчанию) или system + тёмная ОС; оверлей — всегда */
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #101116;
+  --bg-grad-1: rgba(120, 119, 255, 0.10);
+  --bg-grad-2: rgba(56, 189, 248, 0.05);
+  --surface: rgba(30, 31, 40, 0.62);
+  --surface-solid: #1b1c24;
+  --surface-2: rgba(255, 255, 255, 0.035);
+  --surface-hover: rgba(255, 255, 255, 0.055);
+  --border: rgba(255, 255, 255, 0.07);
+  --border-strong: rgba(255, 255, 255, 0.13);
+  --text: #ececf1;
+  --text-2: #a3a5b3;
+  --text-3: #6f7180;
+  --accent: #9394f7;
+  --accent-soft: rgba(147, 148, 247, 0.14);
+  --accent-2: #5d5ec4;
+  --grid: rgba(255, 255, 255, 0.06);
+  --shadow: 0 1px 2px rgba(0, 0, 0, 0.3), 0 8px 24px -8px rgba(0, 0, 0, 0.4);
+  --shadow-lg: 0 2px 6px rgba(0, 0, 0, 0.3), 0 24px 48px -16px rgba(0, 0, 0, 0.55);
+  --ok: #3ad29a;   --ok-soft: rgba(58, 210, 154, 0.13);
+  --tight: #f5bd3c; --tight-soft: rgba(245, 189, 60, 0.13);
+  --danger: #ff6b6b; --danger-soft: rgba(255, 107, 107, 0.14);
+  --neutral-soft: rgba(255, 255, 255, 0.06);
 }
 
 *, *::before, *::after { box-sizing: border-box; }
@@ -100,10 +100,8 @@ html[data-route="main"] body { background: var(--bg); }
 .chip.weather.w-firestorm { color: #f0703c; background: rgba(240, 112, 60, 0.13); }
 .chip.weather.w-exotic { color: #c461d9; background: rgba(196, 97, 217, 0.13); }
 .chip.weather.w-gamma { color: #c3a515; background: rgba(195, 165, 21, 0.14); }
-@media (prefers-color-scheme: dark) {
-  .chip.weather.w-electrical { color: #8eb0ff; }
-  .chip.weather.w-dark { color: #b3a9ff; }
-}
+:root[data-theme="dark"] .chip.weather.w-electrical { color: #8eb0ff; }
+:root[data-theme="dark"] .chip.weather.w-dark { color: #b3a9ff; }
 .chip.status.s-completed { color: var(--ok); background: var(--ok-soft); }
 .chip.status.s-single_room { color: var(--tight); background: var(--tight-soft); }
 .chip.status.s-unclear { color: var(--text-2); background: var(--neutral-soft); }

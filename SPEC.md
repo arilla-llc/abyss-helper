@@ -2,7 +2,7 @@
 
 Десктоп-приложение для Windows (Tauri 2 + React + TypeScript, ядро на Rust). Ставится на игровой комп,
 читает логи EVE в реальном времени и показывает таймер абисса, текущую комнату, прогноз и статистику.
-Язык интерфейса — русский.
+Интерфейс многоязычный (en — основной, ru, de, fr, es, ja, ko, zh), см. «Язык интерфейса».
 
 ## Структура репозитория
 
@@ -21,7 +21,12 @@ ui/                  — фронтенд React + Vite + TS (оба окна: ov
   Ctrl+Shift+A — переключить «клики сквозь окно» (`set_click_through`).
   Кнопка «×» в шапке, пункт трея «Показать/Скрыть оверлей», кнопка «Оверлей: показать/скрыть» в главном окне и
   Ctrl+Shift+O — показать/скрыть (`set_overlay_visible`); видимость хранится в `overlay.json` (`{x, y, hidden}`).
-  Кнопка «T5 Эл» в шапке — меню «Сейчас жгу» (тир 0–6 × тип, «Сбросить»). Первые 60 с забега в карточке — ряд
+- `main` — главное окно (`index.html#/main`, вкладка «Сейчас»). С 0.2.1 **показывается при запуске** (show + focus);
+  `Settings.start_minimized` («Запускать свёрнутым в трей») — только оверлей и трей. Самый первый запуск (нет
+  `settings.json`) — всегда главное окно и `first_run = true`: на «Сейчас» блок «первый запуск» (логи найдены/нет +
+  выбор папки `pick_logs_dir`, «Войти через EVE», подсказки Ctrl+Shift+A/O, трей), скрывается «Понятно»
+  (`first_run = false`). Повторный запуск exe (single-instance) — показать и сфокусировать главное окно.
+  Кнопка звука в шапке — вкл/выкл звуковых уведомлений (`sounds.enabled`). Кнопка «T5 Эл» в шапке — меню «Сейчас жгу» (тир 0–6 × тип, «Сбросить»). Первые 60 с забега в карточке — ряд
   из 2–4 чипов «филамент?» (выбранный, недавние, из ассетов ESI); клик — для этого забега и дальше.
 - `main` — большое окно 1100×720, обычное. URL `index.html#/main`. Вкладки: «Сейчас», «Забеги», «Статистика», «Настройки».
   «Сейчас» — экран между забегами (не дубль оверлея): персонаж в абиссе — одна строка «в абиссе, комната 2/3 · см.
@@ -29,9 +34,11 @@ ui/                  — фронтенд React + Vite + TS (оба окна: ov
   последнего забега, ✓/✗ филамент («сейчас жгу») и сколько таких (копия трюма / ассеты ESI), ✓/✗ EVE API, корабль ·
   фит (раскрывается «Фит» со слотами и «Копировать EFT»), ⚠ хватит ли зарядов (см. «Расход зарядов»); «Последний
   забег» — итог (лут / филамент / итог, источник), полоски времени комнат, кто скрамил/нейтил (`RoomSummary.threats`),
-  расход за забег, фит; «Сегодня»; «Забеги»: «Ishtar · фит A3F2», в деталях — фит; «Статистика»: «По фитам».
-  «Статистика» (ESI): переключатель «Заработано» (по умолчанию) / «Деньги»; плитки Профит (подпись «продано · на складе ·
-  выпало · филаменты −») / ISK в час (итог / время в абиссе) / Лут (продано + склад при подключении + выпало) / Филаменты
+  расход за забег, фит; «Сегодня» (пять плиток, отдельная крупная «ISK в час»); «Забеги»: «Ishtar · фит A3F2», в
+  деталях — фит; «Статистика»: «По фитам». Подвал оверлея: «Сегодня: N забегов · ср. 10:31 · +37,1 млн · 41 млн/ч».
+  «Статистика» (ESI): «Начало учёта» и переключатель оценки (см. «Учёт»); переключатель «Заработано» (по
+  умолчанию) / «Деньги» — только при включённой оценке; плитки ISK в час (первая, крупно) / Профит (подпись «продано · на складе ·
+  выпало · филаменты −») / Лут (продано + склад при подключении + выпало) / Филаменты
   (сожжено; мелко «куплено впрок: N шт на M») / «Лут на складе»; график по дням — дни до подключения штриховкой
   (смешанные — штрихованная доля снизу), легенда «точный учёт / оценка: продажи + склад − филаменты, распределено по
   времени в абиссе» («Деньги» — «по истории продаж»); «Что выпало» — одна строка на предмет с меткой состава
@@ -78,6 +85,8 @@ type Readiness = {
   supplies: SupplyCheck[]; supply_runs: number;      // < 3 — «мало данных (N/3)»
   supply_src: "copy" | "esi" | null; supply_at: string | null; // откуда «в трюме сейчас»
   warning: SupplyCheck | null;                       // самое критичное «может не хватить»
+  supply_group: "fit" | "ship" | "any_ship" | "any" | null; supply_group_label: string | null; // по какой группе статистика
+  runs_7d: number; copy_runs_7d: number;             // забегов персонажа за 7 дней / из них с копиями до и после
 };
 
 type LiveRun = {
@@ -89,6 +98,9 @@ type LiveRun = {
   room_elapsed_s: number;
   spawn: string | null;        // "Tessella", "Leshak+Tessella", ... null пока нет боя
   spawn_avg_s: number | null;  // среднее время комнаты с этим спавном по истории
+  room_avg_s: number | null;   // обычная длительность текущей комнаты (спавн, иначе номер комнаты; по тиру) — статична;
+                               // оверлей «3:53 из ~5:02», превысил — «5:40 · дольше обычного на 0:38» (жёлтым).
+                               // room_plan_s[0] = room_elapsed + max(avg − elapsed, 0.15·avg) — динамика для прогноза
   predicted_left_s: number | null; // прогноз до выхода
   verdict: "ok" | "tight" | "danger" | "unknown"; // успевает ли до 20:00
   weather: string | null;      // "Electrical"
@@ -124,8 +136,10 @@ type RunSummary = {
   loot: RunLoot | null;        // лут забега; null — до точки отсчёта ESI
   consumables?: Consumable[];  // расход зарядов/расходников (при выдаче; только при паре копий трюма)
 };
-type RunLoot = { isk_loot: number; isk_burned: number; isk_net: number;
-  items: { type_id: number; name: string; qty: number; isk: number | null }[]; // qty дробное при split
+type RunLoot = { isk_loot: number; isk_burned: number; isk_supplies: number; isk_net: number; // net = лут − филамент − расходники
+  items: { type_id: number; name: string; qty: number; isk: number | null; mutated?: boolean }[]; // qty дробное при split
+  supplies: { type_id: number; name: string; kind: string; qty: number; isk: number | null }[]; // расходники по копиям (Jita)
+  partial: boolean;            // копии трюма 0.1.0: хранили только абисс-классы — прочий лут неизвестен
   burned: { name: string; qty: number; isk: number }[]; mutated: number;
   attribution: "exact" | "split" | "clipboard" | "pending"; runs_in_window: number; late: boolean;
   copy_before: string | null; copy_after: string | null; burn_esi: boolean };
@@ -144,9 +158,10 @@ type RoomThreat = { kind: ThreatKind; source: "log" | "ref"; // log — факт
 type DayStats = {
   date: string; runs: number; completed: number; avg_s: number | null; best_s: number | null; total_s: number;
   isk_in: number | null; isk_out: number | null; isk_net: number | null; // учёт лута (ESI); null — данных нет
-  isk_per_hour: number | null;  // isk_net / суммарное время забегов за день
+  isk_per_hour: number | null;  // точный учёт дня (без оценки) / время забегов дня с известным лутом
   detail: { loot; burned; estimate; estimate_sold; estimate_stock; estimate_burned; items: ProfitItem[]; // числа
-            attributed; attributed_runs; unattributed; pending_runs; baseline_at; snapshot_at } | null; // разбивка «Сегодня»
+            attributed; attributed_runs; unattributed; pending_runs; baseline_at; snapshot_at;
+            supplies; exact_net } | null; // разбивка «Сегодня»; supplies — расходники по копиям
 };
 
 type Stats = {                 // команда get_stats
@@ -183,10 +198,10 @@ type Fit = {                   // текущий фит корабля (ассе
                                // мутированный — базовым типом (абиссальные игра в фит не импортирует)
 };
 
-type ProfitItem = { type_id: number; name: string; kind: "loot" | "burn" | "mutated"; qty: number; isk: number | null;
+type ProfitItem = { type_id: number; name: string; kind: "loot" | "burn" | "mutated" | "supply"; qty: number; isk: number | null;
                     source: "exact" | "history" | "stock" | "mixed"; // одна строка на (вид, предмет); stock — склад при подключении
                     parts: { source: "exact" | "history" | "stock"; qty: number; isk: number | null }[] };
-type ProfitBreakdown = { sold: number; stock: number; dropped: number; burned: number }; // продано / склад при подключении / выпало (Jita) / сожжено
+type ProfitBreakdown = { sold: number; stock: number; dropped: number; burned: number; supplies: number }; // продано / склад при подключении / выпало (Jita) / сожжено / расходники
 type FilamentRow = { type_id: number; label: string; tier: number | null; weather: string | null;
   bought_qty: number; bought_isk: number; burned_qty: number; burned_isk: number; // за период
   left_qty: number;              // на складе сейчас
@@ -197,6 +212,7 @@ type ProfitDay = {
   history_share: number;       // доля «до подключения» (история / оценка) в обороте дня, 0..1
   source: "exact" | "history" | "estimate" | "mixed"; // history — целиком «по продажам» (cash), estimate — целиком оценка (earned)
   breakdown: ProfitBreakdown;
+  exact_net: number;           // только точный учёт
 };
 type IskTotals = { isk_in: number; isk_out: number; isk_net: number };
 type Stock = {                 // лут на складе (ассеты) — не доход
@@ -239,8 +255,15 @@ type Fitting = { fitting_id: number; name: string; description: string; ship_typ
   закрепляет за идущим забегом персонажа (`charId`) или всех идущих
 - `set_run_tier({ runId, tier | null, weather | null })` — ручной тир прошлого забега; `null` — снова авто
 - `set_overlay_visible({ visible })`, `overlay_visible() -> bool`; событие `overlay_visible: boolean`
-- `set_logs_dir(path)`, `get_settings() -> Settings`, `save_settings(Settings)`
+- `set_logs_dir(path)`, `get_settings() -> Settings`, `save_settings(Settings)` — применяет и тему окна `main`
 - `next_room(char_id)` — ручная поправка: начать следующую комнату
+- `pick_logs_dir() -> string | null` — диалог выбора папки логов (из Rust)
+- `pick_sound_file() -> { id, name } | null` — свой звук: диалог в Rust (права `dialog` у JS нет), WAV/MP3/OGG
+  ≤ 2 МБ, проверка расширения и сигнатуры (RIFF/WAVE, OggS, ID3/кадр MP3), копия в `<app_data>/sounds/<32 hex>.<ext>`;
+  ошибки `too_big` / `bad_type`. В `sounds.custom` id добавляет UI.
+- `read_sound({ id }) -> ArrayBuffer` — байты своего звука сырым ответом IPC (`tauri::ipc::Response`), в UI —
+  `decodeAudioData` и Web Audio (без asset protocol, CSP не ослаблен); `delete_sound({ id })`. id строго
+  `^[0-9a-f]{32}\.(wav|mp3|ogg)$` (`src-tauri/src/sounds.rs`), иначе `bad_id`.
 - `set_click_through(bool)`, `open_main()`, `open_overlay()`
 - `export_runs() -> string` — JSON всех забегов (для «поделиться»)
 - `get_profit({ days?, charId?, mode?: "earned" | "cash", tier? }) -> ProfitReport` — профит по дням и предметам
@@ -255,12 +278,84 @@ type Fitting = { fitting_id: number; name: string; description: string; ship_typ
   (`navigator.clipboard`).
 
 Событие `esi_status: EsiCharacter[]` — после каждой фоновой синхронизации.
+События `sound_cmd: {type:"status"}|{type:"test",alert,cfg,only?:"voice"}` (главное окно → оверлей; `cfg` — громкость,
+пресет и настройки голоса) и
+`sound_status: {audio:"running"|"suspended"|"unsupported", voice:"yes"|"no"|"unsupported", voiceName}` (оверлей → главное).
 Событие `main_tab: "now"|"runs"|"stats"|"settings"` — шлёт интерфейс (оверлей после `open_main()`), главное окно переключает вкладку.
 Пока ни один персонаж не подключён (или у всех «вход устарел»), на «Сейчас» — карточка «Войти через EVE», в оверлее — строка «EVE API не подключён — открыть».
 Событие `cargo_copy: CargoOutcome` — копия трюма обработана: `{ kind: "baseline"|"run"|"no_before"|"in_run", char_id,
-char_name, at, run_id, isk_loot, isk_burned, isk_net, items, paired }` (оверлей — уведомление на 5 с).
+char_name, at, run_id, isk_loot, isk_burned, isk_supplies, isk_net, items, paired }` (оверлей — уведомление на 5 с).
 
-`Settings = { logs_dir: string|null; overlay_opacity: number; sharing_enabled: boolean; share_anonymous: boolean; share_server: string|null; esi_client_id: string|null; esi_contact: string|null; current_filament: { tier: number; weather: string; since: string|null } | null; cargo_clipboard: boolean /* по умолчанию true */ }`
+`Settings = { logs_dir: string|null; overlay_opacity: number; sharing_enabled: boolean; share_anonymous: boolean; share_server: string|null; esi_client_id: string|null; esi_contact: string|null; current_filament: { tier: number; weather: string; since: string|null } | null; cargo_clipboard: boolean /* по умолчанию true */; stats_from: string|null /* «начало учёта» YYYY-MM-DD */; include_estimate: boolean /* оценка по истории продаж, по умолчанию false */; theme: "dark"|"light"|"system" /* по умолчанию dark */; language: "auto"|string /* код языка, по умолчанию auto */; sounds: SoundSettings; start_minimized: boolean /* false */; first_run: boolean /* false; true — после самого первого запуска */ }`
+
+`SoundSettings = { enabled: boolean /* true */; volume: number /* 0..1, 0.7 */; voice: boolean /* true; false — «только сигнал» */; preset: "soft"|"alarm"|"siren"|"klaxon"|"radar" /* soft */; voice_name: string|null /* null — лучший для языка */; voice_rate: number /* 0.5..2, 1 */; voice_pitch: number /* 0..2, 1 */; custom: { id: string; name: string }[]; alerts: { kind: "time_left"|"forecast_danger"|"room_over_avg"|"run_end_copy"|"supply_low"; enabled: boolean; minutes?: number; percent?: number; sound?: string /* пресет или "custom:<id>"; нет — общий */ }[] }`
+— по умолчанию time_left 10/5/2/1 (вкл), forecast_danger (вкл), room_over_avg 50 % (выкл), run_end_copy (выкл), supply_low (выкл).
+Все новые поля — `#[serde(default)]`: settings.json 0.1.x и 0.2.0 читаются; неизвестные поля уведомления сохраняются (`extra`).
+UI нормализует список (`normalizeSounds`: недостающие виды добавляются, неизвестные отбрасываются).
+
+**Учёт** (`ReportOpts` из `Settings`, `Engine::set_report_opts`; «Статистика» и «Настройки → Учёт»): `stats_from` —
+все отчёты (`get_stats`, `get_profit`, ISK/ч, `by_*`) берут только дни/забеги с этой локальной даты, ничего не
+удаляется («Считать с сегодня» / «Сбросить — всё время»); «Сегодня» не затрагивается. `include_estimate = false`
+(по умолчанию) — история продаж и склад при подключении не входят никуда (переключатель «Заработано / Деньги»
+скрыт), лут по копиям трюма до точки отсчёта ESI — входит. **ISK/ч** везде — только точный учёт: итог без оценки /
+время забегов с известным лутом (после точки отсчёта ESI персонажа или с лутом по копиям трюма); дни, целиком
+оценённые, не входят. Раньше «оценка» (продажи + весь склад при подключении, накопленный за месяцы) делилась
+по времени в абиссе за ~30 дней или ложилась на день подключения — отсюда «лярды» в ISK/ч по тирам/фитам и в итоге.
+
+## Тема, язык, звук (0.2.0–0.2.2)
+
+**Тема** — только главное окно: `data-theme="dark|light"` на `<html>`, CSS-переменные в `:root[data-theme="dark"]`
+(медиазапросов `prefers-color-scheme` нет); `system` — `matchMedia('(prefers-color-scheme: dark)')` с подпиской.
+Оверлей всегда `dark`. Тема окна Windows (заголовок/рамка) — из Rust: `WebviewWindow::set_theme` при старте и в
+`save_settings` (`Settings::window_dark()`: dark → Dark, light → Light, system → None), без новых прав JS.
+Применение в UI — `prefs.ts::applyPrefs` до первой отрисовки (`main.tsx`) и при сохранении в «Настройках».
+
+**Язык интерфейса** (`ui/src/i18n/`): свой модуль без библиотек — `t(key, params)`, `rich(key, params, tags)`
+(теги `<b> <kbd> <code> <muted>` и свои), плюрализация `Intl.PluralRules` (`{ one, few, many, other }`, нет формы —
+`other`), числа/даты — `Intl` с локалью языка (`format.ts`; русский — прежний формат «12,3 млн», «8 дек»). Словари —
+`locales/<код>.ts` (один файл на язык, подхватываются `import.meta.glob`; en — эталон и запасной, ru — полный,
+de/fr/es/ja/ko/zh — машинный перевод, `machine: true`). `auto` = первый поддерживаемый из `navigator.languages`,
+иначе en. Смена языка перерисовывает окно (`<App key={lang}>`); оверлей перечитывает настройки раз в секунду.
+Термины EVE (корабли, предметы, фракции, типы погоды, ISK, T5, Overmind) не переводятся. Тексты ядра на Rust
+остаются как есть; подписи-коды переводятся на стороне UI (`rust.ts`: `share_label` «1/k общего лута группы»,
+`supply_group_label` по `supply_group`, «N отличий»/«(мут.)» в `by_fit.diff`, атрибуты мутированных модулей
+`fit::KEY_ATTRS`, корабль «Неизвестно», ошибка ESI «вход устарел/войдите заново»; исходный текст — в `title`,
+свободный текст ошибки помечается `data-raw`). Язык интерфейса не влияет на разбор логов (русский и английский
+клиент EVE). Трей и ошибки из Rust — по-русски (не переведены).
+
+**Звук** (`ui/src/sound/`). Источник — только окно оверлея (`useSoundPlayer`): уведомления считаются по событию
+`snapshot` (не по таймерам — троттлинг скрытой страницы не мешает; Tauri прячет окно, WebView2 остаётся
+«видимым»). `checkAlerts(snapshot, settings, seen)`: «карточки» как в оверлее (группа своих окон — одна, таймер от
+первого входа); `time_left` — `left ≤ N·60` и `> N·60 − 45 с` (досрочка на запоздавший снимок); `forecast_danger` —
+вердикт danger, раз за комнату; `room_over_avg` — `room_elapsed > room_avg·(1+N%)`, раз за комнату; `run_end_copy` —
+не в абиссе, `cargo.need == "after"`, ≤ 5 мин после выхода, раз за забег; `supply_low` — `ready.warning`, раз за
+последний забег и тип. Ключи сработавших (`<run|group id>:t10`…) — в localStorage на 6 ч (перезагрузка окна не
+повторяет). Имя персонажа/группы в голосе — если карточек в абиссе > 1 (вне абисса — персонажей > 1).
+Звук (0.2.1): синтез Web Audio, без чужих файлов и звуков EVE. Пресеты (`engine.ts`): «Мягкий» (`soft`, как в 0.2.0),
+«Тревога» (`alarm`, двухтоновый высокий–низкий, квадрат через фильтр, 3 повтора), «Сирена» (`siren`, нарастающий
+свип пилой), «Клаксон» (`klaxon`, две расстроенные пилы → waveshaper (tanh) → peaking 1,4 кГц, 2–3 гудка), «Радар»
+(`radar`, быстрые писки). Уровни важности: info / warn / danger — длиннее (больше повторов) и громче (`levelGain`
+0.55 / 0.75 / 1, применяется после компрессора); `time_left` ≤ 1 мин и `forecast_danger` — danger, ≤ 5 мин и
+`room_over_avg`/`supply_low` — warn, остальное — info. Цепочка `masterChain`: компрессор (−18 dB, 4:1) → makeup →
+лимитер (−3 dB, 20:1, атака 1 мс) → `volume·levelGain·0.85` (пики < 1, не клиппит). Пресет — общий (`preset`) или
+свой у уведомления (`alert.sound`). Свой файл (`custom:<id>`) играется вместо сигнала **и** голоса (байты —
+`read_sound`, декодированное кэшируется). Затем голос `speechSynthesis`: `voice_name` (если есть в системе) или
+лучший для языка интерфейса (локальный предпочтительнее), `voice_rate`/`voice_pitch`; нет голоса — только сигнал
+(в «Настройках» тогда показано «Только сигнал» и подсказка, как установить голоса Windows). Автовоспроизведение: wry по умолчанию запускает WebView2 с
+`--autoplay-policy=no-user-gesture-required`, AudioContext стартует сразу; иначе (браузер) — «разблокировка»
+первым кликом/клавишей по окну (`armUnlock`). Главное окно звук не играет: «Проверить» и статус —
+событиями `sound_cmd` → оверлей → `sound_status` (`core:event:default`, новых прав нет); вне Tauri играет само.
+Оверлей: кнопка звука в шапке = `sounds.enabled`. Журнал сыгранного — `window.__abyssSounds` (e2e).
+
+Звук (0.2.2): пресет «Abyss Rock» (`rock`, по умолчанию) — музыкальные фрагменты `ui/public/sounds/rock-{info,warning,danger}.ogg`
+(Suno, автор проекта; MIT, `CREDITS.md`). Загрузка `fetch('/sounds/…')` same-origin (CSP `connect-src 'self'`) →
+`decodeAudioData`, кэш `AudioBuffer`, предзагрузка в оверлее. Цепочка `fileChain`: лимитер (−1 dB) → `volume`, без
+компрессора и `levelGain` (файлы уже выровнены: danger −14 LUFS, warn −16, info −18). Фрагмент один раз (длина — из
+буфера); новый фрагмент плавно обрывает предыдущий. Голос — через 1,2 с (фрагмент короче — после него), музыка на время
+фразы приглушается до 35 % (ducking по `onend`). Не загрузился/не декодировался — синтез `soft` того же уровня
+(в журнале `source: 'synth:soft', fallback: true`; иначе `source: 'file:rock-…'`). Выключение звука (кнопка оверлея или
+настройки) — `stopAll`: обрывает фрагмент, синтез, голос и отложенные шаги. Миграция: `sounds.rev` (2); до 0.2.2 `soft`
+писался всегда и неотличим от выбора → `rock`; другие пресеты не трогаются (serde `from` в ядре + `normalizeSounds`).
 
 ## Тир забега
 
@@ -350,10 +445,20 @@ Hadal 4, Benthic 5, Endobenthic 6. Число в `*_weather_N` — сила по
   изменения буфера; текст читается только при смене и включённой настройке, содержимое не логируется. Копия
   инвентаря EVE: строки через табуляцию, имя — 1-й столбец, количество — первое целое («1 234»/«1,234»), пусто — 1;
   имена → типы по справочнику / `type_aliases`, неизвестные — ESI `POST /universe/ids/?language=ru|en`. Хранятся
-  только абисс-классы (лут, мутаплазмиды, мутированные, филаменты) в `cargo_copies`. Активный персонаж — в абиссе,
-  иначе с последним забегом. Пара: «до» — последняя копия до старта (≤ 30 мин, без другого забега между), «после» —
+  все строки (`CargoCopy.full`; класс `loot|filament|mutated|charge|paste|booster|other`, строка без типа — псевдо-id
+  `cargo::pseudo_id` < 0) в `cargo_copies`. Активный персонаж — в абиссе,
+  иначе с последним забегом. Пара: «до» — последняя копия до старта (≤ 60 мин, без другого забега между), «после» —
   копия ≤ 5 мин после конца; без «до» — предыдущая копия, если между ней и «после» ровно один забег; иначе ESI.
   `clipboard` приоритетнее: его предметы вычитаются из окна ESI, филамент — из копии или по ESI (`burn_esi`).
+- **Лут по паре копий** (`cargo::run_loot_of`): всё, что прибавилось в трюме, кроме расходников (их рост —
+  перезарядка/переложено); филамент — сожжён ровно один (выбор — среди видов, что были в трюме «до», иначе среди
+  убывших), для его вида выпало = прирост + 1 (сгорел и выпал такой же — лут +1), рост других видов — лут;
+  мутированные, чертежи, книги, материалы, прочее — по Jita (пакетно, `PriceSource`), без цены — в списке «без
+  цены», в сумму 0. Убыль расходников (`supplies::consumption`) по Jita — `RunLoot.supplies`, минус в итоге забега,
+  «Сегодня», профите и статистике (ESI их не видит — входят всегда). Классификация абисс-групп для копий не
+  нужна (для окон ESI — как раньше). Миграция `user_version=4`: забеги по копиям пересчитаны по этому правилу; у
+  копий 0.1.0 (только абисс-классы + расходники) — филаменты и расходники, прочий лут неизвестен (`partial`); цены —
+  из прежнего лута забега и кэша `prices` (без сети).
 - **Один забег — один филамент** (`run_loot::pick_burn`, и для копий трюма, и для окна ESI): из убывших видов —
   совпадающий с выбранным филаментом забега (ручной/«сейчас жгу»/ESI) → единственный совместимый с тиром и погодой
   забега из логов (Овермайнд, вортоны) → единственный убывший вид → иначе неизвестно (копия: филамент берётся из
@@ -371,7 +476,8 @@ Hadal 4, Benthic 5, Endobenthic 6. Число в `*_weather_N` — сила по
   часть копии, ещё не пришедшая в событиях учёта; она добавляется к дню (предметы `source: "clipboard"`, метка «трюм»).
 - Пересчёт (`run_loot::attribute`): предметы копии забирают свои штуки из пула окна ESI (окно забега, «запоздавшее»
   следующее окно) — подтверждённое убирается из `unconfirmed`, итог дня = события ESI + неподтверждённое. Двойного
-  счёта нет; в день добавляется только то, чего в копии не было. Забеги до точки отсчёта ESI не добавляются (оценка).
+  счёта нет; в день добавляется только то, чего в копии не было. Забеги до точки отсчёта ESI не добавляются, только если
+  включена оценка по истории (она покрывает этот период). Расходники забега — всегда (ESI их не видит).
 - `DayDetail.clipboard` / `clipboard_runs` — сколько ещё ждёт ESI. Кэш «Сегодня» (10 с) сбрасывается после копии трюма
   и синхронизации ESI (`Engine::invalidate_today`). `ProfitReport.has_data` — есть снимок ассетов **или** копии трюма.
 
@@ -379,7 +485,10 @@ Hadal 4, Benthic 5, Endobenthic 6. Число в `*_weather_N` — сила по
 
 - **Что считается** (`consumable_kind`): категория 8 «Charge» (вортон-заряды/Condenser Pack, патроны, ракеты,
   кап-бустеры, скрипты); Nanite Repair Paste — группа 916 (по ESI тоже категория 8), но правило явное, по
-  группе/названию (`paste`); бустеры — группа «Booster» (`booster`). Только статистика — в профит не входит.
+  группе/названию (`paste`); бустеры — группа «Booster» (`booster`). Тип известен только по имени (группа 0, детали
+  не получены) — по названию (`consumable_kind_by_name`: Nanite Repair Paste, Cap Booster, «… Condenser Pack/Ultra/
+  Charge S|M|L», ракеты/торпеды, «… Script» — заряды; «… Booster», «… Dose», «… Pill» — бустеры). По Jita —
+  минус в итоге забега («расходники −X»).
   Копия трюма хранит и расходники (классы `charge|paste|booster`, `CargoCopy.consumables = true`; у копий прежних
   версий `false` — расход по ним неизвестен, «сколько есть» — из ESI);
   типам, известным только по имени, при копии запрашиваются детали (≤ 60 за копию, дальше — справочник).
@@ -392,13 +501,16 @@ Hadal 4, Benthic 5, Endobenthic 6. Число в `*_weather_N` — сила по
 - **«Сколько есть»**: последняя копия трюма, если она после последнего забега и с расходниками; иначе ESI —
   `ship_items` корабля последнего забега с флагом `Cargo` («по данным API на HH:MM»). Заряжено в оружие —
   `charge.qty` модулей фита забега.
-- **Предупреждение** (`check_supply`): статистика по фиту, если по нему ≥ 3 забегов, иначе по кораблю; тир — «сейчас
-  жгу», иначе тир последнего забега. Нужно = максимум (при ≥ 5 забегах — min(p90 × 1.1, максимум)) − заряженное
+- **Предупреждение** (`check_supply`): группа с откатом — фит → корабль (ESI, иначе из фита) → любой корабль этого
+  тира → все забеги с копиями: первая, где ≥ 3 забегов, иначе с наибольшим числом; `Readiness.supply_group(_label)`,
+  на «Сейчас» под зарядами — «по N забегам с копиями до/после (группа) · за 7 дней с копиями X из M». Тир — «сейчас
+  жгу», иначе тир последнего забега. (0.1.0: при неизвестном корабле последнего забега — ESI `/ship/` не ответил
+  или нет права — статистика не считалась вовсе, всегда «мало данных (0/3)».) Нужно = максимум (при ≥ 5 забегах — min(p90 × 1.1, максимум)) − заряженное
   в оружие (бустеры не вычитаются); в трюме меньше → «⚠ <заряд>: максимум тратил N за забег, в трюме M (+L в
   оружии) — может не хватить». Меньше 3 забегов — «мало данных (N/3)». Показ: чек-лист «Сейчас» и одна строка
   (самая большая доля нехватки) в оверлее у персонажа не в абиссе.
 - **Оверлей после забега**: персонаж не в абиссе, последний забег ≤ 15 мин назад — строка «Лут +X · филамент −Y
-  · итог +Z» (лут известен) или «ждём копию трюма» / «ждём синхронизацию ESI». Клик по строке комнаты — мобы с
+  · расходники −S · итог +Z» (лут известен) или «ждём копию трюма» / «ждём синхронизацию ESI». Клик по строке комнаты — мобы с
   уроном по нам за комнату (по убыванию), метки скрам/нейт из журнала, ⓘ — справочник, «всего за комнату».
 
 ## Групповые забеги (`crates/abyss-core/src/group.rs`)

@@ -3,6 +3,7 @@ import { useEffect, useState } from 'react';
 import type { EsiAppInfo, EsiCharacter } from '../types';
 import { esiAppInfo, esiCharacters, esiLogin, esiNeedsLogin, getSettings, subscribeEsi } from '../api';
 import { IconWallet } from '../icons';
+import { t } from '../i18n';
 
 export function EsiConnectCard({ onSettings }: { onSettings: () => void }) {
   const [chars, setChars] = useState<EsiCharacter[] | null>(null);
@@ -39,19 +40,18 @@ export function EsiConnectCard({ onSettings }: { onSettings: () => void }) {
     <section className="card esi-connect" data-testid="esi-connect">
       <div className="esi-connect-ico"><IconWallet size={20} /></div>
       <div className="esi-connect-body">
-        <b>{expired ? 'Вход в EVE устарел — войди заново' : 'Подключи персонажа через EVE — будет профит, лут и фит'}</b>
+        <b>{expired ? t('esic.expired') : t('esic.title')}</b>
         <span>
-          Программа будет видеть, что выпало из абисса и сколько сгорело филаментов, и запомнит фит корабля.
-          Пароль в программу не вводится — вход на сайте EVE.{' '}
-          <button className="link-btn inline" onClick={onSettings}>Подробнее</button>
+          {t('esic.body')}{' '}
+          <button className="link-btn inline" onClick={onSettings}>{t('esic.more')}</button>
         </span>
-        {busy && <span className="hint"><i />Ждём подтверждения в браузере… (до 5 минут)</span>}
+        {busy && <span className="hint"><i />{t('esic.waiting')}</span>}
         {err && <span className="hint bad"><i />{err}</span>}
-        {!canLogin && <span className="hint bad"><i />В этой сборке нет встроенного Client ID — укажите свой в «Настройках»</span>}
+        {!canLogin && <span className="hint bad"><i />{t('esic.no_builtin')}</span>}
       </div>
       {canLogin
-        ? <button className="btn primary" onClick={login} disabled={busy}>{busy ? 'Ждём вход…' : 'Войти через EVE'}</button>
-        : <button className="btn" onClick={onSettings}>Настройки</button>}
+        ? <button className="btn primary" onClick={login} disabled={busy}>{busy ? t('esic.busy') : t('esi.login')}</button>
+        : <button className="btn" onClick={onSettings}>{t('common.settings')}</button>}
     </section>
   );
 }

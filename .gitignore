@@ -47,3 +47,4 @@ esi_accounts.json.tmp
 *.key
 *.pfx
 *.p12
+/dist-portable/
