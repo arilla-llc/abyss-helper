@@ -28,6 +28,11 @@ pub const SCOPE_FITTINGS: &str = "esi-fittings.read_fittings.v1";
 pub const SCOPE_FLEET: &str = "esi-fleets.read_fleet.v1";
 /// Все запрашиваемые при входе права.
 pub const SCOPES: &[&str] = &[SCOPE_ASSETS, SCOPE_WALLET, SCOPE_LOCATION, SCOPE_KILLMAILS, SCOPE_SHIP, SCOPE_FITTINGS, SCOPE_FLEET];
+/// Открыть окно в клиенте игры («Поддержать ISK» → информация о персонаже донатов). Опциональное: не входит
+/// в основной вход, запрашивается отдельным (инкрементальным) входом при первом нажатии «Открыть в игре».
+pub const SCOPE_UI_OPEN: &str = "esi-ui.open_window.v1";
+/// Опциональные права (запрашиваются только по действию пользователя).
+pub const OPTIONAL_SCOPES: &[&str] = &[SCOPE_UI_OPEN];
 
 /// Ответ HTTP. Имена заголовков — в нижнем регистре.
 #[derive(Debug, Clone, Default)]

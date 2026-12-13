@@ -1,6 +1,7 @@
 import { Fragment, useEffect, useMemo, useState } from 'react';
-import type { Enemy, EsiSyncInfo, RoomSummary, RunSummary } from '../types';
-import { getRuns, getSnapshot, setGroupSplit, setRunShare, setRunTier } from '../api';
+import type { Enemy, EsiSyncInfo, RoomSummary, RunSummary, ShareStatus } from '../types';
+import { getRuns, getSnapshot, setGroupSplit, setRunShare, setRunTier, shareAnswer, shareInfo, shareStatuses, subscribeShare } from '../api';
+import { ShareErr } from './ShareSettings';
 import { FilamentGrid, StatusChip, TierChip, WeatherChip } from '../common';
 import { parseFilament } from '../tiers';
 import { fmtDate, fmtIsk, fmtIskSigned, fmtNum, fmtShort, fmtTime, fmtWeekday, localDay } from '../format';
@@ -128,6 +129,40 @@ function LootBlock({ r, sync, now, onChange }: { r: RunSummary; sync: EsiSyncInf
   );
 }
 
+type ShareKind = 'sent' | 'queued' | 'error' | 'none';
+const shareKind = (st: ShareStatus | undefined): ShareKind =>
+  !st || st.status === 'declined' ? 'none' : st.status;
+const GLYPH: Record<ShareKind, string> = { sent: '✓', queued: '…', error: '!', none: '·' };
+
+/** Значок обмена в строке забега: отправлен / в очереди / ошибка / не отправлялся. */
+function ShareMark({ st }: { st: ShareStatus | undefined }) {
+  const k = shareKind(st);
+  return <i className={`share-st s-${k}`} data-testid="share-st" data-status={k} title={t(`share.st.${k}`)}>↑{GLYPH[k]}</i>;
+}
+
+/** В деталях забега: статус обмена и «Поделиться». */
+function RunShareBox({ r, st, onDone }: { r: RunSummary; st: ShareStatus | undefined; onDone: () => void }) {
+  const [err, setErr] = useState<unknown>(null);
+  const [busy, setBusy] = useState(false);
+  const k = shareKind(st);
+  const can = r.status !== 'active' && r.ended_at != null;
+  const go = async () => {
+    setErr(null); setBusy(true);
+    try { await shareAnswer([r.id], 'all'); onDone(); } catch (e) { setErr(e); } finally { setBusy(false); }
+  };
+  return (
+    <div className="rd-sharebox" data-testid="share-box">
+      <span className="lbl">{t('share.title_short')}</span>
+      <span className={`share-st s-${k}`}>{t(`share.st.${k}`)}</span>
+      {k === 'error' && st?.error && <span className="muted small" data-raw>{st.error}</span>}
+      {can && k !== 'queued' && k !== 'sent' && (
+        <button className="btn sm" onClick={go} disabled={busy} data-testid="share-run">{k === 'error' ? t('share.retry') : t('share.share')}</button>
+      )}
+      {err != null && <ShareErr e={err} />}
+    </div>
+  );
+}
+
 export default function RunsTab() {
   const [runs, setRuns] = useState<RunSummary[] | null>(null);
   const [open, setOpen] = useState<string | null>(null);
@@ -140,6 +175,14 @@ export default function RunsTab() {
 
   const reload = () => getRuns(500, 0).then(setRuns).catch(() => setRuns([]));
   useEffect(() => { reload(); }, []);
+  // обмен результатами: значки — только когда обмен подключён
+  const [shareOn, setShareOn] = useState(false);
+  const [shares, setShares] = useState<Record<string, ShareStatus>>({});
+  const reloadShare = () => {
+    shareInfo().then((i) => setShareOn(i.connected)).catch(() => {});
+    shareStatuses().then(setShares).catch(() => {});
+  };
+  useEffect(() => { reloadShare(); return subscribeShare(reloadShare); }, []);
   const saveTier = (id: string, tier: number | null, weather: string | null) => {
     setEdit(null);
     setRunTier(id, tier, weather).then(reload).catch(console.error);
@@ -195,7 +238,7 @@ export default function RunsTab() {
                     <IconChevron size={14} className="chev" />
                     <span className="num t">{fmtTime(r.started_at)}</span>
                     <span className="char">{r.char_name}{r.group_id && <small className="grp-tag" title={t('runs.grp_title')}>👥 {r.group?.run_ids.length ?? 2}</small>}{r.ship_name && <small className="fit-tag" title={r.fit_stale && !r.fit_hash ? t('runs.fit_stale') : undefined}>{shipFitLabel(r)}</small>}</span>
-                    <span className="st"><StatusChip status={r.status} /></span>
+                    <span className="st"><StatusChip status={r.status} />{shareOn && r.status !== 'active' && <ShareMark st={shares[r.id]} />}</span>
                     <span className="tr"><TierChip tier={r.tier} source={r.tier_source} weather={r.weather} filament={r.filament} short
                       title={r.tier == null ? t('runs.tier_set') : undefined}
                       onClick={() => setEdit(edit === r.id ? null : r.id)} /></span>
@@ -278,6 +321,7 @@ export default function RunsTab() {
                         {r.ship_name && <>{t('runs.ship', { s: r.ship_name })} · </>}{t('runs.foot', { a: fmtTime(r.started_at), b: fmtTime(r.ended_at), d: fmtNum(r.dmg_in) })}
                       </div>
                       <LootBlock r={r} sync={sync.s} now={sync.now} onChange={reload} />
+                      {shareOn && <RunShareBox r={r} st={shares[r.id]} onDone={reloadShare} />}
                       {(r.fit_hash || r.ship_item_id) && <FitPanel hash={r.fit_hash} stale={r.fit_stale} title={t('fit.entry')} />}
                     </div>
                   )}

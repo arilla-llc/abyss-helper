@@ -15,6 +15,7 @@ const SCOPES: Record<string, string> = {
   'esi-killmails.read_killmails.v1': 'killmails',
   'esi-location.read_ship_type.v1': 'ship',
   'esi-fittings.read_fittings.v1': 'fittings',
+  'esi-ui.open_window.v1': 'ui', // опциональное — только по «Поддержать ISK → Открыть в игре»
 };
 const scopeLabel = (s: string) => t(`esi.scope.${SCOPES[s]}`);
 const SCOPE_FITTINGS = 'esi-fittings.read_fittings.v1';
@@ -157,7 +158,7 @@ export function EsiSection({ settings, now, onSaved, flash }: {
         {chars.length > 0 && (
           <div className="esi-chars">
             {chars.map((c) => {
-              const missing = Object.keys(SCOPES).filter((s) => !c.scopes.includes(s)).map(scopeLabel);
+              const missing = Object.keys(SCOPES).filter((s) => s !== 'esi-ui.open_window.v1' && !c.scopes.includes(s)).map(scopeLabel);
               const err = c.error ? esiError(c.error) : null;
               return (
                 <div className="esi-char" key={c.char_id}>

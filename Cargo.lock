@@ -18,7 +18,7 @@ dependencies = [
 
 [[package]]
 name = "abyss-helper"
-version = "0.2.2"
+version = "0.4.0"
 dependencies = [
  "abyss-core",
  "base64 0.23.1",
@@ -35,6 +35,7 @@ dependencies = [
  "tauri-plugin-global-shortcut",
  "tauri-plugin-opener",
  "tauri-plugin-single-instance",
+ "tauri-runtime",
  "url",
  "windows-sys 0.59.0",
 ]

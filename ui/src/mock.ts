@@ -10,12 +10,18 @@
 // ?ask=split|party — вопрос оверлея о делёжке лута. ?toast=run|baseline|no_before|in_run — уведомление о копии трюма. ?esi=none — ни один персонаж не подключён к ESI,
 // ?esi=expired — у всех «вход устарел». Тиры: раньше T3/T4, последние дни — T5 Electrical.
 // ?lang=en|ru|… — язык интерфейса, ?theme=dark|light|system — тема главного окна (поверх сохранённых настроек).
+// Обмен результатами (мок сервера): ?share=on — обмен уже включён (Pilot-7F3A, статусы у нескольких забегов);
+// ?share=fail — подключение не проходит; ?server=none — в сборке нет адреса сервера. В ?mock=idle|after с
+// ?share=on — вопрос «Поделиться забегом?» в оверлее (2 мин от «выхода»).
 
 import type {
+  ShareAnswer, ShareInfo, ShareStatus, SharingSettings, ShareAsk,
   Ask, CharLive, Consumable, CurrentFilament, Readiness, SupplyCheck, UseStat, DayStats, Enemy, MobRow, RoomThreat, ThreatKind, EsiAppInfo, EsiCharacter, Fit, FitModule, FitQty, FitRow, HistoryInfo, FilamentRow, ProfitBreakdown, ProfitDay, ProfitMode, ProfitSource, Stock, FilamentChoice, RunLoot, DayDetail, CargoOutcome, Fitting, LiveRun, ProfitItem, ProfitReport, RoomSummary, RunSummary, Settings, Snapshot, Stats, TierSource, Verdict,
+  CharCombat, EveWindow, MbState,
 } from './types';
 import { filamentLabel } from './tiers';
 import { DEFAULT_SOUNDS } from './sound/alerts';
+import { DEFAULT_MULTIBOX, normalizeMb } from './multibox/model';
 
 export type MockMode = 'tight' | 'danger' | 'idle' | 'after' | 'nologs' | 'start' | 'group' | 'multi';
 
@@ -1034,14 +1040,23 @@ export class MockBackend {
   live2: LiveState | null = null; // ?mock=group — второе окно в том же абиссе
   answered = new Set<string>();
   settings: Settings = {
-    logs_dir: 'D:\\Games\\EVE\\logs', overlay_opacity: 0.92, sharing_enabled: false, share_anonymous: true, share_server: null,
+    logs_dir: 'D:\\Games\\EVE\\logs', overlay_opacity: 0.92, sharing: structuredClone(MOCK_SHARING),
     esi_client_id: null, esi_contact: null,
+    hidden_chars: [],
     current_filament: { tier: 5, weather: 'Electrical', since: '2026-12-04T18:00:00' },
     stats_from: null, include_estimate: false,
     theme: 'dark', language: 'auto', sounds: structuredClone(DEFAULT_SOUNDS), start_minimized: false, first_run: false,
+    multibox: structuredClone(DEFAULT_MULTIBOX),
   };
   clickThrough = false;
+  // мультибокс (демо): три Нергала + окно входа; ?mb=on — миниатюры включены, ?mb=calm — без боя,
+  // ?mb=unsupported — не Windows
+  mbTick = 0;
+  mbResets = 0;
+  mbDrags = 0;
+  mbActive = MB_WINDOWS[0].id;
   overlayVisible = true;
+  share!: MockShare;
 
   constructor(mode: MockMode) {
     this.mode = mode;
@@ -1055,6 +1070,7 @@ export class MockBackend {
     const th = qs.get('theme'); // ?theme=dark|light|system
     if (th === 'dark' || th === 'light' || th === 'system') this.settings.theme = th;
     OPTS = optsOf(this.settings);
+    this.share = new MockShare(this);
     if (mode === 'tight') {
       // комната 2, Ephialtes: скрам и нейт в журнале, сетка/дизраптор по справочнику; прогноз впритык
       this.live = {
@@ -1183,7 +1199,18 @@ export class MockBackend {
       logs_dir: this.settings.logs_dir, logs_ok: ok,
       esi_sync: this.esi[0]?.next_sync ? { last_sync: this.esi[0].last_sync, next_sync: addS(this.esi[0].next_sync, -this.tick) } : null,
       asks: this.asks(now),
+      share_ask: this.shareAsk(now, rlShown),
     };
+  }
+
+  /** «Поделиться забегом?» — как в Rust: обмен включён, режим «спрашивать», забег ≤ 2 мин назад, решения нет. */
+  shareAsk(now: string, rl: RunSummary | null): ShareAsk | null {
+    const sh = this.settings.sharing;
+    if (this.live || !rl || !sh?.enabled || sh.mode !== 'ask' || !this.share.ready()) return null;
+    if (this.mode !== 'idle' && this.mode !== 'after') return null;
+    const ago = 5 + this.tick; // «вышел» за 5 с до открытия окна
+    if (ago >= 120 || this.share.st.statuses[rl.id]) return null;
+    return { run_ids: [rl.id], chars: [rl.char_name], ended_at: addS(now, -ago), duration_s: rl.duration_s, ship_name: rl.ship_name ?? null, tier: rl.tier ?? null, weather: rl.weather };
   }
 
   /** ?ask=split|party — вопрос после забега (как `Store::asks`). */
@@ -1325,11 +1352,205 @@ export class MockBackend {
   }
   deleteSound(id: string) { localStorage.removeItem(`mock-sound:${id}`); }
 
+  // ── «Поддержать ISK» (?donate=none — имени нет, кнопка скрыта; ?donate=fail — игра не запущена) ──
+  donateLinks: string[] = [];
+  donateInfo() {
+    const q = new URLSearchParams(location.search).get('donate');
+    if (q === 'none') return { character_name: null, boosty_url: null, github_sponsors_url: null };
+    return { character_name: 'Abyss Helper Fund', boosty_url: 'https://boosty.to/example', github_sponsors_url: null };
+  }
+  /** Первый раз — «вход» с правом открывать окна (как инкрементальный вход EVE SSO), дальше — сразу. */
+  async donateOpen(charId: number): Promise<boolean> {
+    await new Promise((r) => setTimeout(r, 300));
+    const key = `mock-ui-scope:${charId}`;
+    const first = !localStorage.getItem(key);
+    localStorage.setItem(key, '1');
+    if (new URLSearchParams(location.search).get('donate') === 'fail') throw 'not_in_game: HTTP 520';
+    (window as unknown as { __abyssDonateOpened?: number }).__abyssDonateOpened = charId;
+    return first;
+  }
+
+  mbState(): MbState {
+    const q = new URLSearchParams(location.search).get('mb');
+    const m = normalizeMb(this.settings.multibox);
+    if (q === 'unsupported') return { supported: false, enabled: m.enabled, windows: [], foreground: 'other', opacity: m.opacity, labels: m.labels, locked: m.locked, hotkey_errors: [] };
+    const on = m.enabled || q === 'on';
+    const fight = q !== 'calm';
+    const shows = (n: string | null) => !n || (m.chars.find((c) => c.name.toLowerCase() === n.toLowerCase())?.show ?? true);
+    const windows: EveWindow[] = MB_WINDOWS.map((w) => {
+      const combat = fight ? mbCombat(w.name, this.mbTick) : null;
+      return { ...w, active: w.id === this.mbActive, thumb: on && shows(w.name) ? `mbthumb-${w.id.toString(16)}` : null, combat };
+    });
+    // занятое сочетание (демо): F12
+    const taken = [...m.chars.map((c) => c.hotkey), m.hotkey_next, m.hotkey_prev, m.hotkey_hit].filter((h): h is string => h === 'F12');
+    return {
+      supported: true, enabled: m.enabled, windows, foreground: 'eve', opacity: m.opacity, labels: m.labels, locked: m.locked,
+      hotkey_errors: taken.map((h) => ({ hotkey: h, action: 'next', error: 'taken: HotKey already registered' })),
+    };
+  }
+
+  mbActivate(id: number) {
+    if (!MB_WINDOWS.some((w) => w.id === id)) throw 'not_eve';
+    this.mbActive = id;
+    const w = window as unknown as { __mbSwitches?: number[] };
+    (w.__mbSwitches ??= []).push(id);
+  }
+
+  mbThumbClick(label: string) {
+    const win = MB_WINDOWS.find((w) => `mbthumb-${w.id.toString(16)}` === label);
+    if (win && win.id !== this.mbActive) this.mbActivate(win.id);
+  }
+
   saveSettings(s: Settings) {
     this.settings = s;
     OPTS = optsOf(s);
     localStorage.setItem('mock-settings', JSON.stringify(s));
   }
+}
+
+// ── мультибокс (демо) ─────────────────────────────────────────────────────
+const MB_WINDOWS: Omit<EveWindow, 'active' | 'thumb' | 'combat'>[] = [
+  { id: 0x1a2b01, title: 'EVE - Main Pilot', name: 'Main Pilot', char_id: MAIN.id, minimized: false },
+  { id: 0x1a2b02, title: 'EVE - Alt Pilot', name: 'Alt Pilot', char_id: ALT.id, minimized: false },
+  { id: 0x1a2b03, title: 'EVE - Third Pilot', name: 'Third Pilot', char_id: null, minimized: true },
+  { id: 0x1a2b04, title: 'EVE', name: null, char_id: null, minimized: false },
+];
+
+/** Бой для подписей: Main бьёт Lancer (разгон идёт), Alt — Entangler («другая цель»), его бьют и скрамят. */
+function mbCombat(name: string | null, tick: number): CharCombat | null {
+  if (name === 'Main Pilot') return { in_dps: 0, hit: false, scram: false, neut: false, target: 'Ephialtes Lancer', target_s: 23 + tick, out_dps: 812.4, other_target: false };
+  if (name === 'Alt Pilot') return { in_dps: 140, hit: true, scram: true, neut: false, target: 'Ephialtes Entangler', target_s: 6 + tick, out_dps: 640, other_target: true };
+  return null;
+}
+
+// ── обмен результатами: мок сервера общей базы ───────────────────────────
+const MOCK_SHARING: SharingSettings = { enabled: false, server_url: '', mode: 'ask', blocks: { combat: true, fit: true, loot: true }, display_name: null };
+const MOCK_SERVER = 'https://abyss-helper.example';
+const TAKEN = ['taken name', 'riven exiles'];
+
+type MockShareState = {
+  connected: boolean; pseudonym: string; display_name: string | null; char_id: number | null; char_name: string | null;
+  connected_at: string | null; reconnect: boolean; statuses: Record<string, ShareStatus>; server_runs: string[];
+};
+
+/** Сервер и очередь в демо: состояние в localStorage (общее для окна-оверлея и главного окна). */
+export class MockShare {
+  st: MockShareState;
+  siteOpened = false;
+  private subs = new Set<() => void>();
+  constructor(private b: MockBackend) {
+    const saved = localStorage.getItem('mock-share');
+    this.st = saved ? JSON.parse(saved) : { connected: false, pseudonym: 'Pilot-7F3A', display_name: null, char_id: null, char_name: null, connected_at: null, reconnect: false, statuses: {}, server_runs: [] };
+    if (!b.settings.sharing) b.settings.sharing = structuredClone(MOCK_SHARING);
+    const q = new URLSearchParams(location.search).get('share');
+    if (q === 'on' && !saved) {
+      // обмен уже включён: несколько забегов отправлено, один в очереди, один с ошибкой, один — «нет»
+      const ids = HISTORY.map((r) => r.id);
+      this.st = { ...this.st, connected: true, char_id: MAIN.id, char_name: MAIN.name, connected_at: addS(BASE_NOW, -3 * 86400) };
+      ids.slice(1, 6).forEach((id) => { this.st.statuses[id] = { status: 'sent', error: null, sent: true }; });
+      if (ids[6]) this.st.statuses[ids[6]] = { status: 'queued', error: 'network: connection refused', sent: false };
+      if (ids[7]) this.st.statuses[ids[7]] = { status: 'error', error: 'server: HTTP 422 invalid payload (rooms[0].duration_s: must be 0..1500)', sent: false };
+      if (ids[8]) this.st.statuses[ids[8]] = { status: 'declined', error: null, sent: false };
+      this.st.server_runs = ids.slice(1, 6);
+      this.setSharing({ enabled: true });
+      this.save();
+    }
+    window.addEventListener('storage', (e) => {
+      if (e.key !== 'mock-share' || !e.newValue) return;
+      this.st = JSON.parse(e.newValue);
+      this.subs.forEach((f) => f());
+    });
+  }
+  private save() { localStorage.setItem('mock-share', JSON.stringify(this.st)); this.subs.forEach((f) => f()); }
+  private sharing() { return this.b.settings.sharing ?? structuredClone(MOCK_SHARING); }
+  private setSharing(p: Partial<SharingSettings>) { this.b.saveSettings({ ...this.b.settings, sharing: { ...this.sharing(), ...p } }); }
+  private url(): string | null {
+    const o = this.sharing().server_url.trim();
+    if (o) return /^https:\/\/[^\s/?#]+/.test(o) || /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?/.test(o) ? o.replace(/\/+$/, '') : null;
+    return new URLSearchParams(location.search).get('server') === 'none' ? null : MOCK_SERVER;
+  }
+  ready() { return this.st.connected && !this.st.reconnect && !!this.url(); }
+  subscribe(cb: () => void) { this.subs.add(cb); return () => { this.subs.delete(cb); }; }
+  info(): ShareInfo {
+    const v = Object.values(this.st.statuses);
+    const o = this.sharing().server_url.trim();
+    const url = this.url();
+    const c = this.st.connected && !!url;
+    return {
+      builtin_server: new URLSearchParams(location.search).get('server') === 'none' ? '' : MOCK_SERVER,
+      server_url: url, server_error: o && !url ? 'bad_server_url' : null,
+      connected: c, pseudonym: c ? this.st.pseudonym : null, display_name: c ? this.st.display_name : null,
+      public_name: c ? this.st.display_name ?? this.st.pseudonym : null, char_id: c ? this.st.char_id : null, char_name: c ? this.st.char_name : null,
+      connected_at: c ? this.st.connected_at : null, reconnect: this.st.reconnect, forbidden: false,
+      counts: { queued: v.filter((x) => x.status === 'queued').length, sent: v.filter((x) => x.status === 'sent').length, error: v.filter((x) => x.status === 'error').length },
+      last_error: null, last_sent_at: null,
+    };
+  }
+  async connect(charId: number): Promise<ShareInfo> {
+    await new Promise((r) => setTimeout(r, 400));
+    if (!this.url()) throw 'no_server';
+    if (new URLSearchParams(location.search).get('share') === 'fail') throw 'unauthorized: token expired';
+    const ch = this.b.esiChars().find((c) => c.char_id === charId);
+    if (!ch) throw 'esi: not connected';
+    this.st = { ...this.st, connected: true, reconnect: false, char_id: charId, char_name: ch.name, connected_at: this.b.now() };
+    this.setSharing({ enabled: true, display_name: this.st.display_name });
+    this.save();
+    return this.info();
+  }
+  async disconnect() {
+    this.st = { ...this.st, connected: false };
+    this.setSharing({ enabled: false });
+    this.save();
+  }
+  async setName(name: string | null): Promise<ShareInfo> {
+    if (!this.ready()) throw 'not_connected';
+    const n = name?.trim() || null;
+    if (n && (n.length < 3 || n.length > 24)) throw 'name_invalid: display_name: 3..24 characters';
+    if (n && TAKEN.includes(n.toLowerCase())) throw 'name_taken';
+    this.st.display_name = n;
+    this.setSharing({ display_name: n });
+    this.save();
+    return this.info();
+  }
+  async me(): Promise<Record<string, unknown>> {
+    if (!this.ready()) throw 'not_connected';
+    const runs = HISTORY.filter((r) => this.st.server_runs.includes(r.id));
+    return {
+      pseudonym: this.st.pseudonym, display_name: this.st.display_name, public_name: this.st.display_name ?? this.st.pseudonym,
+      character: { id: this.st.char_id, name: this.st.char_name, corporation_id: null, alliance_id: null, note: 'stored only for de-duplication and bans, never shown publicly' },
+      created_at: '2026-12-08T19:12:44+00:00', last_login_at: '2026-12-11T09:03:10+00:00',
+      api_keys: [{ id: 3, created_at: '2026-12-11T09:03:10+00:00', last_used_at: '2026-12-11T09:20:00+00:00', current: true }],
+      fits: 2, runs_count: runs.length,
+      runs: runs.map((r) => ({ run_uuid: r.id, started_hour: r.started_at.slice(0, 13) + ':00:00Z', duration_s: r.duration_s, status: r.status, tier: r.tier, weather: r.weather, ship_name: r.ship_name, fit_hash: r.fit_hash, combat: true, loot: !!r.loot, suspicious: false, suspicious_reason: null })),
+      not_stored: ['EVE SSO tokens', 'solar systems, stations, regions', 'exact run time (rounded to the hour)', "other players' names", 'IP addresses'],
+    };
+  }
+  async deleteMe() {
+    if (!this.ready()) throw 'not_connected';
+    this.st = { ...this.st, connected: false, display_name: null, statuses: {}, server_runs: [] };
+    this.setSharing({ enabled: false, display_name: null });
+    this.save();
+  }
+  async answer(ids: string[], a: ShareAnswer) {
+    if (a === 'no') {
+      ids.forEach((id) => { this.st.statuses[id] ??= { status: 'declined', error: null, sent: false }; });
+      this.save();
+      return;
+    }
+    if (!this.ready()) throw 'not_connected';
+    if (a === 'always') this.setSharing({ mode: 'always' });
+    ids.forEach((id) => { this.st.statuses[id] = { status: 'queued', error: null, sent: false }; });
+    this.save();
+    // «фоновый поток»: через секунду — отправлено
+    setTimeout(() => {
+      ids.forEach((id) => {
+        this.st.statuses[id] = { status: 'sent', error: null, sent: true };
+        if (!this.st.server_runs.includes(id)) this.st.server_runs.push(id);
+      });
+      this.save();
+    }, 1000);
+  }
+  async statuses(): Promise<Record<string, ShareStatus>> { return structuredClone(this.st.statuses); }
 }
 
 /** Маленький WAV для демо «своего звука»: 0,3 с, 660 Гц, 8 кГц, 16 бит, моно. */

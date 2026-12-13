@@ -142,6 +142,7 @@ impl Store {
         crate::cargo::init(&db)?;
         crate::group::init(&db)?;
         crate::supplies::init(&db)?;
+        crate::share::init(&db)?;
         let s = Self { db, opts: Default::default() };
         s.migrate_tiers()?;
         s.migrate_loot()?;

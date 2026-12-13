@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type MouseEvent } from 'react';
-import type { Ask, CargoOutcome, CharLive, CurrentFilament, Enemy, LiveRun, RoomThreat, Snapshot, SoundSettings } from '../types';
-import { esiCharacters, esiNeedsLogin, getSettings, isTauri, nextRoom, openMain, patchSettings, setClickThrough, setCurrentFilament, setGroupSplit, setOverlayVisible, setRunShare, subscribeCargo, subscribeEsi } from '../api';
+import type { Ask, ShareAnswer, ShareAsk, CargoOutcome, CharLive, CurrentFilament, Enemy, LiveRun, RoomThreat, Snapshot, SoundSettings } from '../types';
+import { esiCharacters, esiNeedsLogin, getSettings, isTauri, nextRoom, openMain, patchSettings, setCharHidden, setClickThrough, setCurrentFilament, setGroupSplit, setOverlayVisible, setRunShare, shareAnswer, subscribeCargo, subscribeEsi } from '../api';
 import { FilamentGrid, TierChip, useSnapshot, WeatherChip, weatherName, weatherShort } from '../common';
 import { fmtAgo, fmtDur, fmtIsk, fmtIskSigned, fmtShort, fmtTime, parseLocal } from '../format';
 import { rich, t } from '../i18n';
@@ -34,6 +34,7 @@ export default function Overlay() {
   const [cf, setCf] = useState<CurrentFilament | null>(null);
   const [menu, setMenu] = useState(false);
   const [cargoOn, setCargoOn] = useState(true);
+  const [hidden, setHidden] = useState<number[]>([]);
   const [toast, setToast] = useState<CargoOutcome | null>(null);
   const [sounds, setSounds] = useState<SoundSettings | undefined>(undefined);
   useSoundPlayer(snap, sounds);
@@ -51,7 +52,7 @@ export default function Overlay() {
 
   useEffect(() => {
     const load = () => getSettings().then((s) => {
-      setOpacity(s.overlay_opacity); setCf(s.current_filament ?? null); setCargoOn(s.cargo_clipboard !== false);
+      setOpacity(s.overlay_opacity); setCf(s.current_filament ?? null); setCargoOn(s.cargo_clipboard !== false); setHidden(s.hidden_chars ?? []);
       setSounds(normalizeSounds(s.sounds)); applyPrefs(s); // язык меняют в главном окне
     }).catch(() => {});
     load();
@@ -159,7 +160,7 @@ export default function Overlay() {
             {rich('ov.esi_line', undefined, { a: (c) => <span>{c}</span> })}
           </button>
         )}
-        {snap ? <OverlayBody snap={snap} onTier={() => setMenu(true)} onPick={pickFilament} cargoOn={cargoOn} /> : <div className="ov-empty">{t('common.loading')}</div>}
+        {snap ? <OverlayBody snap={snap} onTier={() => setMenu(true)} onPick={pickFilament} cargoOn={cargoOn} hidden={hidden} onHide={(id) => setCharHidden(id, true).then(setHidden).catch(() => {})} /> : <div className="ov-empty">{t('common.loading')}</div>}
       </div>
     </div>
   );
@@ -218,7 +219,7 @@ function TodayFoot({ snap }: { snap: Snapshot }) {
   );
 }
 
-function OverlayBody({ snap, onTier, onPick, cargoOn }: { snap: Snapshot; onTier: () => void; onPick: PickFn; cargoOn: boolean }) {
+function OverlayBody({ snap, onTier, onPick, cargoOn, hidden = [], onHide }: { snap: Snapshot; onTier: () => void; onPick: PickFn; cargoOn: boolean; hidden?: number[]; onHide?: (id: number) => void }) {
   if (!snap.logs_ok) {
     return (
       <div className="ov-warn" data-tauri-drag-region>
@@ -232,7 +233,8 @@ function OverlayBody({ snap, onTier, onPick, cargoOn }: { snap: Snapshot; onTier
     );
   }
   const live = snap.chars.filter((c) => c.run);
-  const idle = snap.chars.filter((c) => !c.run);
+  // скрытые вручную лишние окна (в абисс фрегатами — максимум 3) не показываем, пока не войдут в абисс
+  const idle = snap.chars.filter((c) => !c.run && !hidden.includes(c.char_id));
   // свои окна в одном абиссе — одна карточка группы
   const blocks: CharLive[][] = [];
   live.forEach((c) => {
@@ -243,12 +245,13 @@ function OverlayBody({ snap, onTier, onPick, cargoOn }: { snap: Snapshot; onTier
   return (
     <>
       <Asks asks={snap.asks ?? []} />
+      {snap.share_ask && <ShareAskCard key={snap.share_ask.run_ids.join(',')} ask={snap.share_ask} />}
       {blocks.map((b) => b.length > 1
         ? <LiveBlock key={b[0].run!.group_id!} c={b[0]} run={mergeRuns(b)} members={b} onTier={onTier} onPick={onPick} />
         : <LiveBlock key={b[0].char_id} c={b[0]} run={b[0].run!} onTier={onTier} onPick={onPick} />)}
       {idle.length > 0 && (
         <div className="ov-idle">
-          {idle.map((c) => <IdleRow key={c.char_id} c={c} now={snap.now} hint={cargoOn} />)}
+          {idle.map((c) => <IdleRow key={c.char_id} c={c} now={snap.now} hint={cargoOn} onHide={onHide && (idle.length > 1 ? () => onHide(c.char_id) : undefined)} />)}
         </div>
       )}
       {snap.chars.length === 0 && <div className="ov-empty">{t('ov.no_chars')}</div>}
@@ -323,6 +326,48 @@ function Asks({ asks }: { asks: Ask[] }) {
             onClick={() => { close(); setRunShare(a.key, n).catch(console.error); }}>{n}</button>
         ))}
         <button className="ov-ask-x" onClick={close} title={t('ov.later_change')}><IconX size={11} /></button>
+      </div>
+    </div>
+  );
+}
+
+/** Сколько показывать «Поделиться забегом?» — потом карточка скрывается сама (= «Нет»). */
+const SHARE_ASK_MS = 120_000;
+
+/** «Поделиться забегом? [Всё] [Без лута] [Нет] [Всегда]» — после выхода из абисса (режим «спрашивать»). */
+function ShareAskCard({ ask }: { ask: ShareAsk }) {
+  const [done, setDone] = useState(false);
+  const [err, setErr] = useState(false);
+  const answered = useRef(false);
+  const answer = (a: ShareAnswer) => {
+    if (answered.current) return;
+    answered.current = true;
+    setDone(true);
+    shareAnswer(ask.run_ids, a).catch(() => { setErr(true); window.setTimeout(() => setErr(false), 4000); });
+  };
+  // не ответили за 2 минуты — как «Нет»; вопрос пропал из снимка без ответа (прошли 2 мин, новый забег) — тоже
+  const alive = useRef(false);
+  useEffect(() => {
+    alive.current = true;
+    const id = window.setTimeout(() => answer('no'), SHARE_ASK_MS);
+    return () => {
+      window.clearTimeout(id);
+      alive.current = false;
+      // StrictMode монтирует эффект дважды — отвечаем, только если карточка действительно ушла
+      window.setTimeout(() => { if (!alive.current && !answered.current) { answered.current = true; shareAnswer(ask.run_ids, 'no').catch(() => {}); } }, 0);
+    };
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  if (err) return <div className="ov-ask" data-testid="ov-share-err">{t('ov.share_failed')}</div>;
+  if (done) return null;
+  const what = [ask.ship_name, ask.tier != null ? `T${ask.tier}${ask.weather ? ' ' + weatherShort(ask.weather) : ''}` : null, fmtShort(ask.duration_s)].filter(Boolean).join(' · ');
+  return (
+    <div className="ov-ask" data-nodrag data-testid="ov-share-ask">
+      <div className="ov-ask-q">{rich('ov.share_q', { what })}</div>
+      <div className="ov-ask-btns">
+        <button className="ov-ask-btn main" onClick={() => answer('all')} data-testid="ov-share-all">{t('ov.share_all')}</button>
+        <button className="ov-ask-btn" onClick={() => answer('noloot')} data-testid="ov-share-noloot">{t('ov.share_noloot')}</button>
+        <button className="ov-ask-btn" onClick={() => answer('no')} data-testid="ov-share-no">{t('ov.share_no')}</button>
+        <button className="ov-ask-btn" onClick={() => answer('always')} title={t('ov.share_always_title')} data-testid="ov-share-always">{t('ov.share_always')}</button>
       </div>
     </div>
   );
@@ -453,7 +498,7 @@ function LiveBlock({ c, run, members, onTier, onPick }: { c: CharLive; run: Live
 /** Сколько минут после выхода показывать итог забега вместо «последний забег». */
 const AFTER_RUN_MIN = 15;
 
-function IdleRow({ c, now, hint }: { c: CharLive; now: string; hint: boolean }) {
+function IdleRow({ c, now, hint, onHide }: { c: CharLive; now: string; hint: boolean; onHide?: () => void }) {
   const lr = c.last_run;
   const recent = !!lr && (parseLocal(now).getTime() - parseLocal(lr.ended_at ?? lr.started_at).getTime()) / 60000 <= AFTER_RUN_MIN;
   const warn = c.ready?.warning;
@@ -469,6 +514,7 @@ function IdleRow({ c, now, hint }: { c: CharLive; now: string; hint: boolean }) 
           <b className="num">{fmtShort(lr.duration_s)}</b> · {recent ? t('ov.exited', { ago: fmtAgo(lr.ended_at ?? lr.started_at, now) }) : fmtAgo(lr.ended_at ?? lr.started_at, now)}
         </span>
       ) : <span className="muted">{t('ov.no_runs')}</span>}
+      {onHide && <button className="ov-hide" data-nodrag data-testid="ov-hide" onClick={onHide} title={t('ov.hide_char')}><IconX size={10} /></button>}
     </div>
     {recent && <AfterRun c={c} />}
     {warn && <div className="ov-supply" title={supplyTitle(warn)} data-testid="ov-supply">⚠ {supplyText(warn)}</div>}

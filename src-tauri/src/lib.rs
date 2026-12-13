@@ -38,6 +38,32 @@
 //!     // ошибки: "too_big" | "bad_type"; в настройки (sounds.custom) id добавляет интерфейс
 //! invoke<ArrayBuffer>("read_sound", { id })               // байты своего звука (сырой ответ IPC) → decodeAudioData
 //! invoke<void>("delete_sound", { id })                    // удалить файл своего звука
+//! // обмен результатами (все запросы к серверу — из Rust; ошибки — коды: no_server, bad_server_url,
+//! // not_connected, name_taken, name_invalid: …, unauthorized: …, forbidden, rate_limited, unavailable,
+//! // network: …, server: …, esi: …, not_shareable)
+//! invoke<ShareInfo>("share_info")
+//! invoke<ShareInfo>("share_connect", { charId })           // access-токен персонажа уходит ОДИН раз → API-ключ
+//! invoke<void>("share_disconnect")                        // DELETE /v1/auth/key, ключ удаляется
+//! invoke<ShareInfo>("share_set_name", { name: "Nick" | null }) // PATCH /v1/me (409 → name_taken)
+//! invoke<object>("share_me")                              // GET /v1/me — что хранится на сервере
+//! invoke<void>("share_delete_me")                         // DELETE /v1/me — удалить мои данные на сервере
+//! invoke<void>("share_answer", { runIds, answer: "all" | "noloot" | "no" | "always" }) // вопрос / «Поделиться»
+//! invoke<Record<string, { status, error, sent }>>("share_statuses")
+//! invoke<void>("share_open_site")                         // открыть сайт сервера в браузере
+//! // «Поддержать ISK»: имя персонажа донатов — константа сборки или /v1/site сервера; ссылки — только https
+//! invoke<{ character_name, boosty_url, github_sponsors_url }>("donate_info")
+//! invoke<boolean>("donate_open_in_game", { charId })      // ESI /ui/openwindow/information/; без права — вход (true)
+//! invoke<void>("donate_open_link", { kind: "boosty" | "github" })
+//! // мультибокс (только Windows; иначе supported = false / ошибка "not_supported"). Программа НИКОГДА не
+//! // отправляет в окна EVE ввод — только миниатюры и смена активного окна по нажатию пользователя.
+//! invoke<MbState>("mb_state")                              // окна EVE, миниатюры, ошибки хоткеев
+//! invoke<void>("mb_activate", { id })                      // «Перейти»: сделать окно EVE активным
+//! invoke<void>("mb_reset_layout")                          // расставить миниатюры по умолчанию
+//! // только из окон-миниатюр (mbthumb-*):
+//! invoke<void>("mb_thumb_slot", { x, y, w, h })            // где рисовать DWM-миниатюру (физ. px)
+//! invoke<void>("mb_thumb_click")                           // клик — активировать её окно EVE
+//! invoke<void>("mb_thumb_drag")                            // перетаскивание (если не закреплено)
+//! invoke<void>("mb_thumb_resize")                          // размер за угол (если не закреплено)
 //! ```
 //!
 //! # События (`listen` из `@tauri-apps/api/event`)
@@ -45,10 +71,14 @@
 //! - `click_through` — `boolean`, после Ctrl+Shift+A или `set_click_through`;
 //! - `overlay_visible` — `boolean`, после Ctrl+Shift+O, крестика, трея или `set_overlay_visible`;
 //! - `esi_status` — `EsiCharacter[]`, после каждой фоновой синхронизации ESI;
-//! - `cargo_copy` — `CargoOutcome`, после копии трюма (Ctrl+C в инвентаре EVE): трюм запомнен / лут забега.
+//! - `cargo_copy` — `CargoOutcome`, после копии трюма (Ctrl+C в инвентаре EVE): трюм запомнен / лут забега;
+//! - `share_changed` — без данных: очередь обмена изменилась (отправлено, ошибка, нужно переподключить);
+//! - `mb_state` — `MbState` мультибокса, когда изменилось (окна EVE, активное, бой для подписей).
 
 mod clipboard;
 mod esi;
+mod multibox;
+pub mod share;
 mod sounds;
 
 use std::collections::HashSet;
@@ -63,6 +93,7 @@ use abyss_core::{
     Snapshot, Stats,
 };
 use esi::EsiService;
+use share::{ShareInfo, ShareService};
 use serde::{Deserialize, Serialize};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::Wry;
@@ -78,6 +109,8 @@ use tauri_plugin_opener::OpenerExt;
 const POLL_INTERVAL: Duration = Duration::from_millis(700);
 const CLICK_THROUGH_SHORTCUT: &str = "ctrl+shift+a";
 const OVERLAY_SHORTCUT: &str = "ctrl+shift+o";
+/// Сочетания оверлея — мультибоксу их не отдаём.
+const RESERVED_SHORTCUTS: [&str; 2] = [CLICK_THROUGH_SHORTCUT, OVERLAY_SHORTCUT];
 
 // ---------------------------------------------------------------- состояние
 
@@ -161,7 +194,17 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 #[tauri::command]
 fn get_snapshot(state: State<'_, AppState>) -> Snapshot {
-    lock(&state.engine).snapshot()
+    let snap = lock(&state.engine).snapshot();
+    // скрытый персонаж вошёл в абисс — значит, он в деле: снова показывать
+    let mut settings = lock(&state.settings);
+    let before = settings.hidden_chars.len();
+    settings.hidden_chars.retain(|id| !snap.chars.iter().any(|c| c.char_id == *id && c.run.is_some()));
+    if settings.hidden_chars.len() != before {
+        if let Err(e) = write_json(&state.settings_path(), &*settings) {
+            eprintln!("настройки: {e}");
+        }
+    }
+    snap
 }
 
 #[tauri::command]
@@ -296,7 +339,15 @@ fn save_settings(
     if let Some(main) = app.get_webview_window("main") {
         apply_window_theme(&main, &settings);
     }
+    let hotkeys_changed = {
+        let old = &lock(&state.settings).multibox;
+        let m = &settings.multibox;
+        old.chars != m.chars || old.hotkey_next != m.hotkey_next || old.hotkey_prev != m.hotkey_prev || old.hotkey_hit != m.hotkey_hit
+    };
     *lock(&state.settings) = settings;
+    if hotkeys_changed {
+        multibox::apply_hotkeys(&app, &RESERVED_SHORTCUTS);
+    }
     Ok(())
 }
 
@@ -478,6 +529,373 @@ async fn get_current_fit(
     blocking(move || esi.current_fit(char_id)).await
 }
 
+// ---------------------------------------------------------------- обмен результатами
+
+/// Изменить настройки из Rust (обмен включён/выключен, режим «всегда», имя) и записать settings.json.
+fn update_settings(state: &AppState, f: impl FnOnce(&mut Settings)) -> Result<Settings, String> {
+    let mut g = lock(&state.settings);
+    let mut next = g.clone();
+    f(&mut next);
+    write_json(&state.settings_path(), &next)?;
+    *g = next.clone();
+    Ok(next)
+}
+
+fn share_info_of(app: &AppHandle) -> ShareInfo {
+    let state = app.state::<AppState>();
+    let sharing = lock(&state.settings).sharing.clone();
+    let counts = lock(&state.engine).store().share_counts();
+    app.state::<Arc<ShareService>>().info(&sharing, counts)
+}
+
+/// Адрес сервера и ключ для него; нет — `no_server` / `not_connected`.
+fn share_key(app: &AppHandle) -> Result<(share::Client, String), String> {
+    let sharing = lock(&app.state::<AppState>().settings).sharing.clone();
+    let url = share::effective_url(&sharing)?.ok_or("no_server")?;
+    let kf = app.state::<Arc<ShareService>>().key_for(&url).ok_or("not_connected")?;
+    let key = kf.api_key()?;
+    Ok((share::Client::new(&url)?, key))
+}
+
+#[tauri::command]
+fn share_info(app: AppHandle) -> ShareInfo {
+    share_info_of(&app)
+}
+
+/// «Включить обмен»: access-токен выбранного персонажа (ESI, при необходимости обновляется) уходит один раз
+/// в `POST /v1/auth/eve`, в ответ — свой API-ключ сервера (хранится зашифрованным, как токены ESI).
+#[tauri::command]
+async fn share_connect(app: AppHandle, char_id: u64) -> Result<ShareInfo, String> {
+    blocking(move || {
+        let state = app.state::<AppState>();
+        let svc = app.state::<Arc<ShareService>>().inner().clone();
+        let esi = app.state::<Arc<EsiService>>().inner().clone();
+        let sharing = lock(&state.settings).sharing.clone();
+        let url = share::effective_url(&sharing)?.ok_or("no_server")?;
+        let name = esi.characters().into_iter().find(|c| c.char_id == char_id).ok_or("esi: not connected")?.name;
+        let client = share::Client::new(&url)?;
+        let out = {
+            let token = esi.access_token(char_id).map_err(|e| format!("esi: {e}"))?;
+            client.auth(&token).map_err(|r| r.err_code())?
+        };
+        let prev = svc.key_for(&url);
+        svc.set_key(Some(share::KeyFile::new(&url, &out.api_key, &out, char_id, &name)?))?;
+        // прежний ключ больше не нужен — отозвать (не вышло — сервер сам отзовёт лишние)
+        if let Some(k) = prev.as_ref().and_then(|p| p.api_key().ok()) {
+            let _ = client.delete_key(&k);
+        }
+        // новый аккаунт / другой персонаж — прежние отметки «отправлено» к нему не относятся
+        if out.created || prev.is_some_and(|p| p.char_id != char_id) {
+            lock(&state.engine).store().share_clear()?;
+        }
+        update_settings(&state, |s| {
+            s.sharing.enabled = true;
+            s.sharing.display_name = out.display_name.clone();
+        })?;
+        svc.wake();
+        app.emit("share_changed", ()).ok();
+        Ok(share_info_of(&app))
+    })
+    .await
+}
+
+/// «Отключить»: отозвать ключ на сервере (`DELETE /v1/auth/key`) и забыть его. Данные на сервере остаются.
+#[tauri::command]
+async fn share_disconnect(app: AppHandle) -> Result<(), String> {
+    blocking(move || {
+        if let Ok((client, key)) = share_key(&app) {
+            let _ = client.delete_key(&key);
+        }
+        app.state::<Arc<ShareService>>().set_key(None)?;
+        update_settings(&app.state::<AppState>(), |s| s.sharing.enabled = false)?;
+        app.emit("share_changed", ()).ok();
+        Ok(())
+    })
+    .await
+}
+
+/// Отображаемое имя (`PATCH /v1/me`); `null`/пусто — снова псевдоним. 409 — `name_taken`.
+#[tauri::command]
+async fn share_set_name(app: AppHandle, name: Option<String>) -> Result<ShareInfo, String> {
+    blocking(move || {
+        let name = name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
+        let (client, key) = share_key(&app)?;
+        let svc = app.state::<Arc<ShareService>>();
+        match client.patch_name(&key, name.as_deref()) {
+            share::Res::Ok(v) => {
+                svc.update_names(&v);
+                let dn = v.get("display_name").and_then(|x| x.as_str()).map(String::from);
+                update_settings(&app.state::<AppState>(), |s| s.sharing.display_name = dn)?;
+                Ok(share_info_of(&app))
+            }
+            share::Res::Api { status: 409, .. } => Err("name_taken".into()),
+            share::Res::Api { status: 422, message, details, .. } => Err(format!("name_invalid: {}", if details.is_empty() { message } else { details.join("; ") })),
+            r => {
+                svc.note(&r);
+                Err(r.err_code())
+            }
+        }
+    })
+    .await
+}
+
+/// «Что хранится»: `GET /v1/me`.
+#[tauri::command]
+async fn share_me(app: AppHandle) -> Result<serde_json::Value, String> {
+    blocking(move || {
+        let (client, key) = share_key(&app)?;
+        match client.me(&key) {
+            share::Res::Ok(v) => Ok(v),
+            r => {
+                app.state::<Arc<ShareService>>().note(&r);
+                Err(r.err_code())
+            }
+        }
+    })
+    .await
+}
+
+/// «Удалить мои данные на сервере» (`DELETE /v1/me`): аккаунт, забеги, фиты, ключи. Локально — забыть ключ и отметки.
+#[tauri::command]
+async fn share_delete_me(app: AppHandle) -> Result<(), String> {
+    blocking(move || {
+        let (client, key) = share_key(&app)?;
+        let svc = app.state::<Arc<ShareService>>();
+        match client.delete_me(&key) {
+            share::Res::Ok(_) => {
+                svc.set_key(None)?;
+                let state = app.state::<AppState>();
+                lock(&state.engine).store().share_clear()?;
+                update_settings(&state, |s| {
+                    s.sharing.enabled = false;
+                    s.sharing.display_name = None;
+                })?;
+                app.emit("share_changed", ()).ok();
+                Ok(())
+            }
+            r => {
+                svc.note(&r);
+                Err(r.err_code())
+            }
+        }
+    })
+    .await
+}
+
+/// Ответ на «Поделиться забегом?» и кнопка «Поделиться» в «Забегах»: `all` — выбранные блоки, `noloot` — без
+/// лута, `no` — не отправлять, `always` — отправлять всегда (режим) и этот тоже.
+#[tauri::command]
+fn share_answer(app: AppHandle, run_ids: Vec<String>, answer: String) -> Result<(), String> {
+    if !["all", "noloot", "no", "always"].contains(&answer.as_str()) {
+        return Err("answer: all | noloot | no | always".into());
+    }
+    let state = app.state::<AppState>();
+    let svc = app.state::<Arc<ShareService>>();
+    let mut sharing = lock(&state.settings).sharing.clone();
+    let now = chrono::Utc::now().timestamp();
+    if answer == "no" {
+        let engine = lock(&state.engine);
+        for id in &run_ids {
+            engine.store().share_decline(id, now)?;
+        }
+        return Ok(());
+    }
+    let url = share::effective_url(&sharing)?.ok_or("no_server")?;
+    if !sharing.enabled || svc.key_for(&url).is_none() {
+        return Err("not_connected".into());
+    }
+    if answer == "always" {
+        sharing = update_settings(&state, |s| s.sharing.mode = "always".into())?.sharing;
+    }
+    let blocks = share::blocks_for(&answer, &sharing);
+    let mut ok = 0;
+    {
+        let engine = lock(&state.engine);
+        for id in &run_ids {
+            if engine.store().share_enqueue(id, &blocks, now).is_ok() {
+                ok += 1;
+            }
+        }
+    }
+    svc.wake();
+    app.emit("share_changed", ()).ok();
+    if ok == 0 && !run_ids.is_empty() {
+        return Err("not_shareable".into());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn share_statuses(state: State<'_, AppState>) -> serde_json::Map<String, serde_json::Value> {
+    share::statuses(lock(&state.engine).store())
+}
+
+/// «Посмотреть общую статистику»: сайт сервера в браузере (ссылки наружу — только из Rust).
+#[tauri::command]
+fn share_open_site(app: AppHandle) -> Result<(), String> {
+    let sharing = lock(&app.state::<AppState>().settings).sharing.clone();
+    let url = share::effective_url(&sharing)?.ok_or("no_server")?;
+    app.opener().open_url(url, None::<&str>).map_err(|e| e.to_string())
+}
+
+/// Фоновая отправка (поток `share-sync`, своё соединение SQLite): раз в 30 с или сразу после ответа/подключения.
+fn spawn_share(app: AppHandle, db_path: PathBuf) {
+    std::thread::Builder::new()
+        .name("share-sync".into())
+        .spawn(move || {
+            let svc = app.state::<Arc<ShareService>>().inner().clone();
+            let mut store: Option<abyss_core::store::Store> = None;
+            let mut client: Option<share::Client> = None;
+            let version = env!("CARGO_PKG_VERSION");
+            loop {
+                svc.sleep();
+                let sharing = lock(&app.state::<AppState>().settings).sharing.clone();
+                if !sharing.enabled {
+                    continue;
+                }
+                let Ok(Some(url)) = share::effective_url(&sharing) else { continue };
+                if !svc.ready(&url) {
+                    continue;
+                }
+                let Some(key) = svc.key_for(&url).and_then(|k| k.api_key().ok()) else {
+                    svc.mark_reconnect();
+                    app.emit("share_changed", ()).ok();
+                    continue;
+                };
+                if store.is_none() {
+                    match abyss_core::store::Store::open(&db_path) {
+                        Ok(s) => store = Some(s),
+                        Err(e) => {
+                            eprintln!("обмен: база: {e}");
+                            continue;
+                        }
+                    }
+                }
+                if client.as_ref().is_none_or(|c| c.base() != url) {
+                    client = share::Client::new(&url).ok();
+                }
+                let (Some(st), Some(cl)) = (store.as_ref(), client.as_ref()) else { continue };
+                let o = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    share::tick(st, cl, &key, &sharing, version, chrono::Utc::now().timestamp())
+                }));
+                match o {
+                    Ok(o) => {
+                        svc.apply_tick(&o);
+                        if o.sent > 0 || o.unauthorized || o.forbidden || o.last_error.is_some() {
+                            app.emit("share_changed", ()).ok();
+                        }
+                    }
+                    Err(_) => eprintln!("обмен: panic"),
+                }
+            }
+        })
+        .expect("не удалось запустить поток обмена");
+}
+
+// ---------------------------------------------------------------- «Поддержать ISK»
+
+/// Встроенные в сборку значения «Поддержать ISK» (build.rs: `DONATION_CHARACTER_NAME`, `BOOSTY_URL`, `GITHUB_SPONSORS_URL`).
+const DONATION_CHARACTER_NAME: &str = env!("EMBED_DONATION_CHARACTER_NAME");
+const BOOSTY_URL: &str = env!("EMBED_BOOSTY_URL");
+const GITHUB_SPONSORS_URL: &str = env!("EMBED_GITHUB_SPONSORS_URL");
+
+#[derive(Debug, Clone, Serialize, Default)]
+struct DonateInfo {
+    /// Имя персонажа для перевода ISK; `None` — кнопка скрыта.
+    character_name: Option<String>,
+    boosty_url: Option<String>,
+    github_sponsors_url: Option<String>,
+}
+
+/// Ответ `/v1/site` сервера общей базы (если обмен настроен) — кэш на время работы.
+static SITE_INFO: Mutex<Option<DonateInfo>> = Mutex::new(None);
+
+fn nonempty(s: &str) -> Option<String> {
+    Some(s.trim().to_string()).filter(|x| !x.is_empty())
+}
+
+/// Ссылка наружу — только https.
+fn https_only(s: Option<String>) -> Option<String> {
+    s.filter(|u| url::Url::parse(u).is_ok_and(|x| x.scheme() == "https"))
+}
+
+fn donate_info_of(app: &AppHandle) -> DonateInfo {
+    let mut d = DonateInfo {
+        character_name: nonempty(DONATION_CHARACTER_NAME),
+        boosty_url: nonempty(BOOSTY_URL),
+        github_sponsors_url: nonempty(GITHUB_SPONSORS_URL),
+    };
+    if d.character_name.is_none() || d.boosty_url.is_none() || d.github_sponsors_url.is_none() {
+        let site = lock(&SITE_INFO).clone().or_else(|| {
+            let sharing = lock(&app.state::<AppState>().settings).sharing.clone();
+            let url = share::effective_url(&sharing).ok().flatten()?;
+            let v = match share::Client::new(&url).ok()?.site() {
+                share::Res::Ok(v) => v,
+                _ => return None,
+            };
+            let s = |k: &str| v.get(k).and_then(|x| x.as_str()).and_then(nonempty);
+            let d = DonateInfo { character_name: s("donation_character_name"), boosty_url: s("boosty_url"), github_sponsors_url: s("github_sponsors_url") };
+            *lock(&SITE_INFO) = Some(d.clone());
+            Some(d)
+        });
+        if let Some(x) = site {
+            d.character_name = d.character_name.or(x.character_name);
+            d.boosty_url = d.boosty_url.or(x.boosty_url);
+            d.github_sponsors_url = d.github_sponsors_url.or(x.github_sponsors_url);
+        }
+    }
+    // имя персонажа EVE: 3..37 символов, буквы/цифры/пробел/'-
+    d.character_name = d.character_name.filter(|n| (3..=37).contains(&n.chars().count()) && n.chars().all(|c| c.is_alphanumeric() || " '-".contains(c)));
+    d.boosty_url = https_only(d.boosty_url);
+    d.github_sponsors_url = https_only(d.github_sponsors_url);
+    d
+}
+
+#[tauri::command]
+async fn donate_info(app: AppHandle) -> Result<DonateInfo, String> {
+    blocking(move || Ok(donate_info_of(&app))).await
+}
+
+/// «Открыть в игре»: окно информации о персонаже донатов в клиенте EVE выбранного персонажа. Права
+/// `esi-ui.open_window.v1` нет — сначала инкрементальный вход EVE SSO (текущие права + это), потом окно.
+/// Возвращает `true`, если понадобился вход. Ошибки: `not_in_game: …`, `need_scope`, `not_found`, `no_name`, …
+#[tauri::command]
+async fn donate_open_in_game(app: AppHandle, esi: State<'_, Arc<EsiService>>, char_id: u64) -> Result<bool, String> {
+    let esi = esi.inner().clone();
+    blocking(move || {
+        let name = donate_info_of(&app).character_name.ok_or("no_name")?;
+        let mut who = char_id;
+        let mut logged = false;
+        if !esi.has_ui_scope(char_id) {
+            let c = esi.grant_ui_scope(char_id, |url| {
+                app.opener().open_url(url, None::<&str>).map_err(|e| format!("не удалось открыть браузер: {e}"))
+            })?;
+            who = c.char_id;
+            logged = true;
+            app.emit("esi_status", esi.characters()).ok();
+        }
+        esi.open_info_window(who, &name)?;
+        Ok(logged)
+    })
+    .await
+}
+
+/// Boosty / GitHub Sponsors — открыть ссылку из сборки или `/v1/site` (произвольный адрес из JS не принимается).
+#[tauri::command]
+async fn donate_open_link(app: AppHandle, kind: String) -> Result<(), String> {
+    blocking(move || {
+        let d = donate_info_of(&app);
+        let url = match kind.as_str() {
+            "boosty" => d.boosty_url,
+            "github" => d.github_sponsors_url,
+            _ => None,
+        }
+        .ok_or("no_link")?;
+        app.opener().open_url(url, None::<&str>).map_err(|e| e.to_string())
+    })
+    .await
+}
+
 // ---------------------------------------------------------------- окна
 
 fn apply_click_through(app: &AppHandle, enabled: bool) -> Result<(), String> {
@@ -602,7 +1020,7 @@ fn build_main(app: &AppHandle) -> tauri::Result<WebviewWindow> {
 
 /// Окна показывают только свой интерфейс: переход на внешний адрес и новые окна запрещены
 /// (ссылки наружу открываются только из Rust через opener — адрес входа EVE SSO).
-fn internal_url(u: &tauri::Url) -> bool {
+pub(crate) fn internal_url(u: &tauri::Url) -> bool {
     match u.scheme() {
         "tauri" => u.host_str() == Some("localhost"),
         // Windows/Android отдают бандл по http(s)://tauri.localhost
@@ -809,6 +1227,13 @@ fn spawn_poller(app: AppHandle) {
         .spawn(move || {
             let mut seen_runs: HashSet<String> = HashSet::new();
             loop {
+                // «Поделиться забегом?» — обмен включён, режим «спрашивать», ключ действует
+                let ask_on = {
+                    let sharing = lock(&app.state::<AppState>().settings).sharing.clone();
+                    sharing.enabled
+                        && sharing.mode == "ask"
+                        && matches!(share::effective_url(&sharing), Ok(Some(u)) if app.state::<Arc<ShareService>>().ready(&u))
+                };
                 let snap = {
                     let state = app.state::<AppState>();
                     let mut engine = lock(&state.engine);
@@ -821,8 +1246,14 @@ fn spawn_poller(app: AppHandle) {
                         Ok(Err(e)) => eprintln!("poll: {e}"),
                         Err(_) => eprintln!("poll: panic"),
                     }
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine.snapshot()))
-                        .ok()
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let mut s = engine.snapshot();
+                        if ask_on {
+                            s.share_ask = engine.share_ask(&s, share::ASK_WINDOW_S);
+                        }
+                        s
+                    }))
+                    .ok()
                 };
                 if let Some(mut snap) = snap {
                     snap.esi_sync = esi_sync_info(&app);
@@ -849,12 +1280,14 @@ pub fn run() {
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, shortcut, event| {
-                    if event.state() != ShortcutState::Pressed {
+                    let pressed = event.state() == ShortcutState::Pressed;
+                    // горячие клавиши мультибокса: одно нажатие — максимум одно переключение окна EVE
+                    if multibox::on_hotkey(app, shortcut, pressed) || !pressed {
                         return;
                     }
                     if shortcut.matches(Modifiers::CONTROL | Modifiers::SHIFT, Code::KeyO) {
                         toggle_overlay(app);
-                    } else {
+                    } else if shortcut.matches(Modifiers::CONTROL | Modifiers::SHIFT, Code::KeyA) {
                         toggle_click_through(app);
                     }
                 })
@@ -915,6 +1348,10 @@ pub fn run() {
             }
 
             app.manage(esi.clone());
+            app.manage(Arc::new(ShareService::new(&handle.state::<AppState>().data_dir)));
+            app.manage(multibox::Multibox::new(&handle.state::<AppState>().data_dir));
+            multibox::apply_hotkeys(&handle, &RESERVED_SHORTCUTS);
+            multibox::spawn(handle.clone());
             let emitter = handle.clone();
             let esi2 = esi.clone();
             esi.spawn(move |list| {
@@ -924,10 +1361,21 @@ pub fn run() {
                 refresh_stale_fits(&emitter, &esi2);
             });
             spawn_clipboard(handle.clone());
+            spawn_share(handle.clone(), db_path.clone());
             spawn_poller(handle);
             Ok(())
         })
         .on_window_event(|window, event| match event {
+            // миниатюры мультибокса: закрывает и двигает их только сама программа / мышь пользователя
+            WindowEvent::CloseRequested { api, .. } if window.label().starts_with(multibox::THUMB_PREFIX) => {
+                api.prevent_close();
+            }
+            WindowEvent::Moved(_) if window.label().starts_with(multibox::THUMB_PREFIX) => {
+                multibox::on_window_moved(window.app_handle(), window.label(), false);
+            }
+            WindowEvent::Resized(_) if window.label().starts_with(multibox::THUMB_PREFIX) => {
+                multibox::on_window_moved(window.app_handle(), window.label(), true);
+            }
             WindowEvent::CloseRequested { api, .. } => {
                 // Окна не закрываются, а прячутся. Выход — только из трея.
                 api.prevent_close();
@@ -970,6 +1418,25 @@ pub fn run() {
             pick_sound_file,
             read_sound,
             delete_sound,
+            share_info,
+            share_connect,
+            share_disconnect,
+            share_set_name,
+            share_me,
+            share_delete_me,
+            share_answer,
+            share_statuses,
+            share_open_site,
+            donate_info,
+            donate_open_in_game,
+            donate_open_link,
+            multibox::mb_state,
+            multibox::mb_activate,
+            multibox::mb_reset_layout,
+            multibox::mb_thumb_slot,
+            multibox::mb_thumb_click,
+            multibox::mb_thumb_drag,
+            multibox::mb_thumb_resize,
         ])
         .run(tauri::generate_context!())
         .expect("ошибка запуска Abyss Helper");

@@ -7,12 +7,14 @@ pub mod fit;
 pub mod group;
 mod ledger;
 pub mod model;
+pub mod multibox;
 pub mod npc_ref;
 pub mod parse;
 pub mod price;
 pub mod profit;
 mod report;
 pub mod run_loot;
+pub mod share;
 pub mod source;
 pub mod store;
 pub mod supplies;
@@ -142,6 +144,11 @@ impl Engine {
             .as_ref()
             .map(|s| s.presence().any(|(_, t)| (now - t).num_minutes() < within_min))
             .unwrap_or(false)
+    }
+
+    /// Мультибокс: персонажи из логов (id, имя) и их бой «сейчас» — без запросов к базе (для частого опроса).
+    pub fn combat_now(&self) -> Vec<(u64, String, Option<multibox::CharCombat>)> {
+        self.tracker.combat_now(tracker::now_utc())
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -287,6 +294,16 @@ impl Engine {
     /// Ручная поправка: персонаж перешёл в следующую комнату.
     pub fn next_room(&mut self, char_id: u64) {
         self.tracker.force_next_room(char_id, tracker::now_utc());
+    }
+
+    /// База (обмен результатами: очередь `share_queue`, пакеты — см. `share.rs`).
+    pub fn store(&self) -> &store::Store {
+        &self.store
+    }
+
+    /// «Поделиться забегом?» — забеги, закончившиеся ≤ `max_age_s` назад, без решения по ним.
+    pub fn share_ask(&self, snap: &Snapshot, max_age_s: i64) -> Option<ShareAsk> {
+        share::ask_of(&self.store, snap, max_age_s)
     }
 
     /// Все забеги в JSON — для «поделиться» / резервной копии.

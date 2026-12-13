@@ -12,7 +12,7 @@ let mqOn: (() => void) | null = null;
 export function applyTheme(theme: Theme | undefined) {
   last = theme;
   const root = document.documentElement;
-  const overlay = location.hash.startsWith('#/overlay');
+  const overlay = location.hash.startsWith('#/overlay') || location.hash.startsWith('#/thumb'); // и миниатюры мультибокса
   const want: Theme = overlay ? 'dark' : theme === 'light' || theme === 'system' ? theme : 'dark';
   if (mq && mqOn) { mq.removeEventListener('change', mqOn); mqOn = null; }
   root.dataset.themePref = want;

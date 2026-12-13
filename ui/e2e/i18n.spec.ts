@@ -33,7 +33,7 @@ async function noCyrillic(page: Page, where: string) {
 test.describe('английский интерфейс (?lang=en)', () => {
   test('оверлей: все режимы без кириллицы', async ({ page }) => {
     for (const q of ['', 'mock=danger', 'mock=idle', 'mock=after', 'mock=start', 'mock=group', 'mock=multi', 'mock=nologs',
-      'toast=run', 'toast=baseline', 'toast=no_before', 'ask=split', 'ask=party', 'esi=none']) {
+      'toast=run', 'toast=baseline', 'toast=no_before', 'ask=split', 'ask=party', 'esi=none', 'mock=after&share=on']) {
       await openOverlay(page, `lang=en${q ? '&' + q : ''}`);
       await page.waitForTimeout(800); // уведомление о копии трюма, строка ESI
       await noCyrillic(page, `overlay ${q || 'run'}`);
@@ -124,6 +124,17 @@ test.describe('английский интерфейс (?lang=en)', () => {
     await expect(page.getByTestId('sound-card')).toContainText('10 minutes left');
     await expect(page.getByTestId('appearance')).toContainText('logs from the English and Russian EVE clients');
     await noCyrillic(page, 'settings');
+    // обмен результатами включён: раздел, «что хранится», «Поддержать ISK»
+    await openMain(page, 'settings', 'lang=en&share=on');
+    await page.getByTestId('share-me').click();
+    await expect(page.getByTestId('share-me-view')).toBeVisible();
+    await page.getByTestId('donate-settings').click();
+    await expect(page.getByTestId('donate-panel')).toContainText('send a transfer to');
+    await noCyrillic(page, 'settings sharing');
+    await openMain(page, 'runs', 'lang=en&share=on');
+    await page.locator('.run-row', { has: page.locator('[data-status="error"]') }).first().click();
+    await expect(page.getByTestId('share-box')).toContainText('error');
+    await noCyrillic(page, 'runs sharing');
     await openMain(page, 'settings', 'lang=en&builtin=0&esi=expired');
     await expect(page.locator('.esi-err').first()).toContainText('login expired');
     await noCyrillic(page, 'settings expired');
@@ -159,12 +170,12 @@ test.describe('выбор языка', () => {
     })();
     expect(langs).toEqual(expect.arrayContaining(['en', 'ru', 'de', 'fr', 'es', 'ja', 'ko', 'zh']));
     for (const l of langs) {
-      for (const tab of ['now', 'runs', 'stats', 'settings'] as const) {
+      for (const tab of ['now', 'runs', 'stats', 'multibox', 'settings'] as const) {
         await openMain(page, tab, `lang=${l}&mock=idle`);
         await expect(page.locator('.loading')).toHaveCount(0);
         // ключ без перевода показался бы как «nav.now» / «stats.h_fits»
         const raw = await page.locator('.content').evaluate((el) => (el as HTMLElement).innerText.match(/\b[a-z]+\.[a-z_]+(\.[a-z_]+)*\b/g) ?? []);
-        expect(raw.filter((x) => /^(common|nav|now|runs|stats|set|snd|esi|esic|loot|tb|ov|fit|th|sup|chart|acct|bd|src|rust|tier|weather|kind|status|verdict|room|day|ago)\./.test(x)), `${l}/${tab}`).toEqual([]);
+        expect(raw.filter((x) => /^(common|nav|now|runs|stats|set|snd|esi|esic|loot|tb|ov|fit|th|sup|chart|acct|bd|src|rust|tier|weather|kind|status|verdict|room|day|ago|mb)\./.test(x)), `${l}/${tab}`).toEqual([]);
       }
       await openOverlay(page, `lang=${l}`);
       await expect(page.locator('.ov-run')).toBeVisible();

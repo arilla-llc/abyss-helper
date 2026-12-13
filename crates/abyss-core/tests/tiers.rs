@@ -21,7 +21,7 @@ fn leave(at: &str) -> Event {
     ev(at, EventKind::System(Some("Jita".into())))
 }
 fn hit(at: &str, who: &str) -> Event {
-    ev(at, EventKind::Combat(Combat::Out { target: who.into(), dmg: 100 }))
+    ev(at, EventKind::Combat(Combat::Out { target: who.into(), dmg: 100, weapon: "Light Entropic Disintegrator II".into() }))
 }
 
 #[test]

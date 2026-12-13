@@ -2,7 +2,7 @@
 // Аргументы команд отправляются и в camelCase (по умолчанию Tauri 2), и в snake_case —
 // лишние ключи Tauri игнорирует, так что подойдут обе сигнатуры на стороне Rust.
 
-import type { CargoOutcome, CurrentFilament, CustomSound, EsiAppInfo, EsiCharacter, Fit, Fitting, ProfitMode, ProfitReport, RunSummary, Settings, Snapshot, Stats } from './types';
+import type { CargoOutcome, CurrentFilament, CustomSound, EsiAppInfo, EsiCharacter, Fit, Fitting, MbState, ProfitMode, ProfitReport, RunSummary, Settings, ShareAnswer, ShareInfo, SharingSettings, ShareStatus, Snapshot, Stats } from './types';
 import { MockBackend, mockMode } from './mock';
 
 export const isTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
@@ -116,6 +116,14 @@ export function todayDate(): string {
 export async function patchSettings(patch: Partial<Settings>): Promise<Settings> {
   const next = { ...(await getSettings()), ...patch };
   await saveSettings(next);
+  return next;
+}
+
+/** Скрыть/показать персонажа в оверлее и «Сейчас» (пока не в абиссе). */
+export async function setCharHidden(charId: number, hidden: boolean): Promise<number[]> {
+  const cur = (await getSettings()).hidden_chars ?? [];
+  const next = hidden ? [...new Set([...cur, charId])] : cur.filter((x) => x !== charId);
+  await patchSettings({ hidden_chars: next });
   return next;
 }
 
@@ -298,4 +306,158 @@ export function subscribeCargo(cb: (o: CargoOutcome) => void): () => void {
     }),
   );
   return () => { cancelled = true; unlisten?.(); };
+}
+
+// ── обмен результатами (все запросы к серверу — в Rust; ошибки — коды, см. shareError) ──
+
+export const DEFAULT_SHARING: SharingSettings = { enabled: false, server_url: '', mode: 'ask', blocks: { combat: true, fit: true, loot: true }, display_name: null };
+/** Настройки обмена с недостающими полями по умолчанию. */
+export function sharingOf(s: Settings | null | undefined): SharingSettings {
+  const x = s?.sharing;
+  return { ...DEFAULT_SHARING, ...(x ?? {}), blocks: { ...DEFAULT_SHARING.blocks, ...(x?.blocks ?? {}) }, mode: x?.mode === 'always' || x?.mode === 'off' ? x.mode : 'ask' };
+}
+
+export async function shareInfo(): Promise<ShareInfo> {
+  if (!isTauri) return getMock().share.info();
+  return call('share_info');
+}
+
+/** «Включить обмен»: access-токен персонажа уходит на сервер один раз → свой API-ключ. */
+export async function shareConnect(charId: number): Promise<ShareInfo> {
+  if (!isTauri) return getMock().share.connect(charId);
+  return call('share_connect', { charId, char_id: charId });
+}
+
+export async function shareDisconnect(): Promise<void> {
+  if (!isTauri) return getMock().share.disconnect();
+  await call('share_disconnect');
+}
+
+/** Отображаемое имя; null — снова псевдоним. Ошибки: name_taken, name_invalid: …. */
+export async function shareSetName(name: string | null): Promise<ShareInfo> {
+  if (!isTauri) return getMock().share.setName(name);
+  return call('share_set_name', { name });
+}
+
+/** «Что хранится» — GET /v1/me. */
+export async function shareMe(): Promise<Record<string, unknown>> {
+  if (!isTauri) return getMock().share.me();
+  return call('share_me');
+}
+
+/** «Удалить мои данные на сервере». */
+export async function shareDeleteMe(): Promise<void> {
+  if (!isTauri) return getMock().share.deleteMe();
+  await call('share_delete_me');
+}
+
+/** Ответ на «Поделиться забегом?» / кнопка «Поделиться» в «Забегах». */
+export async function shareAnswer(runIds: string[], answer: ShareAnswer): Promise<void> {
+  if (!isTauri) return getMock().share.answer(runIds, answer);
+  await call('share_answer', { runIds, run_ids: runIds, answer });
+}
+
+export async function shareStatuses(): Promise<Record<string, ShareStatus>> {
+  if (!isTauri) return getMock().share.statuses();
+  return call('share_statuses');
+}
+
+/** «Посмотреть общую статистику» — сайт сервера в браузере (открывает Rust). */
+export async function shareOpenSite(): Promise<void> {
+  if (!isTauri) { getMock().share.siteOpened = true; return; }
+  await call('share_open_site');
+}
+
+/** Событие `share_changed` (очередь обмена изменилась). В демо — изменения мока. Возвращает функцию отписки. */
+export function subscribeShare(cb: () => void): () => void {
+  if (!isTauri) return getMock().share.subscribe(cb);
+  let unlisten: (() => void) | null = null;
+  let cancelled = false;
+  import('@tauri-apps/api/event').then(({ listen }) =>
+    listen('share_changed', () => cb()).then((u) => {
+      if (cancelled) u(); else unlisten = u;
+    }),
+  );
+  return () => { cancelled = true; unlisten?.(); };
+}
+
+// ── «Поддержать ISK» ──
+
+export type DonateInfo = { character_name: string | null; boosty_url: string | null; github_sponsors_url: string | null };
+
+/** Имя персонажа для донатов (сборка или /v1/site сервера) и ссылки; нет имени — кнопка скрыта. */
+export async function donateInfo(): Promise<DonateInfo> {
+  if (!isTauri) return getMock().donateInfo();
+  return call('donate_info');
+}
+
+/** «Открыть в игре» (ESI): без права esi-ui.open_window.v1 — сначала вход EVE с этим правом. true — понадобился вход. */
+export async function donateOpenInGame(charId: number): Promise<boolean> {
+  if (!isTauri) return getMock().donateOpen(charId);
+  return call('donate_open_in_game', { charId, char_id: charId });
+}
+
+export async function donateOpenLink(kind: 'boosty' | 'github'): Promise<void> {
+  if (!isTauri) { getMock().donateLinks.push(kind); return; }
+  await call('donate_open_link', { kind });
+}
+
+// ── мультибокс (только Windows) ──────────────────────────────────────────
+// Программа НИКОГДА не отправляет в клиенты EVE клавиши/клики/курсор — только живые миниатюры (DWM) и смена
+// активного окна по нажатию пользователя (хоткей или клик по миниатюре): одно нажатие — одно переключение.
+
+export async function mbState(): Promise<MbState> {
+  return isTauri ? call('mb_state') : getMock().mbState();
+}
+
+/** Событие `mb_state` (когда изменилось). В браузере — мок раз в секунду. */
+export function subscribeMbState(cb: (s: MbState) => void): () => void {
+  if (!isTauri) {
+    const m = getMock();
+    cb(m.mbState());
+    const t = setInterval(() => { m.mbTick++; cb(m.mbState()); }, 1000);
+    return () => clearInterval(t);
+  }
+  let unlisten: (() => void) | null = null;
+  let cancelled = false;
+  mbState().then((s) => !cancelled && cb(s)).catch(console.error);
+  import('@tauri-apps/api/event').then(({ listen }) =>
+    listen<MbState>('mb_state', (e) => cb(e.payload)).then((u) => {
+      if (cancelled) u(); else unlisten = u;
+    }),
+  );
+  return () => { cancelled = true; unlisten?.(); };
+}
+
+/** «Перейти»: сделать окно EVE активным. */
+export async function mbActivate(id: number): Promise<void> {
+  if (!isTauri) return getMock().mbActivate(id);
+  await call('mb_activate', { id });
+}
+
+export async function mbResetLayout(): Promise<void> {
+  if (!isTauri) { getMock().mbResets++; return; }
+  await call('mb_reset_layout');
+}
+
+/** Окно-миниатюра: где DWM рисует картинку окна EVE (физ. px от левого верхнего угла окна). */
+export async function mbThumbSlot(r: { x: number; y: number; w: number; h: number }): Promise<void> {
+  if (!isTauri) { (window as unknown as { __mbSlot?: unknown }).__mbSlot = r; return; }
+  await call('mb_thumb_slot', r);
+}
+
+/** Клик по миниатюре — активировать её окно EVE. */
+export async function mbThumbClick(label: string): Promise<void> {
+  if (!isTauri) return getMock().mbThumbClick(label);
+  await call('mb_thumb_click');
+}
+
+export async function mbThumbDrag(): Promise<void> {
+  if (!isTauri) { getMock().mbDrags++; return; }
+  await call('mb_thumb_drag');
+}
+
+export async function mbThumbResize(): Promise<void> {
+  if (!isTauri) { getMock().mbDrags++; return; }
+  await call('mb_thumb_resize');
 }

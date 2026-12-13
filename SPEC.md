@@ -28,7 +28,11 @@ ui/                  — фронтенд React + Vite + TS (оба окна: ov
   (`first_run = false`). Повторный запуск exe (single-instance) — показать и сфокусировать главное окно.
   Кнопка звука в шапке — вкл/выкл звуковых уведомлений (`sounds.enabled`). Кнопка «T5 Эл» в шапке — меню «Сейчас жгу» (тир 0–6 × тип, «Сбросить»). Первые 60 с забега в карточке — ряд
   из 2–4 чипов «филамент?» (выбранный, недавние, из ассетов ESI); клик — для этого забега и дальше.
-- `main` — большое окно 1100×720, обычное. URL `index.html#/main`. Вкладки: «Сейчас», «Забеги», «Статистика», «Настройки».
+- `main` — большое окно 1100×720, обычное. URL `index.html#/main`. Вкладки: «Сейчас», «Забеги», «Статистика»,
+  «Мультибокс» (0.4.0), «Настройки».
+- `mbthumb-<hwnd hex>` (0.4.0, только Windows) — окна-миниатюры мультибокса, по одному на окно EVE: без рамки,
+  прозрачные, поверх (опция), без панели задач, создаются/удаляются Rust. URL `index.html#/thumb?label=…`.
+  См. «Мультибокс».
   «Сейчас» — экран между забегами (не дубль оверлея): персонаж в абиссе — одна строка «в абиссе, комната 2/3 · см.
   оверлей»; «Готов к заходу?» по каждому персонажу не в абиссе (`CharLive.ready`): ✓/✗ трюм скопирован после
   последнего забега, ✓/✗ филамент («сейчас жгу») и сколько таких (копия трюма / ассеты ESI), ✓/✗ EVE API, корабль ·
@@ -59,6 +63,7 @@ type Snapshot = {
   logs_dir: string | null;
   logs_ok: boolean;            // папка найдена и читается
   esi_sync: { last_sync: string | null; next_sync: string | null } | null; // ESI (заполняет оболочка); null — не подключён
+  share_ask?: ShareAsk | null; // «Поделиться забегом?» (заполняет оболочка, см. «Обмен результатами»)
 };
 
 type CharLive = {
@@ -69,6 +74,7 @@ type CharLive = {
   last_run: RunSummary | null; // последний завершённый (с loot)
   cargo: { last_copy_at: string | null; need: "before" | "after" | null } | null; // подсказки про копии трюма
   ready: Readiness | null;     // «Готов к заходу?» — только не в абиссе (кэш 10 с)
+  combat: CharCombat | null;   // 0.4.0: бой «сейчас» (журнал, в абиссе и вне) — подписи мультибокса; null — боя не было 20 с
 };
 
 type Consumable = { type_id: number; name: string; kind: "charge" | "paste" | "booster"; qty: number };
@@ -265,7 +271,14 @@ type Fitting = { fitting_id: number; name: string; description: string; ship_typ
   `decodeAudioData` и Web Audio (без asset protocol, CSP не ослаблен); `delete_sound({ id })`. id строго
   `^[0-9a-f]{32}\.(wav|mp3|ogg)$` (`src-tauri/src/sounds.rs`), иначе `bad_id`.
 - `set_click_through(bool)`, `open_main()`, `open_overlay()`
-- `export_runs() -> string` — JSON всех забегов (для «поделиться»)
+- Мультибокс (0.4.0, только Windows; на других ОС `supported = false` / ошибка `not_supported`): `mb_state() -> MbState`,
+  `mb_activate({ id })` (кнопка «Перейти»; id проверяется — только окно клиента EVE, иначе `not_eve`),
+  `mb_reset_layout()`; только из окон `mbthumb-*`: `mb_thumb_slot({ x, y, w, h })`, `mb_thumb_click()`,
+  `mb_thumb_drag()`, `mb_thumb_resize()` (закреплено — `locked`). Событие `mb_state: MbState` — когда изменилось.
+- `export_runs() -> string` — JSON всех забегов (резервная копия)
+- `share_info`, `share_connect`, `share_disconnect`, `share_set_name`, `share_me`, `share_delete_me`, `share_answer`,
+  `share_statuses`, `share_open_site` — см. «Обмен результатами»; `donate_info`, `donate_open_in_game`,
+  `donate_open_link` — см. «Поддержать ISK»
 - `get_profit({ days?, charId?, mode?: "earned" | "cash", tier? }) -> ProfitReport` — профит по дням и предметам
   (`mode` по умолчанию `earned`, см. «Профит: режимы»)
 - `esi_login() -> EsiCharacter` — вход через EVE SSO в браузере (ждёт до 5 мин)
@@ -286,7 +299,7 @@ type Fitting = { fitting_id: number; name: string; description: string; ship_typ
 Событие `cargo_copy: CargoOutcome` — копия трюма обработана: `{ kind: "baseline"|"run"|"no_before"|"in_run", char_id,
 char_name, at, run_id, isk_loot, isk_burned, isk_supplies, isk_net, items, paired }` (оверлей — уведомление на 5 с).
 
-`Settings = { logs_dir: string|null; overlay_opacity: number; sharing_enabled: boolean; share_anonymous: boolean; share_server: string|null; esi_client_id: string|null; esi_contact: string|null; current_filament: { tier: number; weather: string; since: string|null } | null; cargo_clipboard: boolean /* по умолчанию true */; stats_from: string|null /* «начало учёта» YYYY-MM-DD */; include_estimate: boolean /* оценка по истории продаж, по умолчанию false */; theme: "dark"|"light"|"system" /* по умолчанию dark */; language: "auto"|string /* код языка, по умолчанию auto */; sounds: SoundSettings; start_minimized: boolean /* false */; first_run: boolean /* false; true — после самого первого запуска */ }`
+`Settings = { logs_dir: string|null; overlay_opacity: number; sharing: SharingSettings /* см. «Обмен результатами» */; esi_client_id: string|null; esi_contact: string|null; current_filament: { tier: number; weather: string; since: string|null } | null; cargo_clipboard: boolean /* по умолчанию true */; stats_from: string|null /* «начало учёта» YYYY-MM-DD */; include_estimate: boolean /* оценка по истории продаж, по умолчанию false */; theme: "dark"|"light"|"system" /* по умолчанию dark */; language: "auto"|string /* код языка, по умолчанию auto */; sounds: SoundSettings; start_minimized: boolean /* false */; first_run: boolean /* false; true — после самого первого запуска */; multibox: MultiboxSettings /* 0.4.0, см. «Мультибокс» */ }`
 
 `SoundSettings = { enabled: boolean /* true */; volume: number /* 0..1, 0.7 */; voice: boolean /* true; false — «только сигнал» */; preset: "soft"|"alarm"|"siren"|"klaxon"|"radar" /* soft */; voice_name: string|null /* null — лучший для языка */; voice_rate: number /* 0.5..2, 1 */; voice_pitch: number /* 0..2, 1 */; custom: { id: string; name: string }[]; alerts: { kind: "time_left"|"forecast_danger"|"room_over_avg"|"run_end_copy"|"supply_low"; enabled: boolean; minutes?: number; percent?: number; sound?: string /* пресет или "custom:<id>"; нет — общий */ }[] }`
 — по умолчанию time_left 10/5/2/1 (вкл), forecast_danger (вкл), room_over_avg 50 % (выкл), run_end_copy (выкл), supply_low (выкл).
@@ -428,7 +441,8 @@ Hadal 4, Benthic 5, Endobenthic 6. Число в `*_weather_N` — сила по
   пулом); мутированные (`Abyssal …`) — `/dogma/dynamic/items/{type}/{item}/` без авторизации, JSON в
   `dynamic_items(item_id)` (неизменен). Корабля в снимке нет или снимок старше 6 ч → `fit_stale`; после каждой
   синхронизации ассетов забегам с этим `ship_item_id` за последние 2 ч фит досохраняется (`SyncResult.fits`),
-  идущему забегу — из потока ESI. Повторный разбор логов фит не затирает. Делиться фитами — позже.
+  идущему забегу — из потока ESI. Повторный разбор логов фит не затирает. Фиты уходят в обмен результатами (блок «фит»).
+- Опциональное право `esi-ui.open_window.v1` (`OPTIONAL_SCOPES`) — только по «Поддержать ISK → Открыть в игре».
 - Цены — за трейтом `PriceSource` (`price.rs`: `JitaPrices` — основной, `FuzzworkPrices`, `EsiAveragePrices`,
   `JitaBuyPrices`), чтобы подключить Janice.
 
@@ -552,10 +566,146 @@ Hadal 4, Benthic 5, Endobenthic 6. Число в `*_weather_N` — сила по
 - «Статистика → По мобам» (`Stats.by_mob`): комнат, средний урон по нам / нейт / наш урон за комнату, доля комнат
   со скрамом, способности по справочнику; по убыванию `dmg_in_avg + neut_avg`.
 
-## Обмен результатами (заложено, выключено)
+## Обмен результатами (0.3.0)
 
-У каждого забега стабильный uuid (v5 от char_id + время входа). `export_runs` отдаёт JSON по схеме RunSummary.
-Синхронизация с сервером — отдельный модуль позже; в UI в «Настройках» переключатель (disabled, «скоро»).
+По желанию, анонимно, по умолчанию выключен. Сервер — Abyss Helper Server (закрытый), API v1. **Все запросы к серверу —
+из Rust** (`src-tauri/src/share.rs`; CORS приватных маршрутов закрыт, сетевых прав у JS нет).
+
+- `Settings.sharing = { enabled: bool /* false */, server_url: string /* "" — встроенный */, mode: "ask"|"always"|"off"
+  /* ask */, blocks: { combat, fit, loot } /* все true */, display_name: string|null }`, serde default (старые поля
+  `sharing_enabled/share_anonymous/share_server` отбрасываются). `enabled`/`display_name` ставит Rust (подключение, имя).
+- Адрес: `server_url`, иначе встроенный `SHARE_SERVER_URL` (build.rs; env или `src-tauri/share_server_url.txt`).
+  Только `https://`, `http://` — только 127.0.0.1/localhost; без логина/запроса/якоря; перенаправления не выполняются.
+- **Подключение** `share_connect({charId})`: access-токен персонажа (`EsiService::access_token`, с обновлением) уходит
+  **один раз** в `POST /v1/auth/eve` → `api_key` + псевдоним. Ключ — `share_key.json` в app_data, `protect`/`unprotect`
+  из `esi/tokens.rs` (DPAPI), привязан к адресу сервера (другой адрес — «не подключено»). Прежний ключ отзывается;
+  `created` или другой персонаж — локальные отметки очереди сбрасываются. `share_disconnect` — `DELETE /v1/auth/key`,
+  `share_set_name({name|null})` — `PATCH /v1/me` (409 → `name_taken`, 422 → `name_invalid: …`), `share_me` —
+  `GET /v1/me`, `share_delete_me` — `DELETE /v1/me` (+ ключ и очередь локально), `share_open_site` — сайт (opener).
+  Ошибки — коды: `no_server`, `bad_server_url`, `not_connected`, `unauthorized: …`, `forbidden`, `rate_limited`,
+  `unavailable`, `network: …`, `server: HTTP n …`, `esi: …`, `not_shareable` (UI переводит, хвост — `data-raw`).
+- **Пакет** — `abyss_core::share::build_packet(run, fit, blocks)` / `Store::share_packet(run_id, blocks)`: `run_uuid`
+  = id, `started_hour` = начало вниз до часа (`…T14:00:00Z`), `duration_s` (≤ 1500), `status` (`active` — не
+  отправляется), `tier`, `weather` (5 типов) / `weather_level`, `ship_type_id`, `ship_name`; `rooms` ≤ 3: `idx`,
+  `spawn`, `duration_s`, бой (если блок и в комнате есть урон): `dmg_out/in`, `neut_gj`/`scrams` (сумма по NPC),
+  `threats` (известные виды, ≤ 16/32), `enemies` (≤ 64, только NPC); `fit` (блок, `fit_hash` забега, тот же корабль):
+  модули/заряды/мутированные (≤ 8 атрибутов), дроны, трюм, EFT («[Корабль, Abyss XXXX]»); `loot` (блок, attribution ≠
+  pending): предметы с type_id > 0 (псевдо-id строк копии без типа не уходят), ISK лута/филамента/расходников, `source`;
+  `group_size` = max(ответ «сколько делили», свои окна), `share` — доля (с лутом). Имена чистятся как на сервере
+  (строгий набор символов, не `[]()<>{}|@*`, не похоже на систему/станцию/регион) + исключаются имена своих
+  персонажей, `party.others`, система входа. Никогда: `entry_system`, `char_*`, `party`, `ship_item_id`, `taken_at`,
+  корпорации. `client_version` добавляет оболочка при отправке.
+- **Очередь** `share_queue(run_uuid PK, payload, attempts, last_error, status queued|sent|error|declined, blocks,
+  next_at, updated_at, sent_at)`. Поток `share-sync` (своё соединение SQLite) раз в 30 с / по `wake`: `always` —
+  ставит забеги, закончившиеся ≤ 60 мин назад и не решённые; пересобирает пакеты строк за 48 ч по их блокам — изменился
+  (лут pending → exact/clipboard, досохранён фит, тир, доля) → снова `queued` целиком; отправка `POST /v1/runs`
+  (Bearer), ≤ 20 за проход: 2xx → `sent` (если пакет не пересобрали за время отправки), 429 → `Retry-After`, 5xx/404/
+  сеть → бэкофф 30 с·2ⁿ ≤ 1 ч (проход прерывается), 400/413/422 → `error` без повтора, 401 → «нужно переподключить
+  обмен» (`ShareInfo.reconnect`), 403 → `forbidden`. Событие `share_changed`.
+- **Вопрос** (режим `ask`, ключ действует): `Snapshot.share_ask = { run_ids, chars, ended_at, duration_s, ship_name,
+  tier, weather }` — забеги персонажей не в абиссе, закончившиеся ≤ 120 с назад, без строки в очереди (свои окна —
+  одним вопросом). Оверлей: «Поделиться забегом? [Всё] [Без лута] [Нет] [Всегда]» → `share_answer({ runIds, answer:
+  "all"|"noloot"|"no"|"always" })` (`no` — `declined`; `always` — ещё и режим); 2 мин без ответа или вопрос пропал —
+  «Нет». «Забеги»: значок ↑✓/↑…/↑!/↑· (отправлен / в очереди / ошибка / не отправлялся — `declined` тоже) и
+  «Поделиться»/«Повторить» в деталях (`share_statuses() → { run_id: { status, error, sent } }`), только при подключённом
+  обмене. «Настройки → Обмен результатами»: что уходит / не уходит никогда, выбор персонажа, «Вы на сервере как
+  Pilot-7F3A», имя, режим, блоки, счётчики, «Посмотреть общую статистику», «Что хранится», «Отключить», «Удалить мои
+  данные на сервере» (подтверждение), «Дополнительно» — адрес сервера; экспорт JSON.
+- Проверки: `cargo test -p abyss-core --test share` (пакет без систем/имён, блоки, очередь, поздний лут);
+  `src-tauri/tests/share-e2e.sh` — сквозная против настоящего сервера (временная база, тестовый JWKS по HTTP).
+
+## «Поддержать ISK» (0.3.0)
+
+Ненавязчиво: ссылка внизу боковой панели главного окна (`DonateLink`) и строка внизу «Настроек» (`DonateRow`); не в
+оверлее, без всплывающих окон и напоминаний. `donate_info() → { character_name, boosty_url, github_sponsors_url }`:
+константы сборки (`DONATION_CHARACTER_NAME` / `donation_character.txt`, `BOOSTY_URL`, `GITHUB_SPONSORS_URL`), чего нет —
+из `GET /v1/site` сервера обмена (если адрес задан; кэш на сеанс); ссылки только https; нет имени — ничего не
+показывается. Панель: «Поддержать проект ISK: перевод персонажу <Имя> в игре. Хочешь анонимно — напиши в причине
+anon», «Открыть в игре» — `donate_open_in_game({charId})`: id по имени `POST /universe/ids/` (кэш), `POST
+/ui/openwindow/information/?target_id=` с токеном персонажа; права `esi-ui.open_window.v1` (`OPTIONAL_SCOPES`, не в
+основном входе) нет — сначала инкрементальный вход EVE SSO (текущие права + основной набор + это), ответ `true`;
+ошибки `not_in_game: …`, `need_scope`, `not_found`; «Скопировать имя» (`navigator.clipboard`); Boosty/GitHub —
+`donate_open_link({kind})` (адрес из Rust, не из JS).
+
+## Мультибокс (0.4.0, только Windows)
+
+Аналог EVE-O Preview для полёта в абисс несколькими окнами EVE на одном ПК (например, тремя Нергалами).
+
+**ЖЁСТКОЕ ПРАВИЛО (бан от CCP).** Программа НИКОГДА не отправляет в клиенты EVE клавиши, клики, движение курсора,
+не использует SendInput / keybd_event / mouse_event / PostMessage / SendMessage с вводом в окна EVE, не применяет
+«трюки» с имитацией нажатий для смены фокуса и не повторяет действия в нескольких окнах. Разрешено только:
+живые миниатюры окон (DWM: `DwmRegisterThumbnail` / `DwmUpdateThumbnailProperties` — только картинка) и, по нажатию
+пользователя (его глобальная горячая клавиша или клик по миниатюре), сделать окно активным (`ShowWindow(SW_RESTORE)`
+для свёрнутого + `SetForegroundWindow`) — смена фокуса окна, не ввод в игру. **Одно нажатие пользователя — максимум
+одно переключение окна** (`multibox::switch_to` — единственное место; защита от дребезга 120 мс). Правило
+продублировано в комментариях `src-tauri/src/multibox/{mod,win32}.rs`, в разделе UI и в README; тест
+`crates/abyss-core/tests/multibox_no_input.rs` проверяет, что в коде оболочки нет API ввода.
+
+**Устройство.**
+- Ядро `crates/abyss-core/src/multibox.rs` (без Win32, тесты на любой ОС): `parse_title` («EVE - Имя» → персонаж,
+  «EVE» → экран входа, остальное — не клиент), `link_windows` (окно ↔ персонаж логов по имени без учёта регистра),
+  `CombatLog` (журнал боя персонажа за 30 с — ведётся в `Tracker` всегда, не только в абиссе; облака погоды и маяки
+  не считаются), `mark_other_target`, `most_hit`, `cycle_list` / `cycle_next`, `fit_rect` / `snap_height` /
+  `default_rect`, `norm_hotkey`.
+- Оболочка `src-tauri/src/multibox/`: `win32.rs` (cfg(windows), без типов Tauri; `windows-sys` 0.59: EnumWindows,
+  заголовок/класс `trinityWindow`/процесс `exefile.exe`, IsIconic, GetForegroundWindow, SetForegroundWindow,
+  ShowWindow, GetClientRect, DWM), `stub.rs` (не Windows — «не поддерживается»), `mod.rs` — поток `multibox`
+  (150 мс): окна EVE, связь с персонажами и бой (`Engine::combat_now`, без базы; движок занят — прошлые данные),
+  какие миниатюры нужны, создание/удаление окон-хостов, свойства DWM, видимость (`SW_SHOWNOACTIVATE` — не отбирать
+  фокус у игры), событие `mb_state`. Окна Tauri создаются/двигаются без блокировки состояния мультибокса (иначе
+  взаимная блокировка с главным потоком).
+- Окно-хост — окно Tauri без рамки на миниатюру. DWM рисует миниатюру поверх своей области окна (её сообщает HTML,
+  `mb_thumb_slot`, физ. px; окно EVE вписывается с сохранением пропорций), поэтому подписи — в полосах сверху (имя,
+  «скрам»/«нейт», −урон по нему/с, свой урон/с) и снизу («⌖ цель · N с», «другая цель»), рамка — вокруг (активное
+  — акцент, бьют/скрам/нейт — красная). Мышь получает HTML: клик без сдвига — `mb_thumb_click`, сдвиг > 4 px —
+  `mb_thumb_drag` (`start_dragging`), уголок — `mb_thumb_resize` (`start_resize_dragging`). Права JS: только
+  `core:event:default` (`capabilities/thumb.json`, окна `mbthumb-*`).
+- Место/размер — `multibox_layout.json` (`{ "<имя в нижнем регистре>": {x, y, w, h} }`, физ. px), пишет только Rust
+  через 500 мс после последнего перемещения/ресайза; при ресайзе с `keep_ratio` высота подгоняется под пропорции окна
+  EVE (`snap_height`). Нет сохранённого или монитор отключён — ряд сверху основного монитора правее оверлея
+  (`default_rect`). Экран входа («EVE») не запоминается.
+- Видимость: миниатюра есть у каждого найденного окна EVE с `show` (по умолчанию да; `hidden_chars` оверлея не
+  влияют); скрыта, если `hide_active` и это активное окно, или `hide_inactive` (по умолчанию) и на переднем плане не
+  EVE и не окно Abyss Helper.
+- Горячие клавиши: tauri-plugin-global-shortcut, регистрирует Rust (права JS не нужны) при запуске и при изменении в
+  `save_settings`. Формат — модификаторы `ctrl`/`alt`/`shift`/`super` + `KeyboardEvent.code` («ctrl+shift+Digit1»,
+  «F1», «Numpad3»). Ошибки (`MbState.hotkey_errors`): `invalid`, `reserved` (Ctrl+Shift+A/O оверлея), `duplicate`,
+  `taken: …` (занята другой программой). Действия: персонаж — его окно; `next`/`prev` — по кругу (`order`, затем
+  остальные по алфавиту; активно не EVE — первое/последнее); `hit` — больший урон за 5 с, никого не бьют — скрам/нейт,
+  иначе ничего. Уже активное окно не переключается.
+- Подписи (`CharCombat`, всё из Gamelogs): `hit` — урон по персонажу за 5 с (`in_dps` = урон/5), `scram`/`neut` — за
+  12 с (сообщения раз в цикл модуля), `out_dps` — свой урон за 10 с; цель — серия попаданий одним оружием по одному
+  имени, пауза > 8 с или другая цель — новая серия; «стреляет сейчас» — последнее попадание ≤ 6 с назад; основное
+  оружие — больше урона за 10 с (дроны по другой цели не сбивают серию дезинтеграторов); `other_target` — у
+  большинства (≥ 2, без ничьей) одна цель, у этого другая. Журнал не различает одноимённых NPC — «одна цель» по имени.
+
+```ts
+type CharCombat = { in_dps: number; hit: boolean; scram: boolean; neut: boolean; target: string | null;
+  target_s: number; out_dps: number; other_target: boolean };
+type EveWindow = { id: number /* HWND */; title: string; name: string | null /* null — экран входа */;
+  char_id: number | null /* логи персонажа */; minimized: boolean; active: boolean;
+  thumb: string | null /* метка окна-миниатюры */; combat: CharCombat | null };
+type MbState = { supported: boolean; enabled: boolean; windows: EveWindow[]; foreground: "eve" | "ours" | "other";
+  opacity: number; labels: boolean; locked: boolean;
+  hotkey_errors: { hotkey: string; action: string /* char:<имя> | next | prev | hit */; error: string }[] };
+type MultiboxSettings = { enabled: boolean /* false */; opacity: number /* 0.9, 0.2..1 — DWM opacity */;
+  always_on_top: boolean /* true */; locked: boolean /* false */; hide_active: boolean /* false */;
+  hide_inactive: boolean /* true */; keep_ratio: boolean /* true */; labels: boolean /* true */;
+  width: number; height: number /* 320×210 — новая миниатюра, физ. px */; order: string[];
+  chars: { name: string; show: boolean /* true */; hotkey: string | null }[];
+  hotkey_next: string | null; hotkey_prev: string | null; hotkey_hit: string | null };
+```
+
+Вкладка «Мультибокс» (`ui/src/multibox/MultiboxTab.tsx`): правило, «Окна EVE» (порядок ↑↓, персонаж и «логи найдены /
+логов нет — только имя / экран входа», чипы активно/свёрнуто/миниатюра/бьют, цель, «показывать миниатюру», своя
+клавиша, «Перейти»), «Миниатюры» (опции, непрозрачность, «Сбросить расположение»), «Горячие клавиши» (запись:
+клик → сочетание; Esc — отмена, Backspace/Delete — очистить; Ctrl+Shift+A/O и повтор отклоняются сразу). Миниатюра —
+`ui/src/multibox/Thumb.tsx`. Мок: `?mb=on|calm|unsupported`, окна Main/Alt/Third Pilot + экран входа; в
+`window.__mbSwitches` — переключения, `window.__mbSlot` — область миниатюры.
+
+Не проверено автоматически (только Windows, руками — README «Мультибокс: как проверить на Windows»): поиск окон,
+DWM-миниатюры поверх прозрачного окна WebView2, смена переднего окна (Windows разрешает её процессу, получившему
+последний ввод пользователя, — наш хоткей/клик), позиции на нескольких мониторах и с масштабом ≠ 100 %.
 
 ## Логи
 

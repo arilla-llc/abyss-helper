@@ -113,7 +113,8 @@ To use your own Chrome/Chromium instead of the Playwright download — `PW_CHROM
 **What the e2e tests cover.** The UI in a regular browser on mock data (`ui/src/mock.ts` — outside Tauri the app
 switches to it automatically; modes are URL parameters: `?mock=danger|idle|after|nologs|start|group|multi`,
 `?ask=split|party`, `?toast=run|baseline|no_before|in_run`, `?esi=none|expired`, `?builtin=0`, `?login=fail`,
-`?lang=en|ru|de|…`, `?theme=dark|light|system`, `?first=1` — the very first launch).
+`?lang=en|ru|de|…`, `?theme=dark|light|system`, `?first=1` — the very first launch; sharing: `?share=on|fail`,
+`?server=none`; support: `?donate=none|fail`).
 Covered: the overlay (timer, room segments, forecast and margin, threats and NPC list, filament menu, “too slow” /
 nobody in the abyss / no logs / just entered / group of windows, cargo-copy toasts, loot-sharing questions,
 “EVE API not connected”); the main window — all four tabs: “Now” (in-abyss line, “Ready to go in?” checklist, last
@@ -125,7 +126,9 @@ without reload, “Auto” from the system language, all 8 languages open with n
 one event per group of windows, “copy your cargo”, mute button, thresholds/“Test”/status in Settings — what was
 played is recorded in `window.__abyssSounds`; 0.2.2: Abyss Rock by default, “Test” plays the file (`source: 'file:rock-danger'`),
 voice over the fragment ~1.2 s in, mute cuts it, load/decode failure → synthesis, settings migration; 0.2.1: presets and per-alert sounds, the voice list (stubbed
-`speechSynthesis`; headless has no voices — “Signal only”), custom sound with mocked `pick_sound_file`/`read_sound`), the “First launch” block. Every test fails on any browser console error or HTTP ≥ 400.
+`speechSynthesis`; headless has no voices — “Signal only”), custom sound with mocked `pick_sound_file`/`read_sound`), the “First launch” block; 0.3.0: sharing (enable, name taken,
+modes and blocks, “What is stored”, the after-run question and its answers incl. auto-hide after 2 min, badges and
+“Share” in Runs, deleting data with confirmation) against a mock server, and “Support with ISK”. Every test fails on any browser console error or HTTP ≥ 400.
 
 **What e2e does not cover.** The native part: Tauri windows (transparency, always-on-top, click-through, height
 fitting, dragging), tray, global hotkeys, reading the Windows clipboard, EVE SSO login (browser, port 8765, DPAPI),
@@ -152,6 +155,28 @@ real EVE logs and ESI/Fuzzwork requests, installers, actual audio output and Win
     uses the chosen voice/rate/pitch; “Custom file…” opens the dialog, a 2 MB+ file is rejected, the file plays.
     0.2.2: Abyss Rock fragments play in the app (CSP `connect-src 'self'`), the voice ducks the music, the overlay
     speaker button cuts a fragment; an upgrade from 0.2.1 with “Soft” switches to Abyss Rock, other presets stay.
+
+## Multibox: several EVE windows (0.4.0, Windows only)
+
+A built-in EVE-O Preview–style tool for flying the abyss with several clients on one PC (e.g. three Nergals):
+the **Multibox** tab of the main window.
+
+> **Hard rule (CCP bans input automation).** Abyss Helper **never** sends keystrokes, clicks or mouse movement to EVE
+> clients, never uses `SendInput`/`PostMessage`/`SendMessage` with input into EVE windows and never repeats actions
+> across windows. It only shows live window previews (drawn by Windows DWM) and, when **you** press a hotkey or click a
+> preview, brings that window to the front — a focus change like Alt+Tab, not game input.
+> **One press — at most one window switch.**
+
+- EVE windows are found by the title “EVE - Character name” (login screen — “EVE”) and the client class/process;
+  each is linked to the character's logs by name. Cycle order (↑↓), per-window “show preview” and hotkey, “Switch”.
+- Previews: click — switch to that window, drag — move, corner — resize (optionally keeping the EVE aspect ratio);
+  position and size are remembered per character. Options: lock layout, opacity, always on top, hide the active
+  client's preview, hide all previews when neither EVE nor Abyss Helper is in focus (default on), reset layout.
+- Captions (from logs only): name; frame for the active window; **red frame** when the character is being hit (last
+  ~5 s), scrammed or neuted; current target and **seconds on that target in a row** (switching resets disintegrator
+  spool-up); own DPS over 10 s; **“other target”** when two of the group shoot one target and this one another.
+- Global hotkeys: per character, next/previous in order, “the one taking the most damage now”. Windows hands the key
+  to Abyss Helper — it does not reach the game, so pick keys you don't use in EVE.
 
 ## Important: EVE window mode
 
@@ -279,6 +304,30 @@ The User-Agent contact (`Abyss Helper/<version> (contact: …)`) works the same 
   people shared the loot; profit is counted with your share (changeable in “Runs”). For fleet detection via ESI add
   the `esi-fleets.read_fleet.v1` scope to your application at developers.eveonline.com and log in again.
 
+## Sharing
+
+Optional, off by default: **Settings → Sharing → Enable sharing**. Pick one of your EVE-connected characters; its
+EVE login token is sent to the common-database server **once** to prove you are an EVE pilot, and the server returns
+its own API key (stored encrypted with DPAPI next to the ESI tokens, in `share_key.json`; it only works for the server
+that issued it). Publicly you appear as the server pseudonym (“Pilot-7F3A”) or a display name you set.
+
+- **Modes:** “Ask after a run” (default — the overlay asks “Share this run? All / No loot / No / Always” for 2 minutes
+  after you leave the abyss, then hides itself = “No”), “Always”, “Only manually” (the “Share” button in Runs).
+- **Blocks:** combat (damage per room, threats, NPCs), fit (modules, drones, EFT without the fit name), loot (items,
+  ISK, filament and supplies). Each run shows a badge in Runs: shared / queued / error / not shared.
+- **Sent:** run start rounded to the hour, duration and rooms, tier and weather, ship type. **Never sent:** solar
+  systems, stations and regions, your or other players’ character names, corporations and alliances (player ships seen
+  in the combat log are cut out on the client, and again on the server).
+- The queue lives in `abyss.db` (`share_queue`); a background thread sends every 30 s, retries 429/5xx/network errors
+  with backoff, marks 422 as an error, and asks to reconnect on 401. If loot arrives later (ESI sync / cargo copy), the
+  whole run is re-sent — the server replaces it.
+- **What is stored** shows the server’s `GET /v1/me`; **Disconnect** revokes the key; **Delete my data on the server**
+  (with confirmation) removes your account, runs, fits and keys there. “View common statistics” opens the site.
+- Build: the server address is built in from `SHARE_SERVER_URL` (or `src-tauri/share_server_url.txt`); otherwise set it
+  in “Advanced”. Only `https://` (plain `http://` only for `127.0.0.1`/`localhost`).
+- End-to-end check against a real local server: `src-tauri/tests/share-e2e.sh` (needs the closed server repository
+  next to this one; signs test JWTs with the server’s test RSA key).
+
 ## Where data lives
 
 `%APPDATA%\com.arilla.eveabyss\`:
@@ -286,15 +335,16 @@ The User-Agent contact (`Abyss Helper/<version> (contact: …)`) works the same 
 - `settings.json` — settings (logs folder, opacity, theme, language, sound, etc.);
 - `overlay.json` — overlay position;
 - `esi_accounts.json` — connected EVE characters; refresh tokens are encrypted with Windows (DPAPI) and can only be
-  decrypted under your Windows account. Asset snapshots, transactions and prices are in `abyss.db`.
+  decrypted under your Windows account. Asset snapshots, transactions and prices are in `abyss.db`;
+- `share_key.json` — sharing: the server API key (DPAPI) and your pseudonym (only if sharing is enabled).
 
 EVE logs are read from `Documents\EVE\logs` by default (the `Chatlogs` and `Gamelogs` folders).
 If yours are elsewhere, set the folder in Settings.
 
 ## Privacy: what is read and what goes online
 
-The app works locally; it has no server of its own, nothing is sent anywhere except what’s listed below, and there
-is no telemetry or analytics.
+The app works locally; nothing is sent anywhere except what’s listed below, and there is no telemetry or analytics.
+Sharing results with the common-database server is opt-in (see “Sharing”).
 
 **Read on your computer**
 - EVE logs (`Chatlogs` — only local chat files, `Gamelogs`) in the chosen folder — read-only;
@@ -309,10 +359,13 @@ is no telemetry or analytics.
 - `esi.evetech.net` — data of connected characters (assets, wallet, ship, location, killmails, fittings, fleet), item
   type info and market prices. To recognize a cargo copy, **line names** of the copied inventory that look like item
   names are sent to ESI (`/universe/ids/`) — not the whole clipboard;
-- `market.fuzzwork.co.uk` — Jita prices (type IDs only).
+- `market.fuzzwork.co.uk` — Jita prices (type IDs only);
+- only if you enable sharing — the common-database server: the EVE login token once (verification), then run packets
+  (see “Sharing” — no systems, names or corporations) with the server’s own key; `GET /v1/site` for the donation name;
+- only when you press “Support with ISK → Open in game” — ESI `/ui/openwindow/information/` with the optional
+  `esi-ui.open_window.v1` permission (asked for by a separate EVE login the first time, not part of the main login).
 
-All requests carry `User-Agent: Abyss Helper/<version> (contact: …)`, as CCP asks.
-“Send runs to the server” in Settings is not implemented yet and is off.
+All ESI requests carry `User-Agent: Abyss Helper/<version> (contact: …)`, as CCP asks.
 
 **Local login server.** During login (up to 5 minutes) the app listens on `127.0.0.1:8765` (and `[::1]:8765`) only
 to receive the EVE SSO response; the port is closed after login.
@@ -320,6 +373,14 @@ to receive the EVE SSO response; the port is closed after login.
 **Tokens.** Refresh tokens are stored in `esi_accounts.json` encrypted with DPAPI (your Windows account key), access
 tokens — in memory only. Tokens are never logged or passed to the UI. Disconnect a character — “Settings → EVE API →
 Disconnect”; revoke access completely — at https://community.eveonline.com/support/third-party-applications/.
+
+## Support the project
+
+Abyss Helper is free. If it helps you, **Support with ISK** (a small link at the bottom of the main window sidebar,
+and at the bottom of Settings) shows the character to send ISK to in game (write `anon` in the reason to stay
+anonymous), “Open in game” and “Copy name”. No pop-ups or reminders. The donation character is built in
+(`DONATION_CHARACTER_NAME` / `src-tauri/donation_character.txt`) or taken from the sharing server; without it the link
+is hidden. `BOOSTY_URL` / `GITHUB_SPONSORS_URL` at build time add links.
 
 ## License
 

@@ -1,22 +1,25 @@
+import { DonateLink } from './Donate';
 import { useEffect, useState, type ReactNode } from 'react';
 import { useSnapshot } from '../common';
 import { overlayVisible, setOverlayVisible, subscribeMainTab, subscribeOverlayVisible } from '../api';
-import { IconActivity, IconChart, IconList, IconOverlay, IconSettings } from '../icons';
+import { IconActivity, IconChart, IconList, IconOverlay, IconSettings, IconWindows } from '../icons';
 import NowTab from './NowTab';
 import RunsTab from './RunsTab';
 import StatsTab from './StatsTab';
 import SettingsTab from './SettingsTab';
+import MultiboxTab from '../multibox/MultiboxTab';
 import { t as tr } from '../i18n';
 import '../styles/main.css';
 
 /** Подпись вкладки. */
 export const tabLabel = (id: string) => tr(`nav.${id}`);
 
-type Tab = 'now' | 'runs' | 'stats' | 'settings';
+type Tab = 'now' | 'runs' | 'stats' | 'multibox' | 'settings';
 const TABS: { id: Tab; icon: ReactNode }[] = [
   { id: 'now', icon: <IconActivity size={18} /> },
   { id: 'runs', icon: <IconList size={18} /> },
   { id: 'stats', icon: <IconChart size={18} /> },
+  { id: 'multibox', icon: <IconWindows size={18} /> },
   { id: 'settings', icon: <IconSettings size={18} /> },
 ];
 
@@ -65,12 +68,14 @@ export default function MainWindow() {
           <div className={`logs-state${snap && !snap.logs_ok ? ' bad' : ''}`}>
             <i />{snap ? (snap.logs_ok ? tr('nav.logs_ok') : tr('nav.logs_bad')) : '…'}
           </div>
+          <DonateLink />
         </div>
       </nav>
       <main className="content">
         {tab === 'now' && <NowTab snap={snap} onSettings={() => go('settings')} />}
         {tab === 'runs' && <RunsTab />}
         {tab === 'stats' && <StatsTab onSettings={() => go('settings')} />}
+        {tab === 'multibox' && <MultiboxTab />}
         {tab === 'settings' && <SettingsTab snap={snap} />}
       </main>
     </div>

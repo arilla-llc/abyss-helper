@@ -7,8 +7,8 @@ use regex::Regex;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Combat {
-    /// Наш урон по цели.
-    Out { target: String, dmg: u32 },
+    /// Наш урон по цели (`weapon` — чем: оружие или дроны; для мультибокса — «сколько секунд по одной цели»).
+    Out { target: String, dmg: u32, weapon: String },
     /// Урон по нам.
     In { source: String, dmg: u32 },
     /// Промах по нам.
@@ -131,7 +131,7 @@ pub fn parse_local_line(line: &str, char_id: u64) -> Option<Event> {
 
 pub fn classify_combat(text: &str) -> Combat {
     if let Some(m) = OUT.captures(text) {
-        return Combat::Out { target: name(&m[2]), dmg: m[1].parse().unwrap_or(0) };
+        return Combat::Out { target: name(&m[2]), dmg: m[1].parse().unwrap_or(0), weapon: name(&m[3]) };
     }
     if let Some(m) = NEUT.captures(text) {
         return Combat::Neut { source: name(&m[2]), amount: m[1].parse().unwrap_or(0) };
@@ -293,7 +293,7 @@ mod tests {
     #[test]
     fn combat() {
         let out = "<color=0xff00ffff><b>1508</b> <color=0x77ffffff><font size=10>на</font> <b><color=0xffffffff><localized hint=\"Ephialtes Spearfisher\">Ephialtes Spearfisher*</b><font size=10><color=0x77ffffff> - <localized hint=\"Medium Vorton Projector II\">Medium Vorton Projector II*</localized> - Попал";
-        assert_eq!(classify_combat(&clean(out)), Combat::Out { target: "Ephialtes Spearfisher".into(), dmg: 1508 });
+        assert_eq!(classify_combat(&clean(out)), Combat::Out { target: "Ephialtes Spearfisher".into(), dmg: 1508, weapon: "Medium Vorton Projector II".into() });
         assert_eq!(classify_combat("Scylla Tyrannos*: промах мимо вашего корабля"), Combat::MissIn { source: "Scylla Tyrannos".into() });
         assert_eq!(classify_combat("355 из Vila Swarmer* - Пробил"), Combat::In { source: "Vila Swarmer".into(), dmg: 355 });
         assert_eq!(classify_combat("146 из Ephialtes Dissipator* - Praedormitan Missile* - Попал"), Combat::In { source: "Ephialtes Dissipator".into(), dmg: 146 });

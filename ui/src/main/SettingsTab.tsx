@@ -1,9 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
 import type { Settings, Snapshot, SoundAlert, SoundSettings, Theme } from '../types';
-import { deleteSound, exportRuns, getSettings, isTauri, patchSettings, pickSoundFile, saveSettings, setLogsDir } from '../api';
-import { IconCheck, IconDownload, IconFolder, IconGlobe, IconLayers, IconMonitor, IconMoon, IconOverlay, IconPlay, IconShare, IconSun, IconVolume, IconX } from '../icons';
+import { deleteSound, getSettings, isTauri, patchSettings, pickSoundFile, saveSettings, setLogsDir } from '../api';
+import { IconCheck, IconFolder, IconGlobe, IconLayers, IconMonitor, IconMoon, IconOverlay, IconPlay, IconSun, IconVolume, IconX } from '../icons';
 import { PageHead } from './MainWindow';
 import { EsiSection, FittingsSection } from './EsiSettings';
+import { ShareSection } from './ShareSettings';
+import { DonateRow } from './Donate';
 import { AccountingControls } from './Accounting';
 import { getLang, LOCALES, resolveLang, rich, t } from '../i18n';
 import { applyPrefs } from '../prefs';
@@ -44,17 +46,6 @@ export default function SettingsTab({ snap }: { snap: Snapshot | null }) {
     const next = { ...s, ...patch };
     setS(next);
     patchSettings(patch).then((v) => applyPrefs(v)).catch(() => {});
-  };
-
-  const doExport = async () => {
-    const json = await exportRuns();
-    const blob = new Blob([json], { type: 'application/json' });
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
-    a.download = `abyss-runs-${new Date().toISOString().slice(0, 10)}.json`;
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
-    flash(t('set.file_saved'));
   };
 
   return (
@@ -141,24 +132,12 @@ export default function SettingsTab({ snap }: { snap: Snapshot | null }) {
         </div>
       </section>
 
-      <section className="card setting">
-        <div className="set-ico"><IconShare size={18} /></div>
-        <div className="set-body">
-          <h3>{t('set.share')} <span className="soon">{t('set.soon')}</span></h3>
-          <p>{t('set.share_desc')}</p>
-          <div className="toggles disabled">
-            <label className="toggle"><input type="checkbox" checked={s?.sharing_enabled ?? false} disabled readOnly /><span className="sw" />{t('set.share_send')}</label>
-            <label className="toggle"><input type="checkbox" checked={s?.share_anonymous ?? true} disabled readOnly /><span className="sw" />{t('set.share_anon')}</label>
-            <input className="input mono" value={s?.share_server ?? ''} placeholder="https://…" disabled readOnly />
-          </div>
-          <div className="field-row">
-            <button className="btn" onClick={doExport}><IconDownload size={15} />{t('set.export')}</button>
-          </div>
-        </div>
-      </section>
+      <ShareSection settings={s} onSaved={setS} flash={flash} />
 
       <EsiSection settings={s} now={snap?.now} onSaved={setS} flash={flash} />
       <FittingsSection />
+
+      <DonateRow />
 
       <p className="foot-note muted">{isTauri ? 'Abyss Helper' : t('set.demo')}</p>
     </div>

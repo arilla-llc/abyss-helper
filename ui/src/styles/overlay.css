@@ -291,3 +291,8 @@ html[data-env="browser"] .ov-stage { padding: 28px; }
 .ov-room-t { white-space: nowrap; }
 .ov-room-t.slow { color: var(--tight); font-weight: 600; }
 .ov-foot .ov-iskh { font-weight: 650; }
+
+/* «скрыть лишнего персонажа» — видна при наведении на строку */
+.ov-hide { background: none; border: 0; padding: 0 0 0 4px; color: #8b93a7; cursor: pointer; opacity: 0; display: inline-flex; }
+.ov-idle-row:hover .ov-hide { opacity: 0.8; }
+.ov-hide:hover { color: #e7eaf3; opacity: 1; }

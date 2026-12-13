@@ -15,6 +15,9 @@ pub struct Snapshot {
     /// Вопросы оверлея после забега: делить ли лут группы, сколько человек делили лут.
     #[serde(default)]
     pub asks: Vec<Ask>,
+    /// «Поделиться забегом?» (заполняет оболочка: обмен включён, режим `ask`).
+    #[serde(default)]
+    pub share_ask: Option<ShareAsk>,
 }
 
 /// Вопрос оверлея после забега.
@@ -67,6 +70,10 @@ pub struct CharLive {
     /// «Готов к заходу?» (не в абиссе): копия трюма, филамент, фит, хватит ли зарядов.
     #[serde(default)]
     pub ready: Option<Readiness>,
+    /// Бой «сейчас» для подписей миниатюр мультибокса (журнал за последние секунды, в абиссе и вне его);
+    /// `None` — боя не было 20 с.
+    #[serde(default)]
+    pub combat: Option<crate::multibox::CharCombat>,
 }
 
 /// Расходник, потраченный за забег (по паре копий трюма; только статистика, не профит).
@@ -747,15 +754,18 @@ pub struct CurrentFilament {
 pub struct Settings {
     pub logs_dir: Option<String>,
     pub overlay_opacity: f64,
-    pub sharing_enabled: bool,
-    pub share_anonymous: bool,
-    pub share_server: Option<String>,
+    /// Обмен результатами с сервером общей базы (см. `share.rs`). До 0.3.0 — `sharing_enabled`/`share_anonymous`/
+    /// `share_server` (не использовались, при чтении отбрасываются).
+    pub sharing: SharingSettings,
     /// Client ID приложения с developers.eveonline.com (EVE SSO, PKCE без секрета).
     pub esi_client_id: Option<String>,
     /// Контакт для User-Agent запросов к ESI (почта или ник в игре).
     pub esi_contact: Option<String>,
     /// «Сейчас жгу: T5 Electrical» — тир для всех новых забегов, пока не сменят/сбросят.
     pub current_filament: Option<CurrentFilament>,
+    /// Персонажи, скрытые из оверлея и «Сейчас», пока не в абиссе (лишние окна: в абисс фрегатами — максимум 3).
+    /// Вошёл в абисс — снова показывается (убирается из списка).
+    pub hidden_chars: Vec<u64>,
     /// Читать трюм из буфера обмена (Ctrl+C в инвентаре EVE) — точный лут забега.
     pub cargo_clipboard: bool,
     /// «Начало учёта»: локальная дата `YYYY-MM-DD`, с которой считаются отчёты (статистика, профит, ISK/ч);
@@ -774,6 +784,142 @@ pub struct Settings {
     pub start_minimized: bool,
     /// Показать на «Сейчас» блок «первый запуск» (выставляется при самом первом запуске, снимается кнопкой «Понятно»).
     pub first_run: bool,
+    /// Мультибокс: миниатюры окон EVE и переключение между ними (только Windows). Место и размер миниатюр —
+    /// не здесь, а в `multibox_layout.json` (их пишет оболочка).
+    pub multibox: MultiboxSettings,
+}
+
+/// Мультибокс (аналог EVE-O Preview). Программа НИКОГДА не отправляет в клиенты EVE ввод (клавиши, клики,
+/// курсор) и не повторяет действия в нескольких окнах — только живые миниатюры и смена активного окна по
+/// нажатию пользователя (одно нажатие — максимум одно переключение).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct MultiboxSettings {
+    /// Показывать миниатюры (по умолчанию выключено).
+    pub enabled: bool,
+    /// Непрозрачность миниатюр 0.2..1.
+    pub opacity: f64,
+    /// Миниатюры всегда поверх.
+    pub always_on_top: bool,
+    /// Закрепить расположение: не двигать и не менять размер мышью.
+    pub locked: bool,
+    /// Скрывать миниатюру активного клиента.
+    pub hide_active: bool,
+    /// Скрывать все миниатюры, когда активно не окно EVE и не окно Abyss Helper (по умолчанию да).
+    pub hide_inactive: bool,
+    /// Сохранять пропорции окна EVE при изменении размера миниатюры.
+    pub keep_ratio: bool,
+    /// Подписи (имя, цель, урон) и цветная рамка.
+    pub labels: bool,
+    /// Размер новой миниатюры, физ. пиксели.
+    pub width: u32,
+    pub height: u32,
+    /// Порядок переключения по кругу (имена персонажей); кого нет — в конце по алфавиту.
+    pub order: Vec<String>,
+    /// По персонажу (имя из заголовка окна): показывать миниатюру, своя горячая клавиша.
+    pub chars: Vec<MultiboxChar>,
+    /// Горячие клавиши: следующий / предыдущий по кругу, к тому, кого бьют сильнее всего.
+    pub hotkey_next: Option<String>,
+    pub hotkey_prev: Option<String>,
+    pub hotkey_hit: Option<String>,
+}
+
+impl Default for MultiboxSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            opacity: 0.9,
+            always_on_top: true,
+            locked: false,
+            hide_active: false,
+            hide_inactive: true,
+            keep_ratio: true,
+            labels: true,
+            width: 320,
+            height: 210,
+            order: Vec::new(),
+            chars: Vec::new(),
+            hotkey_next: None,
+            hotkey_prev: None,
+            hotkey_hit: None,
+        }
+    }
+}
+
+impl MultiboxSettings {
+    /// Настройки персонажа по имени (без учёта регистра).
+    pub fn char(&self, name: &str) -> Option<&MultiboxChar> {
+        self.chars.iter().find(|c| c.name.eq_ignore_ascii_case(name))
+    }
+    /// Показывать ли миниатюру персонажа (по умолчанию да).
+    pub fn shows(&self, name: Option<&str>) -> bool {
+        name.and_then(|n| self.char(n)).is_none_or(|c| c.show)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct MultiboxChar {
+    pub name: String,
+    pub show: bool,
+    pub hotkey: Option<String>,
+}
+
+impl Default for MultiboxChar {
+    fn default() -> Self {
+        Self { name: String::new(), show: true, hotkey: None }
+    }
+}
+
+/// Обмен результатами: по желанию, анонимно (публично — псевдоним сервера или заданное имя).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct SharingSettings {
+    /// Обмен включён (подключён API-ключ сервера). По умолчанию выключен.
+    pub enabled: bool,
+    /// Адрес сервера (переопределение); пусто — встроенный в сборку (`SHARE_SERVER_URL`).
+    pub server_url: String,
+    /// `ask` — спросить после забега (по умолчанию), `always` — отправлять сам, `off` — только вручную.
+    pub mode: String,
+    /// Какие блоки отправлять.
+    pub blocks: ShareBlocks,
+    /// Отображаемое имя на сервере (копия; `None` — публично псевдоним).
+    pub display_name: Option<String>,
+}
+
+impl Default for SharingSettings {
+    fn default() -> Self {
+        Self { enabled: false, server_url: String::new(), mode: "ask".into(), blocks: ShareBlocks::default(), display_name: None }
+    }
+}
+
+/// Блоки пакета забега: бой (урон, угрозы, мобы), фит, лут.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ShareBlocks {
+    pub combat: bool,
+    pub fit: bool,
+    pub loot: bool,
+}
+
+impl Default for ShareBlocks {
+    fn default() -> Self {
+        Self { combat: true, fit: true, loot: true }
+    }
+}
+
+/// Вопрос оверлея «Поделиться забегом?» (режим `ask`, ≤ 2 мин после выхода).
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct ShareAsk {
+    /// Забеги, о которых спрашиваем (свои окна, вышедшие почти одновременно, — одним вопросом).
+    pub run_ids: Vec<String>,
+    /// Свои персонажи (только для показа в оверлее, на сервер не уходят).
+    pub chars: Vec<String>,
+    pub ended_at: String,
+    pub duration_s: i64,
+    pub ship_name: Option<String>,
+    pub tier: Option<u8>,
+    pub weather: Option<String>,
 }
 
 /// Звуковые уведомления: общий выключатель, громкость, пресет сигнала, голос и список уведомлений.
@@ -943,12 +1089,11 @@ impl Default for Settings {
         Self {
             logs_dir: None,
             overlay_opacity: 0.85,
-            sharing_enabled: false,
-            share_anonymous: true,
-            share_server: None,
+            sharing: SharingSettings::default(),
             esi_client_id: None,
             esi_contact: None,
             current_filament: None,
+            hidden_chars: Vec::new(),
             cargo_clipboard: true,
             stats_from: None,
             include_estimate: false,
@@ -957,6 +1102,7 @@ impl Default for Settings {
             sounds: SoundSettings::default(),
             start_minimized: false,
             first_run: false,
+            multibox: MultiboxSettings::default(),
         }
     }
 }

@@ -7,7 +7,7 @@ pub mod http;
 pub mod sso;
 pub mod tokens;
 
-use abyss_core::esi::{Esi, EsiError, SCOPES, SCOPE_FITTINGS, SCOPE_FLEET, SCOPE_SHIP};
+use abyss_core::esi::{Esi, EsiError, ESI_BASE, SCOPES, SCOPE_FITTINGS, SCOPE_FLEET, SCOPE_SHIP, SCOPE_UI_OPEN};
 use abyss_core::price::JitaPrices;
 use abyss_core::{fit, profit};
 use abyss_core::store::Store;
@@ -60,6 +60,8 @@ pub struct EsiService {
     history: Mutex<HashMap<u64, HistoryInfo>>,
     /// HTTP-запросов за последнюю синхронизацию персонажа.
     requests: Mutex<HashMap<u64, u32>>,
+    /// ID персонажей по имени (`/universe/ids/`) — «Поддержать ISK».
+    char_ids: Mutex<HashMap<String, i64>>,
     /// Своё соединение с базой для синхронизации.
     store: Mutex<Store>,
     wake: (Mutex<bool>, Condvar),
@@ -86,6 +88,7 @@ impl EsiService {
             sched: Mutex::new(HashMap::new()),
             history: Mutex::new(history),
             requests: Mutex::new(HashMap::new()),
+            char_ids: Mutex::new(HashMap::new()),
             store: Mutex::new(store),
             wake: (Mutex::new(false), Condvar::new()),
         })
@@ -160,10 +163,19 @@ impl EsiService {
         &self,
         open_browser: impl FnOnce(&str) -> Result<(), String>,
     ) -> Result<EsiCharacter, String> {
+        self.login_scopes(SCOPES, open_browser)
+    }
+
+    /// Вход с набором прав (инкрементальный: основной набор + права персонажа + опциональное).
+    fn login_scopes(
+        &self,
+        scopes: &[&str],
+        open_browser: impl FnOnce(&str) -> Result<(), String>,
+    ) -> Result<EsiCharacter, String> {
         let client_id = self.client_id()?;
         let pkce = sso::Pkce::new()?;
         let server = sso::CallbackServer::bind()?;
-        open_browser(&sso::authorize_url(&client_id, SCOPES, &pkce))?;
+        open_browser(&sso::authorize_url(&client_id, scopes, &pkce))?;
         let code = server.wait_code(&pkce.state, sso::LOGIN_TIMEOUT)?;
         drop(server);
         let http = self.http();
@@ -184,6 +196,64 @@ impl EsiService {
             .ok_or_else(|| "персонаж не сохранён".into())
     }
 
+    /// Есть ли у персонажа опциональное право открывать окна в игре.
+    pub fn has_ui_scope(&self, char_id: u64) -> bool {
+        self.has_account_scope(char_id, SCOPE_UI_OPEN)
+    }
+
+    /// Инкрементальный вход: текущие права персонажа + основной набор + `esi-ui.open_window.v1`.
+    pub fn grant_ui_scope(&self, char_id: u64, open_browser: impl FnOnce(&str) -> Result<(), String>) -> Result<EsiCharacter, String> {
+        let mut scopes: Vec<String> = SCOPES.iter().map(|s| s.to_string()).collect();
+        if let Some(a) = lock(&self.accounts).accounts.iter().find(|a| a.char_id == char_id) {
+            scopes.extend(a.scopes.iter().cloned());
+        }
+        scopes.push(SCOPE_UI_OPEN.into());
+        scopes.sort();
+        scopes.dedup();
+        let refs: Vec<&str> = scopes.iter().map(String::as_str).collect();
+        let c = self.login_scopes(&refs, open_browser)?;
+        // новый access-токен (с правом) уже в памяти — старый кэш не мешает
+        Ok(c)
+    }
+
+    /// ID персонажа по точному имени (`POST /universe/ids/`, кэш на время работы).
+    pub fn character_id(&self, name: &str) -> Result<i64, String> {
+        if let Some(id) = lock(&self.char_ids).get(name) {
+            return Ok(*id);
+        }
+        let body = serde_json::to_string(&[name]).map_err(|e| e.to_string())?;
+        let r = abyss_core::esi::Http::post_json(&*self.http(), &format!("{ESI_BASE}/universe/ids/"), &body, None).map_err(|e| format!("network: {e}"))?;
+        if r.status != 200 {
+            return Err(format!("esi: HTTP {}", r.status));
+        }
+        let v: serde_json::Value = serde_json::from_str(&r.body).map_err(|e| format!("esi: {e}"))?;
+        let id = v["characters"]
+            .as_array()
+            .and_then(|a| a.iter().find(|c| c["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(name))))
+            .and_then(|c| c["id"].as_i64())
+            .ok_or("not_found")?;
+        lock(&self.char_ids).insert(name.to_string(), id);
+        Ok(id)
+    }
+
+    /// Открыть в клиенте игры окно информации о персонаже (`POST /ui/openwindow/information/`). Персонаж
+    /// `char_id` должен быть в игре. Ошибки: `need_scope`, `not_in_game`, `not_found`, `network: …`, `esi: …`.
+    pub fn open_info_window(&self, char_id: u64, target_name: &str) -> Result<(), String> {
+        if !self.has_ui_scope(char_id) {
+            return Err("need_scope".into());
+        }
+        let target = self.character_id(target_name)?;
+        let token = self.access_token(char_id).map_err(|e| format!("esi: {e}"))?;
+        let url = format!("{ESI_BASE}/ui/openwindow/information/?target_id={target}");
+        let r = abyss_core::esi::Http::post_json(&*self.http(), &url, "", Some(&token)).map_err(|e| format!("network: {e}"))?;
+        match r.status {
+            200..=299 => Ok(()),
+            401 | 403 => Err("need_scope".into()),
+            // персонаж не в игре / клиент не отвечает — ESI отдаёт ошибку (404/5xx с текстом)
+            _ => Err(format!("not_in_game: HTTP {}", r.status)),
+        }
+    }
+
     pub fn logout(&self, char_id: u64) -> Result<(), String> {
         let mut accs = lock(&self.accounts);
         accs.remove(char_id);
@@ -195,8 +265,9 @@ impl EsiService {
 
     // ------------------------------------------------------------ токены
 
-    /// Действующий access-токен (при необходимости — обновить по refresh-токену).
-    fn access_token(&self, char_id: u64) -> Result<String, String> {
+    /// Действующий access-токен (при необходимости — обновить по refresh-токену). Наружу — только для
+    /// подключения обмена результатами (один раз уходит на сервер общей базы).
+    pub fn access_token(&self, char_id: u64) -> Result<String, String> {
         let fresh = |s: &Self| {
             lock(&s.access)
                 .get(&char_id)

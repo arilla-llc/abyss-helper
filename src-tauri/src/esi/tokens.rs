@@ -182,17 +182,18 @@ mod dpapi {
     }
 }
 
+/// Те же функции шифруют и API-ключ обмена результатами (`share_key.json`).
 #[cfg(windows)]
-use dpapi::{protect, unprotect};
+pub(crate) use dpapi::{protect, unprotect};
 
 /// Не Windows — только для разработки: без шифрования (файл 0600).
 #[cfg(not(windows))]
-fn protect(data: &[u8]) -> Result<Vec<u8>, String> {
+pub(crate) fn protect(data: &[u8]) -> Result<Vec<u8>, String> {
     Ok(data.to_vec())
 }
 
 #[cfg(not(windows))]
-fn unprotect(data: &[u8]) -> Result<Vec<u8>, String> {
+pub(crate) fn unprotect(data: &[u8]) -> Result<Vec<u8>, String> {
     Ok(data.to_vec())
 }
 

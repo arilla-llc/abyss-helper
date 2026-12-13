@@ -1,0 +1,9 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "thumb",
+  "description": "Миниатюры мультибокса (mbthumb-*): только события (listen) — состояние окон EVE и бой для подписей. Перетаскивание, размер и активация окна EVE — командами приложения из Rust.",
+  "windows": ["mbthumb-*"],
+  "permissions": [
+    "core:event:default"
+  ]
+}

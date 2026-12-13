@@ -2,7 +2,7 @@
 // итог за сегодня. Идущий забег — одной строкой (подробности — в оверлее).
 import { useEffect, useState, type ReactNode } from 'react';
 import type { CharLive, EsiCharacter, LiveRun, Readiness, RunSummary, Snapshot } from '../types';
-import { esiCharacters, esiNeedsLogin, getSettings, patchSettings, pickLogsDir, setLogsDir, subscribeEsi } from '../api';
+import { esiCharacters, esiNeedsLogin, getSettings, patchSettings, pickLogsDir, setCharHidden, setLogsDir, subscribeEsi } from '../api';
 import { StatusChip, TierChip, WeatherChip } from '../common';
 import { fmtAgo, fmtDur, fmtIsk, fmtIskSigned, fmtNum, fmtShort, fmtTime } from '../format';
 import { rich, t } from '../i18n';
@@ -18,14 +18,19 @@ import { fmtAvg, kindLabel, MIN_SUPPLY_RUNS, supplyText, supplyTitle } from '../
 export default function NowTab({ snap, onSettings }: { snap: Snapshot | null; onSettings: () => void }) {
   const [esi, setEsi] = useState<EsiCharacter[] | null>(null);
   const [first, setFirst] = useState(false);
+  const [hidden, setHidden] = useState<number[]>([]);
   useEffect(() => {
     esiCharacters().then(setEsi).catch(() => setEsi([]));
-    getSettings().then((s) => setFirst(!!s.first_run)).catch(() => {});
+    getSettings().then((s) => { setFirst(!!s.first_run); setHidden(s.hidden_chars ?? []); }).catch(() => {});
     return subscribeEsi(setEsi);
   }, []);
   if (!snap) return <div className="loading">{t('common.loading')}</div>;
   const live = snap.chars.filter((c) => c.run);
-  const idle = snap.chars.filter((c) => !c.run);
+  const allIdle = snap.chars.filter((c) => !c.run);
+  // скрытые вручную лишние окна — внизу одной строкой; вошедший в абисс сам снова показывается
+  const idle = allIdle.filter((c) => !hidden.includes(c.char_id));
+  const hiddenIdle = allIdle.filter((c) => hidden.includes(c.char_id));
+  const hide = (id: number, on: boolean) => setCharHidden(id, on).then(setHidden).catch(() => {});
   const td = snap.today;
   // разбор — самый свежий завершённый забег
   const last = snap.chars.map((c) => c.last_run).filter((r): r is RunSummary => !!r)
@@ -48,12 +53,20 @@ export default function NowTab({ snap, onSettings }: { snap: Snapshot | null; on
         </div>
       )}
       {live.map((c) => <InAbyssRow key={c.char_id} c={c} />)}
-      {idle.length > 0 && (
+      {(idle.length > 0 || hiddenIdle.length > 0) && (
         <section className="section">
           <h2>{t('now.ready')}</h2>
           <div className="ready-grid">
-            {idle.map((c) => <ReadyCard key={c.char_id} c={c} esi={esi} />)}
+            {idle.map((c) => <ReadyCard key={c.char_id} c={c} esi={esi} onHide={idle.length > 1 ? () => hide(c.char_id, true) : undefined} />)}
           </div>
+          {hiddenIdle.length > 0 && (
+            <div className="muted small hidden-chars" data-testid="hidden-chars">
+              {t('now.hidden')}{' '}
+              {hiddenIdle.map((c, i) => (
+                <span key={c.char_id}>{i > 0 && ', '}{c.name} <button className="link" onClick={() => hide(c.char_id, false)}>{t('now.show')}</button></span>
+              ))}
+            </div>
+          )}
         </section>
       )}
       {last && <LastRunReview run={last} snap={snap} />}
@@ -143,7 +156,7 @@ const srcText = (src: 'copy' | 'esi' | null | undefined, at?: string | null) =>
   src === 'copy' ? t('now.src_copy') : src === 'esi' ? t('now.src_esi', { t: fmtTime(at) }) : '';
 
 /** «Готов к заходу?»: трюм скопирован, филамент, EVE API, фит, хватит ли зарядов. */
-function ReadyCard({ c, esi }: { c: CharLive; esi: EsiCharacter[] | null }) {
+function ReadyCard({ c, esi, onHide }: { c: CharLive; esi: EsiCharacter[] | null; onHide?: () => void }) {
   const r: Readiness | null | undefined = c.ready;
   const [fitOpen, setFitOpen] = useState(false);
   const api = esiOf(esi, c.char_id);
@@ -155,6 +168,7 @@ function ReadyCard({ c, esi }: { c: CharLive; esi: EsiCharacter[] | null }) {
         <IconAnchor size={15} />
         <h3>{c.name}</h3>
         <span className="muted">{c.system ?? '—'}</span>
+        {onHide && <button className="btn ghost small hide-char" data-testid="hide-char" onClick={onHide} title={t('ov.hide_char')}>{t('now.hide')}</button>}
       </header>
       <ul className="checklist">
         {/* трюм */}

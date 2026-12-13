@@ -277,6 +277,8 @@ test.describe('звук', () => {
     await card.getByTestId('snd-level-warn').click();
     await expect.poll(() => played(page)).toHaveLength(2);
     await card.getByTestId('snd-level-info').click();
+    // rock-info.ogg грузится впервые, rock-danger — уже в кэше: без ожидания порядок зависел от скорости загрузки
+    await expect.poll(() => played(page)).toHaveLength(3);
     await card.getByTestId('snd-forecast_danger').getByTestId('snd-test').click();
     await expect.poll(() => played(page)).toHaveLength(4);
     const log = await played(page);

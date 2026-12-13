@@ -74,7 +74,10 @@ pub const WALLET_PAGE: usize = 2500;
 /// Не больше страниц истории за раз (ESI всё равно хранит ~30 дней).
 const WALLET_MAX_PAGES: usize = 20;
 /// Не больше поштучных запросов деталей типов для склада за одну синхронизацию (остальные — в следующую).
-const STOCK_RESOLVE_LIMIT: usize = 400;
+const STOCK_RESOLVE_LIMIT: usize = 60;
+/// То же для типов из истории кошелька. Вместе со складом первое подключение «толстого» персонажа
+/// не делает сотни запросов разом: справочник докачивается по часу в следующих синхронизациях.
+const HISTORY_RESOLVE_LIMIT: usize = 80;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LootClass {
@@ -561,7 +564,13 @@ pub fn resolve_types_limited(esi: &Esi, store: &Store, ids: &BTreeSet<i32>, limi
     let names = names_batched(esi, &unknown)?;
     let mut detail = Vec::new();
     for id in unknown {
-        let Some(name) = names.get(&id) else { continue }; // ESI такого типа не знает
+        let Some(name) = names.get(&id) else {
+            // ESI такого типа не знает: запоминаем, чтобы не спрашивать в каждой синхронизации
+            let row = TypeRow { type_id: id, name: format!("#{id}"), group_id: 0, group_name: String::new(), category_id: 0 };
+            store.save_type(&row).map_err(EsiError::Parse)?;
+            out.insert(id, row);
+            continue;
+        };
         if needs_details(name) {
             detail.push(id);
         } else {
@@ -750,10 +759,8 @@ pub fn sync_character(
             result.baseline = true;
         }
         Some(prev) if cur.taken_at <= prev.taken_at => {
-            // тот же кэш ESI; склад — если его ещё не считали (база до обновления)
-            if store.stock(char_id).is_none() {
-                sync_stock(esi, store, prices, char_id, &prev)?;
-            }
+            // тот же кэш ESI; склад — если его ещё не считали (база до обновления) или справочник не докачан
+            resume_reference(esi, store, prices, char_id, &prev, wallet)?;
         }
         Some(prev) => {
             let txs = store.unconsumed_tx(char_id, &cur.taken_at);
@@ -806,6 +813,7 @@ pub fn sync_character(
             db(store.save_asset_window(char_id, &prev.taken_at, &cur.taken_at))?;
             db(store.recompute_run_loot(char_id).map(|_| ()))?;
             sync_stock(esi, store, prices, char_id, &cur)?;
+            resume_history(esi, store, char_id, &cur, wallet)?;
             // фит забегам, у которых при входе корабля в снимке не было (ошибка — не повод ронять синхронизацию)
             result.fits = crate::fit::backfill_fits(esi, store, char_id, now).unwrap_or(0);
         }
@@ -845,7 +853,10 @@ fn import_history(esi: &Esi, store: &Store, char_id: u64, snap: &AssetSnapshot, 
     };
     let txs = if wallet { store.wallet_tx_until(char_id, &cutoff) } else { vec![] };
     let ids: BTreeSet<i32> = txs.iter().map(|t| t.type_id).collect();
-    let types = resolve_types(esi, store, &ids)?;
+    let types = resolve_types_limited(esi, store, &ids, HISTORY_RESOLVE_LIMIT)?;
+    // тип ещё не в справочнике (не уложился в лимит) — событие не заводим: его сделки
+    // дойдут в следующей синхронизации (см. resume_reference), события не дублируются
+    let txs: Vec<_> = txs.into_iter().filter(|t| types.contains_key(&t.type_id)).collect();
     let class = |t: i32| types.get(&t).map(classify).unwrap_or(LootClass::Other);
     let events = history_events(&txs, &class, &snap.counts);
     let added = store.insert_history_events(char_id, &events).map_err(EsiError::Parse)?;
@@ -865,6 +876,37 @@ fn import_history(esi: &Esi, store: &Store, char_id: u64, snap: &AssetSnapshot, 
     };
     store.save_history_info(char_id, &info).map_err(EsiError::Parse)?;
     Ok(added)
+}
+
+/// Есть ли среди типов такие, которых нет в справочнике.
+fn unresolved(store: &Store, ids: &BTreeSet<i32>) -> bool {
+    ids.iter().any(|id| store.type_row(*id).is_none())
+}
+
+/// Докачать справочник, не уложившийся в лимит первой синхронизации: история кошелька до точки
+/// отсчёта и склад. Каждый вызов — не больше [`HISTORY_RESOLVE_LIMIT`] + [`STOCK_RESOLVE_LIMIT`]
+/// запросов деталей; когда всё известно — ни одного запроса.
+fn resume_reference(esi: &Esi, store: &Store, prices: &dyn PriceSource, char_id: u64, snap: &AssetSnapshot, wallet: bool) -> Result<(), EsiError> {
+    resume_history(esi, store, char_id, snap, wallet)?;
+    let ids: BTreeSet<i32> = snap.counts.iter().filter(|(_, n)| **n > 0).map(|(t, _)| *t).collect();
+    if store.stock(char_id).is_none() || unresolved(store, &ids) {
+        sync_stock(esi, store, prices, char_id, snap)?;
+    }
+    Ok(())
+}
+
+/// История кошелька до точки отсчёта, типы которой не уложились в лимит, — следующая порция.
+fn resume_history(esi: &Esi, store: &Store, char_id: u64, snap: &AssetSnapshot, wallet: bool) -> Result<(), EsiError> {
+    if wallet {
+        if let Some(h) = store.history_info(char_id) {
+            let ids: BTreeSet<i32> = store.wallet_tx_until(char_id, &h.baseline_at).iter().map(|t| t.type_id).collect();
+            if unresolved(store, &ids) {
+                let stock = store.stock(char_id).unwrap_or_default();
+                import_history(esi, store, char_id, snap, wallet, &stock)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Подтянуть свежие killmail-ы; если персонаж — жертва во время забега, забег помечается `lost`.

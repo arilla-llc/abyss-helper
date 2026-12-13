@@ -14,6 +14,22 @@ fn old_settings_json_reads_with_defaults() {
     let kinds: Vec<_> = s.sounds.alerts.iter().map(|a| a.kind.as_str()).collect();
     assert_eq!(kinds, ["time_left", "time_left", "time_left", "time_left", "forecast_danger", "room_over_avg", "run_end_copy", "supply_low"]);
     assert!(s.sounds.enabled && s.sounds.voice);
+    // до 0.3.0 — заглушки sharing_enabled/share_anonymous/share_server: отбрасываются, обмен выключен
+    assert_eq!(s.sharing, abyss_core::SharingSettings::default());
+    assert!(!s.sharing.enabled);
+    assert_eq!((s.sharing.mode.as_str(), s.sharing.server_url.as_str()), ("ask", ""));
+    assert!(s.sharing.blocks.combat && s.sharing.blocks.fit && s.sharing.blocks.loot);
+    assert_eq!(s.sharing.display_name, None);
+    let back = serde_json::to_value(&s).unwrap();
+    assert!(back.get("sharing_enabled").is_none() && back["sharing"]["enabled"] == false);
+}
+
+#[test]
+fn sharing_partial_fields_use_defaults() {
+    let s: Settings = serde_json::from_str(r#"{"sharing":{"enabled":true,"blocks":{"loot":false}}}"#).unwrap();
+    assert!(s.sharing.enabled);
+    assert_eq!(s.sharing.mode, "ask");
+    assert!(s.sharing.blocks.combat && s.sharing.blocks.fit && !s.sharing.blocks.loot);
 }
 
 #[test]
@@ -128,4 +144,21 @@ fn startup_flags_default_and_round_trip() {
     let back = serde_json::to_value(&s).unwrap();
     assert_eq!(back["start_minimized"], true);
     assert_eq!(back["first_run"], true);
+}
+
+/// 0.4.0: мультибокс — старые settings.json без раздела читаются (выключен, скрывать при чужом окне — да);
+/// частичный раздел дополняется значениями по умолчанию.
+#[test]
+fn multibox_defaults_and_partial() {
+    let s: Settings = serde_json::from_str(r#"{"logs_dir":null}"#).unwrap();
+    assert_eq!(s.multibox, abyss_core::MultiboxSettings::default());
+    assert!(!s.multibox.enabled && s.multibox.hide_inactive && !s.multibox.hide_active && s.multibox.labels);
+    let s: Settings = serde_json::from_str(
+        r#"{"multibox":{"enabled":true,"order":["B","A"],"chars":[{"name":"A","hotkey":"ctrl+Digit1"},{"name":"B","show":false}]}}"#,
+    )
+    .unwrap();
+    let m = &s.multibox;
+    assert!(m.enabled && m.always_on_top && m.keep_ratio);
+    assert_eq!(m.char("a").unwrap().hotkey.as_deref(), Some("ctrl+Digit1"));
+    assert!(m.shows(Some("A")) && !m.shows(Some("b")) && m.shows(Some("Unknown")) && m.shows(None));
 }

@@ -45,6 +45,20 @@ test.describe('«Сейчас»', () => {
     await expect(page.getByTestId('esi-connect')).toHaveCount(0);
   });
 
+  test('лишнего персонажа можно скрыть из «Сейчас» и вернуть (?mock=idle)', async ({ page }) => {
+    await openMain(page, 'now', 'mock=idle');
+    await expect(page.getByTestId('ready')).toHaveCount(2);
+    await page.getByTestId('ready').filter({ hasText: 'Alt Pilot' }).getByTestId('hide-char').click();
+    await expect(page.getByTestId('ready')).toHaveCount(1);
+    // последнего не скрыть — кнопки нет
+    await expect(page.getByTestId('hide-char')).toHaveCount(0);
+    const h = page.getByTestId('hidden-chars');
+    await expect(h).toContainText('Alt Pilot');
+    await h.getByRole('button').click();
+    await expect(page.getByTestId('ready')).toHaveCount(2);
+    await expect(h).toHaveCount(0);
+  });
+
   test('«Готов к заходу?» (?mock=idle): трюм, филамент, API, фит, ⚠ заряды', async ({ page }) => {
     await openMain(page, 'now', 'mock=idle');
     await expect(page.getByTestId('in-abyss')).toHaveCount(0);

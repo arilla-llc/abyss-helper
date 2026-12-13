@@ -11,7 +11,35 @@ export type Snapshot = {
   logs_ok: boolean; // папка найдена и читается
   esi_sync?: EsiSyncInfo | null; // синхронизация ESI (последняя / ближайшая); null — не подключён
   asks?: Ask[]; // вопросы после забега: делить ли лут группы своих окон, сколько человек делили лут
+  share_ask?: ShareAsk | null; // «Поделиться забегом?» (обмен включён, режим «спрашивать», ≤ 2 мин после выхода)
 };
+
+/** «Поделиться забегом?» — свои окна, вышедшие одновременно, одним вопросом. chars — только для показа. */
+export type ShareAsk = {
+  run_ids: string[]; chars: string[]; ended_at: string; duration_s: number;
+  ship_name: string | null; tier: number | null; weather: string | null;
+};
+export type ShareAnswer = 'all' | 'noloot' | 'no' | 'always';
+export type ShareMode = 'ask' | 'always' | 'off';
+export type ShareBlocks = { combat: boolean; fit: boolean; loot: boolean };
+/** Обмен результатами (Settings.sharing). enabled ставит/снимает Rust (подключение/отключение). */
+export type SharingSettings = {
+  enabled: boolean;
+  server_url: string; // переопределение адреса сервера; пусто — встроенный в сборку
+  mode: ShareMode; // ask — спросить после забега (по умолчанию), always — сам, off — только вручную
+  blocks: ShareBlocks;
+  display_name: string | null; // копия отображаемого имени на сервере
+};
+export type ShareCounts = { queued: number; sent: number; error: number };
+/** Команда share_info. */
+export type ShareInfo = {
+  builtin_server: string; server_url: string | null; server_error: string | null;
+  connected: boolean; pseudonym: string | null; display_name: string | null; public_name: string | null;
+  char_id: number | null; char_name: string | null; connected_at: string | null;
+  reconnect: boolean; forbidden: boolean; counts: ShareCounts; last_error: string | null; last_sent_at: string | null;
+};
+/** Статус забега в очереди обмена; нет записи — «не отправлялся». */
+export type ShareStatus = { status: 'queued' | 'sent' | 'error' | 'declined'; error: string | null; sent: boolean };
 
 /** Вопрос оверлея после забега. group_split — забег несколькими своими окнами: делить лут поровну или у каждого свой;
  *  party_size — похоже, был в группе с другими игроками: сколько человек делили лут. */
@@ -65,6 +93,51 @@ export type CharLive = {
   last_run: RunSummary | null; // последний завершённый
   cargo?: CargoStatus | null;
   ready?: Readiness | null; // «Готов к заходу?» — только не в абиссе
+  combat?: CharCombat | null; // бой «сейчас» (журнал) — подписи миниатюр мультибокса; null — боя не было 20 с
+};
+
+/** Бой персонажа «сейчас» — из игрового журнала (ничего с сервера). */
+export type CharCombat = {
+  in_dps: number;        // урон по нему за последние 5 с, ед./с
+  hit: boolean;          // бьют (урон за 5 с)
+  scram: boolean;        // скрамят (12 с)
+  neut: boolean;         // нейтят (12 с)
+  target: string | null; // по кому стреляет сейчас (основное оружие)
+  target_s: number;      // сколько секунд подряд по этой цели (смена цели сбрасывает)
+  out_dps: number;       // свой урон в секунду за 10 с
+  other_target: boolean; // двое из группы бьют одну цель, а этот — другую
+};
+
+/** Окно клиента EVE (мультибокс, только Windows). */
+export type EveWindow = {
+  id: number;            // HWND
+  title: string;
+  name: string | null;   // персонаж из заголовка «EVE - Имя»; null — экран входа
+  char_id: number | null; // персонаж из логов с тем же именем; null — логов нет (подписи — только имя)
+  minimized: boolean;
+  active: boolean;
+  thumb: string | null;  // метка окна-миниатюры (mbthumb-…), если показана
+  combat?: CharCombat | null;
+};
+
+export type HotkeyError = { hotkey: string; action: string; error: string }; // error: invalid | reserved | duplicate | taken: …
+export type MbState = {
+  supported: boolean;    // только Windows
+  enabled: boolean;
+  windows: EveWindow[];
+  foreground: 'eve' | 'ours' | 'other' | '';
+  opacity: number; labels: boolean; locked: boolean;
+  hotkey_errors: HotkeyError[];
+};
+
+export type MultiboxChar = { name: string; show: boolean; hotkey: string | null };
+/** Мультибокс: программа НИКОГДА не отправляет в EVE ввод — только миниатюры и смена активного окна по нажатию. */
+export type MultiboxSettings = {
+  enabled: boolean; opacity: number; always_on_top: boolean; locked: boolean;
+  hide_active: boolean; hide_inactive: boolean; keep_ratio: boolean; labels: boolean;
+  width: number; height: number;
+  order: string[]; chars: MultiboxChar[];
+  hotkey_next: string | null; hotkey_prev: string | null; hotkey_hit: string | null;
 };
 
 /** Расходник, потраченный за забег (по паре копий трюма): статистика расхода; по цене Jita — минус в итоге забега. */
@@ -293,12 +366,11 @@ export type FitRow = {
 export type Settings = {
   logs_dir: string | null;
   overlay_opacity: number;
-  sharing_enabled: boolean;
-  share_anonymous: boolean;
-  share_server: string | null;
+  sharing?: SharingSettings; // обмен результатами (с 0.3.0)
   esi_client_id: string | null; // свой Client ID (переопределение); пусто — встроенный в сборку
   esi_contact: string | null; // контакт для User-Agent (переопределение); пусто — встроенный
   current_filament: CurrentFilament | null; // «сейчас жгу»
+  hidden_chars?: number[]; // скрыты из оверлея и «Сейчас», пока не в абиссе
   cargo_clipboard?: boolean; // читать трюм из буфера обмена (Ctrl+C) — по умолчанию да
   stats_from?: string | null; // «начало учёта» YYYY-MM-DD: отчёты с этой даты; null — всё время
   include_estimate?: boolean; // учитывать оценку по истории продаж (до подключения ESI); по умолчанию нет
@@ -307,6 +379,7 @@ export type Settings = {
   sounds?: SoundSettings; // звуковые уведомления (играет оверлей)
   start_minimized?: boolean; // запускать свёрнутым в трей (по умолчанию — показывать главное окно)
   first_run?: boolean; // показывать блок «первый запуск» на «Сейчас» (true только после самого первого запуска)
+  multibox?: MultiboxSettings; // мультибокс (0.4.0, только Windows)
 };
 
 export type Theme = 'dark' | 'light' | 'system';

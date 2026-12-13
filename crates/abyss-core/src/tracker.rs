@@ -234,6 +234,8 @@ struct CharState {
     /// Чат флота: последняя активность и кто писал (время, имя).
     fleet_at: Option<NaiveDateTime>,
     fleet_names: Vec<(NaiveDateTime, String)>,
+    /// Бой последних секунд (в абиссе и вне его) — подписи миниатюр мультибокса.
+    combat: crate::multibox::CombatLog,
 }
 
 #[derive(Default)]
@@ -436,6 +438,9 @@ impl Tracker {
                     }
                 }
                 EventKind::Combat(c) => {
+                    if combat_for_multibox(&c) {
+                        ch.combat.push(ev.t, &c);
+                    }
                     if let Some(run) = ch.run.as_mut() {
                         on_combat(run, ev.t, c);
                     }
@@ -476,6 +481,19 @@ impl Tracker {
             }
         }
         done
+    }
+
+    /// Персонажи (id, имя из шапок логов) и их бой «сейчас» — для мультибокса (дёшево, без базы).
+    /// «Другая цель» размечается по всем, у кого есть бой.
+    pub fn combat_now(&self, now: NaiveDateTime) -> Vec<(u64, String, Option<crate::multibox::CharCombat>)> {
+        let mut out: Vec<(u64, String, Option<crate::multibox::CharCombat>)> = self
+            .chars
+            .iter()
+            .filter_map(|(id, ch)| Some((*id, ch.name.clone()?, ch.combat.summary(now))))
+            .collect();
+        let mut list: Vec<&mut crate::multibox::CharCombat> = out.iter_mut().filter_map(|c| c.2.as_mut()).collect();
+        crate::multibox::mark_other_target(&mut list);
+        out
     }
 
     /// Имена своих персонажей (из шапок логов).
@@ -542,7 +560,13 @@ impl Tracker {
                 last_run: ch.last_run.clone(),
                 cargo: None,
                 ready: None,
+                combat: ch.combat.summary(now),
             });
+        }
+        {
+            // «другая цель»: двое бьют одну цель, а этот — другую
+            let mut list: Vec<&mut crate::multibox::CharCombat> = chars.iter_mut().filter_map(|c| c.combat.as_mut()).collect();
+            crate::multibox::mark_other_target(&mut list);
         }
         chars.sort_by_key(|c| (c.run.is_none(), c.name.clone()));
         // свои окна, вошедшие почти одновременно из одной системы, — одна группа
@@ -686,10 +710,20 @@ impl Tracker {
     }
 }
 
+/// Событие боя для мультибокса: попадания/урон/нейт/скрам по кораблям (не облака погоды и не маяки).
+fn combat_for_multibox(c: &Combat) -> bool {
+    let who = match c {
+        Combat::Out { target, .. } => target,
+        Combat::In { source, .. } | Combat::Neut { source, .. } | Combat::Scram { source } => source,
+        _ => return false,
+    };
+    parse::weather_of(who).is_none() && !parse::is_nonship(who)
+}
+
 fn on_combat(run: &mut ActiveRun, t: NaiveDateTime, c: Combat) {
     run.last_event = t;
     let (who, hit) = match &c {
-        Combat::Out { target, dmg } => (target.clone(), Hit::Out(*dmg as u64)),
+        Combat::Out { target, dmg, .. } => (target.clone(), Hit::Out(*dmg as u64)),
         Combat::In { source, dmg } => (source.clone(), Hit::In(*dmg as u64)),
         Combat::MissIn { source } => (source.clone(), Hit::Miss),
         Combat::Neut { source, amount } => (source.clone(), Hit::Neut(*amount as u64)),
@@ -1010,5 +1044,44 @@ mod threat_tests {
         assert_eq!(p.others, vec!["Some Pilot".to_string(), "Other Pilot".to_string()]);
         assert_eq!(p.sources, vec!["fleet_chat".to_string(), "rep".to_string()]);
         assert!(p.likely_group(1));
+    }
+
+    /// Мультибокс: три Нергала, журнал боя (строки как в Gamelogs) → по кому стреляет, сколько секунд, «другая
+    /// цель», кого бьют; бой ведётся и вне абисса.
+    #[test]
+    fn multibox_combat_from_game_lines() {
+        use crate::parse::parse_game_line;
+        let mut tr = Tracker::default();
+        tr.set_name(1, "Nergal One".into());
+        tr.set_name(2, "Nergal Two".into());
+        tr.set_name(3, "Nergal Three".into());
+        let line = |ts: &str, text: &str, id: u64| parse_game_line(&format!("[ 2026.12.13 10:00:{ts} ] (combat) {text}"), id).unwrap();
+        let mut evs = vec![evc("2026-12-13T09:59:00", 1, EventKind::System(None))]; // первый — в абиссе, остальные — нет
+        for s in [10, 12, 14, 16, 18, 20] {
+            let ts = format!("{s:02}");
+            evs.push(line(&ts, "<b>420</b> <font size=10>на</font> <b>Ephialtes Lancer*</b> - Light Entropic Disintegrator II* - Попал", 1));
+            evs.push(line(&ts, "<b>390</b> to <b>Ephialtes Lancer</b> - Light Entropic Disintegrator II - Hits", 2));
+        }
+        evs.push(line("15", "<b>400</b> to <b>Ephialtes Entangler</b> - Light Entropic Disintegrator II - Hits", 3));
+        evs.push(line("19", "<b>410</b> to <b>Ephialtes Entangler</b> - Light Entropic Disintegrator II - Hits", 3));
+        evs.push(line("18", "<b>600</b> from <b>Ephialtes Lancer</b> - Hits", 3));
+        evs.push(line("19", "Попытка варп-глушения: источник Ephialtes Spearfisher*, цель вы!", 2));
+        // облако погоды — не цель
+        evs.push(line("20", "<b>50</b> to <b>electric_storm_weather_3</b> - Light Entropic Disintegrator II - Hits", 3));
+        evs.sort_by_key(|e| e.order_key());
+        tr.feed(evs);
+        let now = NaiveDateTime::parse_from_str("2026-12-13T10:00:21", "%Y-%m-%dT%H:%M:%S").unwrap();
+        let snap = tr.snapshot(now);
+        let cb = |id: u64| snap.chars.iter().find(|c| c.char_id == id).unwrap().combat.clone().unwrap();
+        let (a, b, c) = (cb(1), cb(2), cb(3));
+        assert_eq!((a.target.as_deref(), a.target_s, a.other_target), (Some("Ephialtes Lancer"), 11, false));
+        assert_eq!(a.out_dps, 210.0, "5 попаданий по 420 за 10 с (12..20)");
+        assert!(!a.alert());
+        assert!(b.scram && b.alert() && !b.hit && !b.other_target);
+        assert_eq!((c.target.as_deref(), c.other_target, c.hit, c.in_dps), (Some("Ephialtes Entangler"), true, true, 120.0));
+        let list = tr.combat_now(now);
+        let names: Vec<(&str, Option<&crate::multibox::CharCombat>)> = list.iter().map(|x| (x.1.as_str(), x.2.as_ref())).collect();
+        assert_eq!(crate::multibox::most_hit(&names), Some("Nergal Three"));
+        assert!(list.iter().find(|x| x.0 == 3).unwrap().2.as_ref().unwrap().other_target);
     }
 }
