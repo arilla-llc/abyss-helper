@@ -30,7 +30,11 @@ pub fn same_api() {
     let _: [fn(u64) -> bool; 4] = [win32::is_own, stub::is_own, win32::is_eve, stub::is_eve];
     let _: [fn(u64) -> Result<(), String>; 2] = [win32::activate, stub::activate];
     let _: [fn(u64) -> Option<(i32, i32)>; 2] = [win32::client_size, stub::client_size];
-    let _: [fn(u64, bool); 2] = [win32::show_no_activate, stub::show_no_activate];
+    let _: [fn(u64, bool); 4] = [win32::show_no_activate, stub::show_no_activate, win32::set_topmost, stub::set_topmost];
+    let _: [fn(u64, Rect); 2] = [win32::set_rect, stub::set_rect];
+    let _: [fn(u64) -> String; 2] = [win32::class_of, stub::class_of];
+    let _: [fn(u64); 2] = [win32::detach_owner, stub::detach_owner];
+    let _: [fn(u64) -> Option<Rect>; 2] = [win32::window_rect, stub::window_rect];
     let _: [fn(u64, u64) -> Result<isize, String>; 2] = [win32::thumb_register, stub::thumb_register];
     let _: [fn(isize, Rect, u8, bool) -> Result<(), String>; 2] = [win32::thumb_update, stub::thumb_update];
     let _: [fn(isize); 2] = [win32::thumb_unregister, stub::thumb_unregister];

@@ -17,7 +17,10 @@
 //! - DWM рисует миниатюру поверх своей области окна-хоста (её сообщает HTML: `mb_thumb_slot`), поэтому
 //!   подписи (имя, цель, урон) — в полосах сверху/снизу, рамка — вокруг; мышь получает HTML: клик —
 //!   `mb_thumb_click`, перетаскивание — `mb_thumb_drag`, угол — `mb_thumb_resize`;
-//! - место и размер миниатюр — `multibox_layout.json` по имени персонажа (пишет только Rust).
+//! - место и размер миниатюр — `multibox_layout.json` по имени персонажа, физ. px экрана (пишет только Rust, только
+//!   то, что двигал пользователь); остальные — авто-раскладка рядом в порядке круга; смена порядка меняет миниатюры
+//!   местами (`mb::reorder_layout`). Опции на место/размер не влияют (`mb::arrange` их не принимает);
+//! - после создания окном-хостом управляет только Win32 (место, «поверх», видимость) — сеттеры tao не вызываются.
 //! Не Windows: `platform` = заглушка (`supported = false`), окна не ищутся, миниатюр и хоткеев нет.
 
 #[cfg(not(windows))]
@@ -37,7 +40,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut};
 
 /// Метки окон-миниатюр: `mbthumb-<hwnd hex>`.
@@ -57,7 +60,8 @@ pub struct MbState {
     pub enabled: bool,
     /// Найденные окна EVE (с персонажем, боем и меткой окна-миниатюры).
     pub windows: Vec<EveWindow>,
-    /// Что на переднем плане: `eve` / `ours` (окно Abyss Helper) / `other`.
+    /// Что на переднем плане: `eve` / `ours` (окно Abyss Helper) / `other`; пока активно системное окно (трей,
+    /// меню, Alt+Tab) — прежнее значение.
     pub foreground: String,
     /// Для HTML миниатюр: непрозрачность, подписи, закреплено ли расположение.
     pub opacity: f64,
@@ -104,8 +108,11 @@ struct Thumb {
     hthumb: Option<isize>,
     /// Область миниатюры в окне-хосте (физ. px), сообщает HTML; `None` — всё окно.
     slot: Option<Rect>,
-    /// Размер окна-хоста (физ. px) — запасной вариант области.
-    size: (i32, i32),
+    /// Место и размер, которые программа сама поставила окну (физ. px экрана). Перемещение, после которого окно
+    /// стоит ровно здесь, — наше, не пользователя (не запоминается).
+    rect_set: Option<Rect>,
+    /// Применённое «всегда поверх».
+    topmost: Option<bool>,
     shown: bool,
     last_props: Option<(Rect, u8, bool)>,
 }
@@ -119,13 +126,18 @@ struct Inner {
     /// Миниатюры, которые двигали/меняли размер: (когда, был ли ресайз).
     pending: HashMap<String, (Instant, bool)>,
     last_switch: Option<Instant>,
-    /// Применённые к окнам-хостам «всегда поверх» и «закреплено».
-    applied: Option<(bool, bool)>,
+    /// Места миниатюр, которые двигал пользователь (по имени персонажа, физ. px); остальные — авто-раскладка.
     layout: HashMap<String, Rect>,
-    /// «Сбросить расположение» — переставить все миниатюры на места по умолчанию.
-    reset: bool,
+    /// Персонажи миниатюр в порядке круга на прошлом проходе — чтобы заметить смену порядка.
+    last_names: Option<Vec<String>>,
     /// Персонажи логов (id, имя) — последний удачный опрос (движок бывает занят разбором логов).
     chars: Vec<(u64, String, Option<mb::CharCombat>)>,
+    /// Последнее «настоящее» переднее окно (`eve`/`ours`/`other`) — пока активно системное (трей, меню, Alt+Tab).
+    last_fg: Option<&'static str>,
+    /// Переднее окно и его вид на прошлом проходе, счётчик проходов — когда переустанавливать «поверх».
+    last_fg_id: u64,
+    last_fg_kind: &'static str,
+    ticks: u64,
 }
 
 pub struct Multibox {
@@ -313,6 +325,8 @@ fn primary_rect(app: &AppHandle) -> Rect {
 }
 
 /// Создать окно-хост миниатюры (вызывать без блокировки `inner`: создание окна ждёт главный поток).
+/// Место, размер, «поверх» и видимость дальше ставит только Win32 (`platform::set_rect` и т.д.), а не tao — см.
+/// `win32.rs`: сеттеры tao прячут окно, которое tao считает скрытым.
 fn create_host(app: &AppHandle, label: &str, rect: Rect, s: &MultiboxSettings) -> Option<u64> {
     let w = WebviewWindowBuilder::new(app, label, WebviewUrl::App(format!("index.html#/thumb?label={label}").into()))
         .title("Abyss Helper — миниатюра")
@@ -321,7 +335,8 @@ fn create_host(app: &AppHandle, label: &str, rect: Rect, s: &MultiboxSettings) -
         .decorations(false)
         .always_on_top(s.always_on_top)
         .skip_taskbar(true)
-        .resizable(!s.locked)
+        // размер меняется только уголком (наша команда; «закреплено» — отказ); стиль окна после создания не меняем
+        .resizable(true)
         .maximizable(false)
         .minimizable(false)
         .shadow(false)
@@ -337,14 +352,16 @@ fn create_host(app: &AppHandle, label: &str, rect: Rect, s: &MultiboxSettings) -
             return None;
         }
     };
-    w.set_position(PhysicalPosition::new(rect.x, rect.y)).ok();
-    w.set_size(PhysicalSize::new(rect.w.max(80) as u32, rect.h.max(60) as u32)).ok();
     #[cfg(windows)]
     {
-        w.hwnd().ok().map(|h| h.0 as usize as u64)
+        let id = w.hwnd().ok().map(|h| h.0 as usize as u64)?;
+        // без владельца: не уходить назад вместе с главным окном (свернули/спрятали в трей)
+        platform::detach_owner(id);
+        Some(id)
     }
     #[cfg(not(windows))]
     {
+        drop(w);
         Some(0)
     }
 }
@@ -356,12 +373,22 @@ fn tick(app: &AppHandle) {
     let supported = platform::supported();
     let raw = platform::eve_windows();
     let fg = platform::foreground();
-    let fg_kind = if fg != 0 && raw.iter().any(|w| w.id == fg) {
-        "eve"
-    } else if platform::is_own(fg) {
-        "ours"
-    } else {
-        "other"
+    let kind = mb::foreground_kind(fg, fg != 0 && raw.iter().any(|w| w.id == fg), platform::is_own(fg), &platform::class_of(fg));
+    // трей, меню трея, панель задач, Alt+Tab, переход без окна — не «ушёл из EVE»: прежнее решение о видимости;
+    // «поверх» переустанавливаем, когда активным стало обычное окно (сменилось / вернулись из системного) и
+    // периодически (~0,6 с) — системные topmost-окна и сворачивание главного окна сбивают z-порядок
+    let (fg_kind, reassert) = {
+        let mbx = app.state::<Multibox>();
+        let mut g = lock(&mbx.inner);
+        g.ticks += 1;
+        let effective = if kind == "shell" { g.last_fg.unwrap_or("eve") } else { kind };
+        if kind != "shell" {
+            g.last_fg = Some(kind);
+        }
+        let reassert = kind != "shell" && (fg != g.last_fg_id || g.last_fg_kind == "shell" || g.ticks % 4 == 0);
+        g.last_fg_id = fg;
+        g.last_fg_kind = kind;
+        (effective, reassert)
     };
     // персонажи логов и их бой: движок бывает занят (разбор логов при запуске) — тогда прошлые данные
     let fresh = app.state::<AppState>().engine.try_lock().ok().map(|e| e.combat_now());
@@ -374,17 +401,23 @@ fn tick(app: &AppHandle) {
     };
     let ids: Vec<(u64, String)> = chars.iter().map(|c| (c.0, c.1.clone())).collect();
     let mut windows = mb::link_windows(&raw, &ids, Some(fg));
+    // порядок круга: номер на миниатюре и в списке
+    let names: Vec<String> = windows.iter().filter_map(|w| w.name.clone()).collect();
+    let cycle = mb::cycle_list(&s.order, &names);
     for w in windows.iter_mut() {
         w.combat = w.char_id.and_then(|id| chars.iter().find(|c| c.0 == id)).and_then(|c| c.2.clone());
+        w.order = w.name.as_ref().and_then(|n| cycle.iter().position(|x| x == n)).map(|i| i as u32 + 1);
     }
+    // окна в порядке круга (экран входа — в конце)
+    windows.sort_by_key(|w| (w.order.unwrap_or(u32::MAX), w.id));
 
-    // какие миниатюры нужны и видимы ли
+    // какие миниатюры нужны (в порядке круга) и видимы ли
     let want: Vec<(String, &EveWindow, bool)> = if supported && s.enabled {
         windows
             .iter()
             .filter(|w| s.shows(w.name.as_deref()))
             .map(|w| {
-                let visible = !(s.hide_inactive && fg_kind == "other") && !(s.hide_active && w.active);
+                let visible = mb::thumb_visible(s.hide_inactive, s.hide_active, fg_kind, w.active);
                 (label_for(w.id), w, visible)
             })
             .collect()
@@ -407,22 +440,39 @@ fn tick(app: &AppHandle) {
         }
     }
 
-    // создать новые (без блокировки)
+    // смена порядка (те же окна): места переходят к новому порядку — миниатюры меняются местами
     let mon = primary_rect(app);
-    let (missing, layout, reset) = {
+    let (tw, th) = (s.width as i32, s.height as i32);
+    let want_names: Vec<String> = want.iter().filter_map(|w| w.1.name.clone()).collect();
+    let layout = {
+        let mut g = lock(&mbx.inner);
+        if let Some(prev) = g.last_names.as_ref() {
+            if let Some(next) = mb::reorder_layout(prev, &want_names, &g.layout, tw, th, mon) {
+                g.layout = next;
+                let l = g.layout.clone();
+                mbx.save_layout(&l);
+            }
+        }
+        if supported && s.enabled {
+            g.last_names = Some(want_names);
+        }
+        g.layout.clone()
+    };
+    // места: сохранённые (если монитор на месте) или авто-раскладка по порядку; от опций не зависят
+    let visible_layout: HashMap<String, Rect> = layout.into_iter().filter(|(_, r)| on_screen(app, *r)).collect();
+    let targets = mb::arrange(&want.iter().map(|w| w.1.name.clone()).collect::<Vec<_>>(), &visible_layout, tw, th, mon);
+
+    // создать новые (без блокировки)
+    let missing: Vec<(usize, String, u64, Option<String>)> = {
         let g = lock(&mbx.inner);
-        let m: Vec<(usize, String, u64, Option<String>)> = want
-            .iter()
+        want.iter()
             .enumerate()
             .filter(|(_, w)| !g.thumbs.contains_key(&w.0))
             .map(|(i, w)| (i, w.0.clone(), w.1.id, w.1.name.clone()))
-            .collect();
-        (m, g.layout.clone(), g.reset)
+            .collect()
     };
     for (i, label, src, name) in missing {
-        let saved = name.as_deref().and_then(|n| layout.get(&layout_key(n)).copied()).filter(|r| on_screen(app, *r));
-        let rect = saved.unwrap_or_else(|| mb::default_rect(i, s.width as i32, s.height as i32, mon));
-        let Some(dest) = create_host(app, &label, rect, &s) else { continue };
+        let Some(dest) = create_host(app, &label, targets[i], &s) else { continue };
         let hthumb = match platform::thumb_register(dest, src) {
             Ok(h) => Some(h),
             Err(e) => {
@@ -432,59 +482,38 @@ fn tick(app: &AppHandle) {
         };
         lock(&mbx.inner).thumbs.insert(
             label,
-            Thumb { src, dest, name, hthumb, slot: None, size: (rect.w, rect.h), shown: false, last_props: None },
+            Thumb { src, dest, name, hthumb, slot: None, rect_set: None, topmost: None, shown: false, last_props: None },
         );
     }
 
-    // «сбросить расположение»
-    if reset {
-        let labels: Vec<String> = want.iter().map(|w| w.0.clone()).collect();
-        for (i, label) in labels.iter().enumerate() {
-            let r = mb::default_rect(i, s.width as i32, s.height as i32, mon);
-            if let Some(w) = app.get_webview_window(label) {
-                w.set_position(PhysicalPosition::new(r.x, r.y)).ok();
-                w.set_size(PhysicalSize::new(r.w as u32, r.h as u32)).ok();
-            }
-        }
-        let mut g = lock(&mbx.inner);
-        g.reset = false;
-        for label in &labels {
-            if let Some(t) = g.thumbs.get_mut(label) {
-                t.size = (s.width as i32, s.height as i32);
-            }
-        }
-    }
-
-    // «всегда поверх» / «закрепить» — когда изменились
-    let applied = lock(&mbx.inner).applied;
-    if applied != Some((s.always_on_top, s.locked)) {
-        for (label, _, _) in &want {
-            if let Some(w) = app.get_webview_window(label) {
-                w.set_always_on_top(s.always_on_top).ok();
-                w.set_resizable(!s.locked).ok();
-            }
-        }
-        lock(&mbx.inner).applied = Some((s.always_on_top, s.locked));
-    }
-
-    // DWM-свойства и видимость хостов
-    let mut show_changes: Vec<(u64, bool)> = Vec::new();
+    // место, «поверх», DWM-свойства и видимость — только когда изменились (Win32, асинхронно)
     {
         let mut g = lock(&mbx.inner);
-        for (label, w, visible) in &want {
+        for (i, (label, w, visible)) in want.iter().enumerate() {
             let Some(t) = g.thumbs.get_mut(label) else { continue };
-            if t.name != w.name {
-                t.name = w.name.clone();
+            t.name = w.name.clone();
+            if t.rect_set != Some(targets[i]) {
+                platform::set_rect(t.dest, targets[i]);
+                t.rect_set = Some(targets[i]);
+                t.last_props = None;
             }
             update_props(t, w.id, &s, *visible);
+            let just_shown = *visible && !t.shown;
             if t.shown != *visible {
                 t.shown = *visible;
-                show_changes.push((t.dest, *visible));
+                platform::show_no_activate(t.dest, *visible);
+            }
+            // «всегда поверх» — каждому окну-хосту, без активации; переустанавливается (см. выше) и после показа
+            if s.always_on_top {
+                if t.topmost != Some(true) || just_shown || (reassert && *visible) {
+                    platform::set_topmost(t.dest, true);
+                    t.topmost = Some(true);
+                }
+            } else if t.topmost != Some(false) {
+                platform::set_topmost(t.dest, false);
+                t.topmost = Some(false);
             }
         }
-    }
-    for (dest, show) in show_changes {
-        platform::show_no_activate(dest, show);
     }
 
     // метки миниатюр в списке окон, состояние для интерфейса
@@ -521,7 +550,8 @@ fn tick(app: &AppHandle) {
 /// Обновить DWM-миниатюру: вписать окно EVE в область с сохранением пропорций.
 fn update_props(t: &mut Thumb, src: u64, s: &MultiboxSettings, visible: bool) {
     let Some(h) = t.hthumb else { return };
-    let slot = t.slot.unwrap_or(Rect { x: 0, y: 0, w: t.size.0, h: t.size.1 });
+    let size = t.rect_set.map(|r| (r.w, r.h)).unwrap_or((s.width as i32, s.height as i32));
+    let slot = t.slot.unwrap_or(Rect { x: 0, y: 0, w: size.0, h: size.1 });
     let dest = match platform::client_size(src) {
         Some((sw, sh)) => mb::fit_rect(slot, sw, sh),
         None => slot,
@@ -536,45 +566,47 @@ fn update_props(t: &mut Thumb, src: u64, s: &MultiboxSettings, visible: bool) {
     }
 }
 
-/// Миниатюры, которые двигали/меняли размер и оставили в покое: подогнать высоту под пропорции окна EVE
-/// (если включено) и запомнить место по персонажу.
+/// Миниатюры, которые двигал/менял размер пользователь и оставил в покое: запомнить место по персонажу (с
+/// подгонкой высоты под пропорции окна EVE, если включено). Своё перемещение (окно стоит ровно там, куда его
+/// поставила программа) не запоминается; «закреплено» — вернуть на место.
 fn save_pending(app: &AppHandle, s: &MultiboxSettings) {
     let mbx = app.state::<Multibox>();
-    let ready: Vec<(String, bool, Option<String>, Option<Rect>, u64)> = {
-        let mut g = lock(&mbx.inner);
-        let keys: Vec<(String, bool)> =
-            g.pending.iter().filter(|(_, (t, _))| t.elapsed() >= SAVE_AFTER).map(|(k, (_, r))| (k.clone(), *r)).collect();
-        keys.into_iter()
-            .filter_map(|(k, resized)| {
-                g.pending.remove(&k);
-                let t = g.thumbs.get(&k)?;
-                Some((k, resized, t.name.clone(), t.slot, t.src))
-            })
-            .collect()
-    };
-    for (label, resized, name, slot, src) in ready {
-        let Some(w) = app.get_webview_window(&label) else { continue };
-        let (Ok(pos), Ok(size)) = (w.outer_position(), w.outer_size()) else { continue };
-        let mut r = Rect { x: pos.x, y: pos.y, w: size.width as i32, h: size.height as i32 };
+    let mut g = lock(&mbx.inner);
+    let keys: Vec<(String, bool)> =
+        g.pending.iter().filter(|(_, (t, _))| t.elapsed() >= SAVE_AFTER).map(|(k, (_, r))| (k.clone(), *r)).collect();
+    let mut changed = false;
+    for (label, resized) in keys {
+        g.pending.remove(&label);
+        let Some(t) = g.thumbs.get_mut(&label) else { continue };
+        let Some(mut r) = platform::window_rect(t.dest) else { continue };
+        if Some(r) == t.rect_set {
+            continue;
+        }
+        let Some(set) = t.rect_set else { continue };
+        if s.locked || t.name.is_none() {
+            // закреплено (или экран входа — его место не запоминается): вернуть
+            platform::set_rect(t.dest, set);
+            continue;
+        }
         if resized && s.keep_ratio {
-            if let (Some(sl), Some((sw, sh))) = (slot, platform::client_size(src)) {
+            if let (Some(sl), Some((sw, sh))) = (t.slot, platform::client_size(t.src)) {
                 let nh = mb::snap_height(r.w, r.h, sl.w, sl.h, sw, sh);
                 if (nh - r.h).abs() > 2 {
                     r.h = nh;
-                    w.set_size(PhysicalSize::new(r.w as u32, r.h as u32)).ok();
+                    platform::set_rect(t.dest, r);
                 }
             }
         }
-        let mut g = lock(&mbx.inner);
-        if let Some(t) = g.thumbs.get_mut(&label) {
-            t.size = (r.w, r.h);
-        }
-        if let Some(n) = name {
-            g.layout.insert(layout_key(&n), r);
-            let layout = g.layout.clone();
-            drop(g);
-            mbx.save_layout(&layout);
-        }
+        t.rect_set = Some(r);
+        t.last_props = None;
+        let key = layout_key(t.name.as_deref().unwrap_or_default());
+        g.layout.insert(key, r);
+        changed = true;
+    }
+    if changed {
+        let l = g.layout.clone();
+        drop(g);
+        mbx.save_layout(&l);
     }
 }
 
@@ -638,14 +670,13 @@ pub fn mb_activate(app: AppHandle, id: u64) -> Result<(), String> {
     switch_to(&app, id)
 }
 
-/// «Сбросить расположение»: забыть места миниатюр, расставить по умолчанию.
+/// «Сбросить расположение»: забыть места, которые двигал пользователь, — авто-раскладка по порядку.
 #[tauri::command]
 pub fn mb_reset_layout(app: AppHandle) -> Result<(), String> {
     let mbx = app.state::<Multibox>();
     let mut g = lock(&mbx.inner);
     g.layout.clear();
     g.pending.clear();
-    g.reset = true;
     drop(g);
     mbx.save_layout(&HashMap::new());
     Ok(())

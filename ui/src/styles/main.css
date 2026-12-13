@@ -336,15 +336,6 @@ kbd { font-family: var(--font); font-size: 11.5px; padding: 1px 6px; border-radi
 .esi-char-body b { font-size: 14px; font-weight: 650; }
 .esi-char-body .small { font-size: 12px; }
 .esi-err { color: var(--danger); font-size: 12.5px; }
-.fits { display: flex; flex-direction: column; margin-top: 4px; }
-.fit-row { display: grid; grid-template-columns: 14px 150px 1fr auto; gap: 12px; align-items: center; padding: 8px 8px; border: 0; border-radius: 9px; background: transparent; text-align: left; font-size: 13px; }
-.fit-row:hover { background: var(--surface-hover); }
-.fit-row.open { background: var(--surface-2); }
-.fit-row .chev { color: var(--text-3); transition: transform .15s; }
-.fit-row.open .chev { transform: rotate(90deg); }
-.fit-detail { margin: 2px 8px 10px 34px; padding: 6px 12px 8px; border-left: 2px solid var(--border-strong); font-size: 13px; display: flex; flex-direction: column; gap: 6px; }
-.fit-detail p { margin: 0; }
-.fit-slot { display: grid; grid-template-columns: 110px 1fr; gap: 12px; }
 
 /* ── статистика: профит ── */
 .kpis.isk .kpi-value { font-size: 24px; white-space: nowrap; line-height: 1.35; }
@@ -389,6 +380,16 @@ kbd { font-family: var(--font); font-size: 11.5px; padding: 1px 6px; border-radi
 .wrow .ship { font-size: 13px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .scope-chips { display: flex; flex-wrap: wrap; gap: 4px 6px; margin: 4px 0 2px; }
 .scope-chips code { white-space: nowrap; }
+/* «Что программа будет читать и зачем» (права ESI) */
+.esi-scopes { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; margin: 6px 0 2px; font-size: 13px; color: var(--text-2); }
+.esi-scopes-h { font-weight: 600; color: var(--text); }
+.esi-scopes-list { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 2px; }
+.esi-scopes-list b { color: var(--text); font-weight: 600; }
+.esi-scopes-details { display: flex; flex-direction: column; gap: 6px; padding: 8px 12px; border-left: 2px solid var(--border-strong); max-width: 680px; }
+.esi-scopes-details dl { margin: 0; display: flex; flex-direction: column; gap: 8px; }
+.esi-scopes-details dt code { font-size: 11.5px; margin-left: 4px; }
+.esi-scopes-details dd { margin: 2px 0 0; }
+.esi-scopes-privacy { margin: 4px 0 0; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; }
 
 /* тир забега: варианты по ESI и правка */
 .run-cands { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: -2px 8px 6px 38px; font-size: 12px; }

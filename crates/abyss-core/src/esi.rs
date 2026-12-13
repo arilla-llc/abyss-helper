@@ -19,15 +19,15 @@ pub const JITA_44: u64 = 60003760;
 
 pub const SCOPE_ASSETS: &str = "esi-assets.read_assets.v1";
 pub const SCOPE_WALLET: &str = "esi-wallet.read_character_wallet.v1";
-pub const SCOPE_LOCATION: &str = "esi-location.read_location.v1";
 pub const SCOPE_KILLMAILS: &str = "esi-killmails.read_killmails.v1";
 pub const SCOPE_SHIP: &str = "esi-location.read_ship_type.v1";
-pub const SCOPE_FITTINGS: &str = "esi-fittings.read_fittings.v1";
 /// Флот персонажа (признак группы); список участников — только командиру флота.
 /// Право нужно добавить в приложение на developers.eveonline.com.
 pub const SCOPE_FLEET: &str = "esi-fleets.read_fleet.v1";
-/// Все запрашиваемые при входе права.
-pub const SCOPES: &[&str] = &[SCOPE_ASSETS, SCOPE_WALLET, SCOPE_LOCATION, SCOPE_KILLMAILS, SCOPE_SHIP, SCOPE_FITTINGS, SCOPE_FLEET];
+/// Все запрашиваемые при входе права. Только чтение; описание для игрока («что читаем и зачем») —
+/// ui/src/main/EsiScopes.tsx, README «Privacy», SPEC «EVE ESI». Сохранённые фиты (`esi-fittings.read_fittings.v1`)
+/// и местоположение (`esi-location.read_location.v1`) не запрашиваются: программе они не нужны.
+pub const SCOPES: &[&str] = &[SCOPE_ASSETS, SCOPE_WALLET, SCOPE_KILLMAILS, SCOPE_SHIP, SCOPE_FLEET];
 /// Открыть окно в клиенте игры («Поддержать ISK» → информация о персонаже донатов). Опциональное: не входит
 /// в основной вход, запрашивается отдельным (инкрементальным) входом при первом нажатии «Открыть в игре».
 pub const SCOPE_UI_OPEN: &str = "esi-ui.open_window.v1";
@@ -232,22 +232,26 @@ pub struct DynamicItem {
     pub dogma_attributes: Vec<DogmaAttr>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct FittingItem {
-    pub type_id: i32,
-    pub flag: String,
-    pub quantity: i64,
+/// Ответ `/universe/system_jumps/` (без авторизации): прыжки кораблей через систему за последний час.
+/// Системы без прыжков в ответ не попадают.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct SystemJumps {
+    pub system_id: u32,
+    #[serde(default)]
+    pub ship_jumps: u32,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct EsiFitting {
-    pub fitting_id: u64,
-    pub name: String,
+/// Ответ `/universe/system_kills/` (без авторизации): уничтожено за последний час — корабли игроков,
+/// капсулы и NPC (пираты и полиция). Системы без убийств в ответ не попадают.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct SystemKills {
+    pub system_id: u32,
     #[serde(default)]
-    pub description: String,
-    pub ship_type_id: i32,
+    pub ship_kills: u32,
     #[serde(default)]
-    pub items: Vec<FittingItem>,
+    pub pod_kills: u32,
+    #[serde(default)]
+    pub npc_kills: u32,
 }
 
 // ---------------------------------------------------------------- клиент
@@ -430,6 +434,16 @@ impl<'a> Esi<'a> {
         Ok((d, r.body))
     }
 
+    /// Прыжки по всем системам за последний час — один запрос, кэш ESI 1 ч (`Expires`/`Last-Modified`).
+    pub fn system_jumps(&self) -> Result<Fetched<Vec<SystemJumps>>, EsiError> {
+        self.get("/universe/system_jumps/", None)
+    }
+
+    /// Уничтожения по всем системам за последний час — один запрос, кэш ESI 1 ч.
+    pub fn system_kills(&self) -> Result<Fetched<Vec<SystemKills>>, EsiError> {
+        self.get("/universe/system_kills/", None)
+    }
+
     /// Флот персонажа; `Ok(None)` — не во флоте (404).
     pub fn char_fleet(&self, char_id: u64, token: &str) -> Result<Option<CharFleet>, EsiError> {
         match self.get(&format!("/characters/{char_id}/fleet/"), Some(token)) {
@@ -442,10 +456,6 @@ impl<'a> Esi<'a> {
     /// Участники флота (только командиру флота, иначе 403/404).
     pub fn fleet_members(&self, fleet_id: u64, token: &str) -> Result<Vec<FleetMember>, EsiError> {
         Ok(self.get(&format!("/fleets/{fleet_id}/members/"), Some(token))?.data)
-    }
-
-    pub fn fittings(&self, char_id: u64, token: &str) -> Result<Vec<EsiFitting>, EsiError> {
-        Ok(self.get(&format!("/characters/{char_id}/fittings/"), Some(token))?.data)
     }
 }
 

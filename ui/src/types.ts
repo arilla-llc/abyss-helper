@@ -118,6 +118,7 @@ export type EveWindow = {
   active: boolean;
   thumb: string | null;  // метка окна-миниатюры (mbthumb-…), если показана
   combat?: CharCombat | null;
+  order?: number | null; // номер в порядке круга (1, 2, 3…): клавиши «следующее/предыдущее» и расстановка миниатюр
 };
 
 export type HotkeyError = { hotkey: string; action: string; error: string }; // error: invalid | reserved | duplicate | taken: …
@@ -380,7 +381,45 @@ export type Settings = {
   start_minimized?: boolean; // запускать свёрнутым в трей (по умолчанию — показывать главное окно)
   first_run?: boolean; // показывать блок «первый запуск» на «Сейчас» (true только после самого первого запуска)
   multibox?: MultiboxSettings; // мультибокс (0.4.0, только Windows)
+  systems?: SystemsSettings; // «Системы» (0.5.0): база, радиус, фильтры, сбор активности — только локально
 };
+
+// ── «Системы» (0.5.0) ────────────────────────────────────────────────────
+// Карта (SDE) вшита в сборку; активность — публичный ESI /universe/system_jumps|system_kills, 2 запроса в час,
+// почасовые снимки 30 дней. «Сколько пилотов в космосе / на станциях» ESI не отдаёт — ориентир: прыжки.
+export type SystemsQuery = {
+  base: number | null;      // система отсчёта; null — не выбрана
+  radius: number;           // прыжков, 1..15 (по умолчанию 5)
+  only_highsec: boolean;    // отображаемый sec ≥ 0.5 (по умолчанию да)
+  min_sec: number | null;   // минимальный отображаемый sec
+  only_station: boolean;    // только с NPC-станцией
+  highsec_route: boolean;   // расстояние — только через хайсек
+};
+export type SystemsSettings = SystemsQuery & { collect: boolean }; // collect — собирать активность (ESI)
+export type SystemHit = { id: number; name: string; sec: number; region: string }; // sec — как в игре
+export type SysStats = {
+  jumps_1h: number | null; jumps_avg_24h: number | null; jumps_avg_7d: number | null;
+  ships_1h: number | null; ships_24h: number | null; ships_7d: number | null;
+  pods_1h: number | null; pods_24h: number | null;
+  npc_1h: number | null; npc_24h: number | null;
+};
+export type SystemRow = SysStats & {
+  id: number; name: string; sec: number; sec_raw: number; region: string; constellation: string;
+  jumps_from_base: number; station: boolean;
+  calm: number | null;      // 100 − прыжки/ч ÷ 2 − 5 × судов за 24 ч − 2 × капсул за 24 ч (0..100)
+  my_runs: number;          // своих забегов из этой системы (по логам)
+};
+export type SysCoverage = {
+  jumps_24h: number; jumps_7d: number; kills_24h: number; kills_7d: number; jumps_30d: number;
+  first_at: string | null; fresh_jumps: boolean; fresh_kills: boolean;
+};
+export type SysPoll = { kind: 'jumps' | 'kills'; last_modified: string | null; expires: string | null; next_at: string | null; last_at: string | null; error: string | null };
+export type SystemsView = {
+  base: SystemHit | null; rows: SystemRow[]; coverage: SysCoverage; poll: SysPoll[];
+  map_source: string; map_generated: string;
+};
+export type HourBucket = { hour: number /* UTC */; jumps: number | null; kills: number | null; npc: number | null; samples: number; kill_samples: number };
+export type SystemHours = { id: number; name: string; hours: HourBucket[]; total: number };
 
 export type Theme = 'dark' | 'light' | 'system';
 
@@ -512,15 +551,6 @@ export type EsiCharacter = {
 /** Команда `esi_app_info`: встроен ли в сборку Client ID. */
 export type EsiAppInfo = { builtin_client_id: boolean; default_contact: string };
 
-export type FitItem = { type_id: number; name: string; flag: string; quantity: number };
-export type Fitting = {
-  fitting_id: number;
-  name: string;
-  description: string;
-  ship_type_id: number;
-  ship_name: string;
-  items: FitItem[];
-};
 
 // ── текущий фит корабля (ассеты ESI) ──
 export type FitQty = { type_id: number; name: string; qty: number };

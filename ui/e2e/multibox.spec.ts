@@ -118,6 +118,31 @@ test.describe('Мультибокс: раздел в главном окне', (
     await expect(page.getByTestId('mb-hk-errors')).toHaveCount(0);
   });
 
+  test('порядок: подпись, номера в списке и на миниатюрах меняются сразу', async ({ page }) => {
+    await openMain(page, 'multibox', 'mb=on');
+    await expect(page.getByTestId('mb-order-note')).toContainText('Порядок — для переключения по кругу (клавиши «следующее / предыдущее») и расстановки миниатюр');
+    const rows = page.getByTestId('mb-row');
+    await expect(rows.nth(0).getByTestId('mb-ord')).toHaveText('1');
+    await expect(rows.nth(0)).toHaveAttribute('data-name', 'Alt Pilot');
+    await expect(rows.nth(3).getByTestId('mb-ord')).toHaveCount(0); // экран входа — вне круга
+    await openThumb(page, ALT);
+    await expect(page.getByTestId('mt-ord')).toHaveText('1');
+    // Third — в начало: два шага вверх
+    await openMain(page, 'multibox', 'mb=on');
+    const third = page.locator('[data-testid="mb-row"][data-name="Third Pilot"]');
+    await third.getByRole('button', { name: 'Выше' }).click();
+    await third.getByRole('button', { name: 'Выше' }).click();
+    await expect(rows.nth(0)).toHaveAttribute('data-name', 'Third Pilot');
+    await expect(third.getByTestId('mb-ord')).toHaveText('1');
+    await expect(page.locator('[data-testid="mb-row"][data-name="Alt Pilot"]').getByTestId('mb-ord')).toHaveText('2');
+    for (const [label, n] of [[THIRD, '1'], [ALT, '2'], [MAIN, '3']] as const) {
+      await openThumb(page, label);
+      await expect(page.getByTestId('mt-ord')).toHaveText(n);
+    }
+    await openThumb(page, LOGIN);
+    await expect(page.getByTestId('mt-ord')).toHaveCount(0);
+  });
+
   test('не Windows — «работает только в Windows»', async ({ page }) => {
     await openMain(page, 'multibox', 'mb=unsupported');
     await expect(page.getByTestId('mb-unsupported')).toContainText('только в Windows');
@@ -195,6 +220,7 @@ test.describe('Мультибокс: подписи миниатюры', () => {
     await openMain(page, 'multibox', 'lang=en');
     await expect(page.locator('.content h1')).toHaveText('Multibox');
     await expect(page.getByTestId('mb-rule')).toContainText('never sends keys, clicks or mouse movement to EVE clients');
+    await expect(page.getByTestId('mb-order-note')).toContainText('Order — for cycling between windows');
     await openThumb(page, ALT, 'mb=on&lang=en');
     await expect(page.getByTestId('mt-other')).toHaveText('other target');
     await expect(page.getByTestId('mt-sec')).toHaveText(/^\d+ s$/);

@@ -2,23 +2,25 @@ import { DonateLink } from './Donate';
 import { useEffect, useState, type ReactNode } from 'react';
 import { useSnapshot } from '../common';
 import { overlayVisible, setOverlayVisible, subscribeMainTab, subscribeOverlayVisible } from '../api';
-import { IconActivity, IconChart, IconList, IconOverlay, IconSettings, IconWindows } from '../icons';
+import { IconActivity, IconChart, IconGlobe, IconList, IconOverlay, IconSettings, IconWindows } from '../icons';
 import NowTab from './NowTab';
 import RunsTab from './RunsTab';
 import StatsTab from './StatsTab';
 import SettingsTab from './SettingsTab';
 import MultiboxTab from '../multibox/MultiboxTab';
+import SystemsTab from './SystemsTab';
 import { t as tr } from '../i18n';
 import '../styles/main.css';
 
 /** Подпись вкладки. */
 export const tabLabel = (id: string) => tr(`nav.${id}`);
 
-type Tab = 'now' | 'runs' | 'stats' | 'multibox' | 'settings';
+type Tab = 'now' | 'runs' | 'stats' | 'systems' | 'multibox' | 'settings';
 const TABS: { id: Tab; icon: ReactNode }[] = [
   { id: 'now', icon: <IconActivity size={18} /> },
   { id: 'runs', icon: <IconList size={18} /> },
   { id: 'stats', icon: <IconChart size={18} /> },
+  { id: 'systems', icon: <IconGlobe size={18} /> },
   { id: 'multibox', icon: <IconWindows size={18} /> },
   { id: 'settings', icon: <IconSettings size={18} /> },
 ];
@@ -75,6 +77,7 @@ export default function MainWindow() {
         {tab === 'now' && <NowTab snap={snap} onSettings={() => go('settings')} />}
         {tab === 'runs' && <RunsTab />}
         {tab === 'stats' && <StatsTab onSettings={() => go('settings')} />}
+        {tab === 'systems' && <SystemsTab />}
         {tab === 'multibox' && <MultiboxTab />}
         {tab === 'settings' && <SettingsTab snap={snap} />}
       </main>

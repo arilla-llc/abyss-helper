@@ -50,3 +50,36 @@ fn shell_never_injects_input_into_other_windows() {
         assert!(!toml.contains(&format!("\n{c} =")), "зависимость имитации ввода `{c}`");
     }
 }
+
+/// Регресс 0.4.0 («миниатюры улетают/пропадают при смене „Всегда поверх“/„Закрепить“»): окнами-хостами после
+/// создания управляет только Win32. Сеттеры tao прячут окно, которое tao считает скрытым (видимость наша), —
+/// в `multibox/mod.rs` их быть не должно.
+#[test]
+fn thumb_hosts_are_not_touched_by_tao_setters() {
+    let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../src-tauri/src/multibox/mod.rs");
+    let code = code_without_comments(&std::fs::read_to_string(p).unwrap());
+    for bad in [
+        ".set_position(", ".set_size(", ".set_always_on_top(", ".set_resizable(", ".show()", ".hide()",
+        ".set_focus(", ".outer_position(", ".outer_size(",
+    ] {
+        assert!(!code.contains(bad), "multibox/mod.rs: `{bad}` — окно-хост двигает/показывает только Win32");
+    }
+}
+
+/// Регресс 0.4.0 («миниатюры теряют „поверх“ после сворачивания главного окна, трея, Alt+Tab»): окно-хост без
+/// владельца, «поверх» переустанавливается (без активации), системные окна — не «чужое окно».
+#[test]
+fn thumb_hosts_keep_topmost() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../src-tauri/src/multibox");
+    let m = code_without_comments(&std::fs::read_to_string(root.join("mod.rs")).unwrap());
+    let w = code_without_comments(&std::fs::read_to_string(root.join("win32.rs")).unwrap());
+    assert!(m.contains("platform::detach_owner(id)"), "окно-хост без владельца");
+    assert!(m.contains("(reassert && *visible)") && m.contains("just_shown"), "«поверх» переустанавливается");
+    assert!(m.contains("mb::foreground_kind("), "трей/меню/Alt+Tab — «shell», не «чужое окно»");
+    assert!(!m.contains(".parent(") && !m.contains(".owner("), "у окна-хоста нет родителя/владельца");
+    let topmost = &w[w.find("pub fn set_topmost").unwrap()..];
+    let topmost = &topmost[..topmost.find("\n}").unwrap()];
+    for f in ["HWND_TOPMOST", "SWP_NOACTIVATE", "SWP_NOMOVE", "SWP_NOSIZE", "SWP_NOOWNERZORDER"] {
+        assert!(topmost.contains(f), "set_topmost: {f}");
+    }
+}

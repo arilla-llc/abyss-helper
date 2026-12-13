@@ -114,6 +114,25 @@ test.describe('английский интерфейс (?lang=en)', () => {
     await noCyrillic(page, 'stats with estimate');
   });
 
+  test('главное окно: «Systems» без кириллицы', async ({ page }) => {
+    await openMain(page, 'systems', 'lang=en');
+    await expect(page.locator('.content h1')).toHaveText('Systems');
+    await expect(page.getByTestId('sys-pick-base')).toContainText('Pick a base');
+    await noCyrillic(page, 'systems no base');
+    await page.getByTestId('sys-base-input').fill('dodi');
+    await page.getByTestId('sys-hit').first().click();
+    await expect(page.getByTestId('sys-row').first()).toBeVisible();
+    await expect(page.getByTestId('sys-coverage')).toContainText('History: 24 h of 24');
+    await page.locator('[data-testid="sys-row"][data-name="Botane"]').click();
+    await expect(page.getByTestId('sys-hours')).toContainText('Quiet hours');
+    await noCyrillic(page, 'systems table');
+    await openMain(page, 'systems', 'lang=en&sys=none');
+    await page.getByTestId('sys-base-input').fill('Botane');
+    await page.getByTestId('sys-hit').first().click();
+    await expect(page.getByTestId('sys-no-history')).toContainText('No history yet');
+    await noCyrillic(page, 'systems no history');
+  });
+
   test('главное окно: «Settings» без кириллицы', async ({ page }) => {
     await openMain(page, 'settings', 'lang=en');
     await expect(page.locator('.content h1')).toHaveText('Settings');
@@ -170,12 +189,12 @@ test.describe('выбор языка', () => {
     })();
     expect(langs).toEqual(expect.arrayContaining(['en', 'ru', 'de', 'fr', 'es', 'ja', 'ko', 'zh']));
     for (const l of langs) {
-      for (const tab of ['now', 'runs', 'stats', 'multibox', 'settings'] as const) {
+      for (const tab of ['now', 'runs', 'stats', 'systems', 'multibox', 'settings'] as const) {
         await openMain(page, tab, `lang=${l}&mock=idle`);
         await expect(page.locator('.loading')).toHaveCount(0);
         // ключ без перевода показался бы как «nav.now» / «stats.h_fits»
         const raw = await page.locator('.content').evaluate((el) => (el as HTMLElement).innerText.match(/\b[a-z]+\.[a-z_]+(\.[a-z_]+)*\b/g) ?? []);
-        expect(raw.filter((x) => /^(common|nav|now|runs|stats|set|snd|esi|esic|loot|tb|ov|fit|th|sup|chart|acct|bd|src|rust|tier|weather|kind|status|verdict|room|day|ago|mb)\./.test(x)), `${l}/${tab}`).toEqual([]);
+        expect(raw.filter((x) => /^(common|nav|now|runs|stats|set|snd|esi|esic|loot|tb|ov|fit|th|sup|chart|acct|bd|src|rust|tier|weather|kind|status|verdict|room|day|ago|mb|sys)\./.test(x)), `${l}/${tab}`).toEqual([]);
       }
       await openOverlay(page, `lang=${l}`);
       await expect(page.locator('.ov-run')).toBeVisible();

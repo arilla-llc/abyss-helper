@@ -29,7 +29,7 @@ ui/                  — фронтенд React + Vite + TS (оба окна: ov
   Кнопка звука в шапке — вкл/выкл звуковых уведомлений (`sounds.enabled`). Кнопка «T5 Эл» в шапке — меню «Сейчас жгу» (тир 0–6 × тип, «Сбросить»). Первые 60 с забега в карточке — ряд
   из 2–4 чипов «филамент?» (выбранный, недавние, из ассетов ESI); клик — для этого забега и дальше.
 - `main` — большое окно 1100×720, обычное. URL `index.html#/main`. Вкладки: «Сейчас», «Забеги», «Статистика»,
-  «Мультибокс» (0.4.0), «Настройки».
+  «Системы» (0.5.0, см. «Системы»), «Мультибокс» (0.4.0), «Настройки».
 - `mbthumb-<hwnd hex>` (0.4.0, только Windows) — окна-миниатюры мультибокса, по одному на окно EVE: без рамки,
   прозрачные, поверх (опция), без панели задач, создаются/удаляются Rust. URL `index.html#/thumb?label=…`.
   См. «Мультибокс».
@@ -248,8 +248,6 @@ type EsiCharacter = { char_id: number; name: string; scopes: string[]; last_sync
                       history: HistoryInfo | null;   // загруженная история продаж (первое подключение)
                       last_requests: number | null }; // HTTP-запросов за последнюю синхронизацию
 type EsiAppInfo = { builtin_client_id: boolean; default_contact: string }; // команда esi_app_info
-type Fitting = { fitting_id: number; name: string; description: string; ship_type_id: number; ship_name: string;
-                 items: { type_id: number; name: string; flag: string; quantity: number }[] };
 ```
 
 ## Команды Tauri
@@ -275,6 +273,9 @@ type Fitting = { fitting_id: number; name: string; description: string; ship_typ
   `mb_activate({ id })` (кнопка «Перейти»; id проверяется — только окно клиента EVE, иначе `not_eve`),
   `mb_reset_layout()`; только из окон `mbthumb-*`: `mb_thumb_slot({ x, y, w, h })`, `mb_thumb_click()`,
   `mb_thumb_drag()`, `mb_thumb_resize()` (закреплено — `locked`). Событие `mb_state: MbState` — когда изменилось.
+- «Системы» (0.5.0): `systems_search({ query }) -> SystemHit[]` (автодополнение базы, ≤ 12, без сети),
+  `systems_view({ query: SystemsQuery }) -> SystemsView`, `system_hours({ systemId }) -> SystemHours | null`.
+  Событие `systems_changed` (без данных) — сохранён новый почасовой снимок. См. «Системы».
 - `export_runs() -> string` — JSON всех забегов (резервная копия)
 - `share_info`, `share_connect`, `share_disconnect`, `share_set_name`, `share_me`, `share_delete_me`, `share_answer`,
   `share_statuses`, `share_open_site` — см. «Обмен результатами»; `donate_info`, `donate_open_in_game`,
@@ -285,7 +286,6 @@ type Fitting = { fitting_id: number; name: string; description: string; ship_typ
 - `esi_characters() -> EsiCharacter[]`, `esi_logout({ charId })`
 - `esi_app_info() -> EsiAppInfo` — встроен ли в сборку Client ID (тогда поля Client ID/контакт — в «Дополнительно»)
 - `esi_sync_now() -> EsiCharacter[]` — синхронизировать сейчас (не раньше, чем истечёт кэш ESI)
-- `esi_fittings({ charId }) -> Fitting[]` — сохранённые фиты (нет права — `[]`)
 - `get_fit({ fitHash }) -> Fit | null` — фит забега по хэшу; `get_current_fit({ charId }) -> Fit | null` — текущий:
   корабль из ESI (не ответил — последний известный по забегам) + последний снимок ассетов. EFT в буфер — из UI
   (`navigator.clipboard`).
@@ -299,7 +299,7 @@ type Fitting = { fitting_id: number; name: string; description: string; ship_typ
 Событие `cargo_copy: CargoOutcome` — копия трюма обработана: `{ kind: "baseline"|"run"|"no_before"|"in_run", char_id,
 char_name, at, run_id, isk_loot, isk_burned, isk_supplies, isk_net, items, paired }` (оверлей — уведомление на 5 с).
 
-`Settings = { logs_dir: string|null; overlay_opacity: number; sharing: SharingSettings /* см. «Обмен результатами» */; esi_client_id: string|null; esi_contact: string|null; current_filament: { tier: number; weather: string; since: string|null } | null; cargo_clipboard: boolean /* по умолчанию true */; stats_from: string|null /* «начало учёта» YYYY-MM-DD */; include_estimate: boolean /* оценка по истории продаж, по умолчанию false */; theme: "dark"|"light"|"system" /* по умолчанию dark */; language: "auto"|string /* код языка, по умолчанию auto */; sounds: SoundSettings; start_minimized: boolean /* false */; first_run: boolean /* false; true — после самого первого запуска */; multibox: MultiboxSettings /* 0.4.0, см. «Мультибокс» */ }`
+`Settings = { logs_dir: string|null; overlay_opacity: number; sharing: SharingSettings /* см. «Обмен результатами» */; esi_client_id: string|null; esi_contact: string|null; current_filament: { tier: number; weather: string; since: string|null } | null; cargo_clipboard: boolean /* по умолчанию true */; stats_from: string|null /* «начало учёта» YYYY-MM-DD */; include_estimate: boolean /* оценка по истории продаж, по умолчанию false */; theme: "dark"|"light"|"system" /* по умолчанию dark */; language: "auto"|string /* код языка, по умолчанию auto */; sounds: SoundSettings; start_minimized: boolean /* false */; first_run: boolean /* false; true — после самого первого запуска */; multibox: MultiboxSettings /* 0.4.0, см. «Мультибокс» */; systems: SystemsSettings /* 0.5.0, см. «Системы» */ }`
 
 `SoundSettings = { enabled: boolean /* true */; volume: number /* 0..1, 0.7 */; voice: boolean /* true; false — «только сигнал» */; preset: "soft"|"alarm"|"siren"|"klaxon"|"radar" /* soft */; voice_name: string|null /* null — лучший для языка */; voice_rate: number /* 0.5..2, 1 */; voice_pitch: number /* 0..2, 1 */; custom: { id: string; name: string }[]; alerts: { kind: "time_left"|"forecast_danger"|"room_over_avg"|"run_end_copy"|"supply_low"; enabled: boolean; minutes?: number; percent?: number; sound?: string /* пресет или "custom:<id>"; нет — общий */ }[] }`
 — по умолчанию time_left 10/5/2/1 (вкл), forecast_danger (вкл), room_over_avg 50 % (выкл), run_end_copy (выкл), supply_low (выкл).
@@ -392,9 +392,18 @@ Hadal 4, Benthic 5, Endobenthic 6. Число в `*_weather_N` — сила по
   `EVE_CLIENT_ID` при сборке, иначе `src-tauri/esi_client_id.txt`, см. `build.rs`); `Settings.esi_client_id` —
   переопределение (пусто → встроенный). Контакт User-Agent — так же (`DEFAULT_ESI_CONTACT`, `EVE_CONTACT` /
   `esi_contact.txt`); UA: `Abyss Helper/<версия> (contact: …)`. Ранее Client ID — только из настроек, callback `http://localhost:8765/callback`
-  (одноразовый сервер на 127.0.0.1:8765 и [::1]:8765). Scopes: `esi-assets.read_assets.v1`,
-  `esi-wallet.read_character_wallet.v1`, `esi-location.read_location.v1`, `esi-killmails.read_killmails.v1`,
-  `esi-location.read_ship_type.v1`, `esi-fittings.read_fittings.v1`, `esi-fleets.read_fleet.v1` (флот — признак группы).
+  (одноразовый сервер на 127.0.0.1:8765 и [::1]:8765). Scopes (`esi::SCOPES`, только чтение):
+  `esi-assets.read_assets.v1` (снимки ассетов → лут/филаменты, фит на входе), `esi-wallet.read_character_wallet.v1`
+  (рыночные сделки → цена купленных филаментов, история продаж при первом подключении), `esi-killmails.read_killmails.v1`
+  (потеря корабля в забеге), `esi-location.read_ship_type.v1` (корабль забега), `esi-fleets.read_fleet.v1` (флот — признак
+  группы). Опциональное (`esi::OPTIONAL_SCOPES`): `esi-ui.open_window.v1` — только «Поддержать ISK → Открыть в игре»,
+  инкрементальный вход при первом нажатии. **Не запрашиваются** (не нужны): `esi-fittings.read_fittings.v1` (блок
+  сохранённых фитов удалён, фит забега — из ассетов), `esi-location.read_location.v1`.
+  **Описание для игрока** — `ui/src/main/EsiScopes.tsx` (`EsiScopesInfo`, ключи `esi.sc.*`): до входа (первый запуск,
+  `EsiConnectCard`, настройки ESI без персонажей) — по строке на право сразу + раскрывающиеся подробности (право → что
+  даёт → зачем; только чтение; токены зашифрованы только на этом ПК; третьим лицам — только «Обмен результатами», если
+  включён, со ссылкой на карточку обмена); после входа — свёрнутый блок «Какие данные читаем и зачем». Список в UI
+  сверяется с `SCOPES`/`OPTIONAL_SCOPES` тестом `crates/abyss-core/tests/esi_scopes_ui.rs`.
   Права должны быть добавлены в приложение на developers.eveonline.com. Нет права — соответствующая функция молча выключена.
 - **Токены**: `esi_accounts.json` в папке данных; refresh-токен зашифрован DPAPI (Windows), access-токен — только в памяти.
   Ротация refresh-токена учитывается.
@@ -660,10 +669,28 @@ anon», «Открыть в игре» — `donate_open_in_game({charId})`: id �
   — акцент, бьют/скрам/нейт — красная). Мышь получает HTML: клик без сдвига — `mb_thumb_click`, сдвиг > 4 px —
   `mb_thumb_drag` (`start_dragging`), уголок — `mb_thumb_resize` (`start_resize_dragging`). Права JS: только
   `core:event:default` (`capabilities/thumb.json`, окна `mbthumb-*`).
-- Место/размер — `multibox_layout.json` (`{ "<имя в нижнем регистре>": {x, y, w, h} }`, физ. px), пишет только Rust
-  через 500 мс после последнего перемещения/ресайза; при ресайзе с `keep_ratio` высота подгоняется под пропорции окна
-  EVE (`snap_height`). Нет сохранённого или монитор отключён — ряд сверху основного монитора правее оверлея
-  (`default_rect`). Экран входа («EVE») не запоминается.
+- Место/размер (0.4.1): `mb::arrange` — сохранённое место персонажа или авто-раскладка рядом сверху основного монитора
+  правее оверлея (`default_rect`) **в порядке круга**; от опций (поверх, закрепить, подписи, прозрачность, пропорции,
+  скрывать…) не зависит (тест `options_do_not_move_thumbs`). `multibox_layout.json` (`{ "<имя в нижнем регистре>":
+  {x, y, w, h} }`, физ. px экрана — `GetWindowRect`, процесс per-monitor DPI aware) пишет только Rust и только то, что
+  двигал пользователь: через 500 мс после последнего перемещения/ресайза; окно стоит ровно там, куда его поставила
+  программа (`rect_set`), — не запоминается; «закреплено» и экран входа — возвращаются на место. С `keep_ratio` высота
+  подгоняется (`snap_height`). Монитор отключён — авто-место. Смена порядка (те же окна) — `mb::reorder_layout`:
+  i-я по новому порядку встаёт на место i-й по старому (обмен двух окон — обмен миниатюр); никто не двигался вручную
+  — авто-раскладка и так по порядку. Номер в порядке — `EveWindow.order` (на миниатюре и в списке).
+- После создания окном-хостом управляет только Win32 (`set_rect`, `set_topmost` — `SetWindowPos` с
+  `SWP_ASYNCWINDOWPOS|SWP_NOACTIVATE`, видимость — `ShowWindowAsync`); сеттеры tao (`set_position`, `set_size`,
+  `set_always_on_top`, `set_resizable`, `show`/`hide`) не вызываются: tao считает окно скрытым (видимость наша) и в
+  `apply_diff` делает `ShowWindow(SW_HIDE)` — в 0.4.0 так миниатюры пропадали/«улетали» при смене «Всегда поверх» /
+  «Закрепить» до перевключения. Стиль окна (resizable) после создания не меняется: «закреплено» — отказ команд
+  перетаскивания/размера, нет уголка, сдвиг возвращается. Тест `thumb_hosts_are_not_touched_by_tao_setters`.
+- «Всегда поверх» (0.4.1): окно-хост без родителя/владельца (`detach_owner` снимает, если вдруг есть) — сворачивание
+  или скрытие главного окна в трей его не уводит. `set_topmost` (`HWND_TOPMOST`, `SWP_NOACTIVATE|SWP_NOMOVE|
+  SWP_NOSIZE|SWP_NOOWNERZORDER|SWP_ASYNCWINDOWPOS`) — каждому видимому хосту после показа, при смене переднего окна,
+  после выхода из системного окна и раз в ~0,6 с (опрос вместо SetWinEventHook — у потока нет цикла сообщений).
+  Системные окна (`mb::SHELL_TRANSIENT_CLASSES`: Shell_TrayWnd, NotifyIconOverflowWindow, `#32768`,
+  MultitaskingViewFrame, XamlExplorerHostIslandWindow, TaskSwitcherWnd, «Пуск»…) и «нет окна» — `shell`: видимость не
+  меняется (не мигают), «поверх» пока не переустанавливается (не перекрывать меню трея и Alt+Tab).
 - Видимость: миниатюра есть у каждого найденного окна EVE с `show` (по умолчанию да; `hidden_chars` оверлея не
   влияют); скрыта, если `hide_active` и это активное окно, или `hide_inactive` (по умолчанию) и на переднем плане не
   EVE и не окно Abyss Helper.
@@ -696,7 +723,8 @@ type MultiboxSettings = { enabled: boolean /* false */; opacity: number /* 0.9, 
   hotkey_next: string | null; hotkey_prev: string | null; hotkey_hit: string | null };
 ```
 
-Вкладка «Мультибокс» (`ui/src/multibox/MultiboxTab.tsx`): правило, «Окна EVE» (порядок ↑↓, персонаж и «логи найдены /
+Вкладка «Мультибокс» (`ui/src/multibox/MultiboxTab.tsx`): правило, «Окна EVE» (подпись «Порядок — для переключения
+по кругу и расстановки миниатюр», номер и порядок ↑↓, персонаж и «логи найдены /
 логов нет — только имя / экран входа», чипы активно/свёрнуто/миниатюра/бьют, цель, «показывать миниатюру», своя
 клавиша, «Перейти»), «Миниатюры» (опции, непрозрачность, «Сбросить расположение»), «Горячие клавиши» (запись:
 клик → сочетание; Esc — отмена, Backspace/Delete — очистить; Ctrl+Shift+A/O и повтор отклоняются сразу). Миниатюра —
@@ -706,6 +734,63 @@ type MultiboxSettings = { enabled: boolean /* false */; opacity: number /* 0.9, 
 Не проверено автоматически (только Windows, руками — README «Мультибокс: как проверить на Windows»): поиск окон,
 DWM-миниатюры поверх прозрачного окна WebView2, смена переднего окна (Windows разрешает её процессу, получившему
 последний ввод пользователя, — наш хоткей/клик), позиции на нескольких мониторах и с масштабом ≠ 100 %.
+
+## Системы (0.5.0, `crates/abyss-core/src/systems.rs`, `ui/src/main/SystemsTab.tsx`)
+
+Вкладка «Системы»: спокойные хайсек-системы для абисса вокруг базы. Всё — только локально; в обмен не уходит
+(пакет забега `entry_system` не содержит — `share.rs` не менялся).
+
+- **Карта** — вшита: `crates/abyss-core/data/map.json` (`include_str!`, разбор один раз, `systems::map()`).
+  Генератор `tools/gen_map.py` (построчный разбор YAML SDE: `universe/eve/**/solarsystem.yaml` — id, security,
+  звёздные врата → соседи; `constellation.yaml`/`region.yaml`; имена — `bsd/invNames.yaml`; станции —
+  `bsd/staStations.yaml`). Источник — SDE CCP «Uprising V21.03» из npm `eve-online-sde@126.6.18` (поле `source` и
+  дата `generated` в файле). Формат: `{source, generated, regions{id:name}, constellations{id:name},
+  systems:[[id, name, sec, region_id, constellation_id, flags, [соседи]]]}`, flags: 1 — NPC-станция, 2 — Pochven.
+  Только k-space: без вормхолов/абисса, Jove-регионы без врат отброшены, Pochven помечен (в поиск и таблицу не попадает).
+  Сетевой фолбэк карты не нужен — ни одного запроса за картой.
+- **Security**: `display_sec` — округление до 0.1 (с допуском, 0.45 → 0.5), 0.0 < sec < 0.05 → 0.1; хайсек —
+  отображаемый ≥ 0.5. Цвета — как на карте EVE (`ui/src/systemsModel.ts`).
+- **Расстояние** — BFS по вратам от базы до `radius` (1..15); `highsec_route` — соседи только хайсек (база может быть любой).
+- **Активность** — ESI без авторизации: `GET /universe/system_jumps/` (`ship_jumps`), `GET /universe/system_kills/`
+  (`ship_kills`, `pod_kills`, `npc_kills`) — по всем системам за последний час; отсутствующая в ответе система = 0.
+  Поток `systems-sync` (src-tauri, своё соединение SQLite) раз в минуту вызывает `systems::sync`: вид запрашивается,
+  когда наступил `sys_poll.next_at`; следующий — `max(Expires + 30 с, сейчас + 60 мин)` → в любом окне 60 мин не
+  больше 2 запросов. Тот же `Last-Modified`, что у последнего снимка, не сохраняется. Ошибка — повтор не раньше чем
+  через 15 мин. `Settings.systems.collect = false` — не опрашивается. Тест бюджета — `tests/request_budget.rs`
+  (`request_budget_systems`: 6 часов опроса раз в минуту → 12 запросов, по 2 в час; карта — 0 запросов).
+- **Хранение** (миграция `PRAGMA user_version = 5`): `sys_hours(kind 'jumps'|'kills', hour = Last-Modified UTC,
+  fetched_at, data BLOB)` — LE: jumps `(id u32, jumps u32)…`, kills `(id u32, ship u32, pod u32, npc u32)…`; только
+  хай/лоу (отображаемый sec ≥ 0.1), только ненулевые; хранится 30 дней (чистка при записи). `sys_poll(kind,
+  last_modified, expires, next_at, last_at, error)`.
+- **Агрегаты** (`History`, снимки за 7 дней): «за час» — самый свежий снимок, если ему ≤ 2 ч (иначе `null`);
+  прыжки — среднее в час по снимкам за 24 ч / 7 дней; суда — сумма за 24 ч / 7 дней; капсулы, NPC — за 24 ч.
+  `Coverage` — сколько часов накоплено (UI: «Данные за 3 ч из 24 · за 7 дней — N ч»).
+- **Оценка спокойствия** `calm = clamp(100 − J/2 − 5·K − 2·P, 0, 100)`, округлено; J — прыжки/ч (среднее 24 ч, нет —
+  последний час), K/P — суда/капсулы за 24 ч (сумма по накопленным часам); NPC не штрафуются; нет J → `null`.
+- **Свои забеги** — `runs.json.entry_system` (система входа из логов) → число забегов по имени системы (★N в таблице).
+- **Тихие часы** `system_hours` — за 30 дней по часу UTC начала окна (`Last-Modified − 1 ч`): среднее прыжков,
+  уничтожений (суда + капсулы) и NPC; UI переводит в местное время, зелёным — 3 самых тихих часа.
+- **«Пилоты в космосе / на станциях»** через ESI недоступны — в UI не обещаются; подсказка: ориентир — прыжки.
+
+```ts
+type SystemsQuery = { base: number | null; radius: number /* 5 */; only_highsec: boolean /* true */; min_sec: number | null;
+  only_station: boolean; highsec_route: boolean };
+type SystemsSettings = SystemsQuery & { collect: boolean /* true */ };   // Settings.systems (плоский JSON)
+type SystemHit = { id: number; name: string; sec: number /* отображаемый */; region: string };
+type SystemRow = { id; name; sec; sec_raw; region; constellation; jumps_from_base; station: boolean;
+  jumps_1h; jumps_avg_24h; jumps_avg_7d; ships_1h; ships_24h; ships_7d; pods_1h; pods_24h; npc_1h; npc_24h; // number | null
+  calm: number | null; my_runs: number };
+type SystemsView = { base: SystemHit | null; rows: SystemRow[];
+  coverage: { jumps_24h; jumps_7d; kills_24h; kills_7d; jumps_30d; first_at: string | null; fresh_jumps: boolean; fresh_kills: boolean };
+  poll: { kind: "jumps" | "kills"; last_modified; expires; next_at; last_at; error: string | null }[]; // UTC ISO
+  map_source: string; map_generated: string };
+type SystemHours = { id; name; total: number /* часов истории */;
+  hours: { hour: number /* UTC */; jumps; kills; npc: number | null; samples; kill_samples: number }[] };
+```
+
+UI: база (поиск, стрелки/Enter), радиус, «только хайсек», мин. sec, «только со станцией», «маршрут только через
+хайсек», «собирать активность»; таблица с сортировкой по любой колонке (пустые — в конце); клик — мини-график по
+часам суток. Мок: `?sys=fresh|none`, карта — кусок вокруг Dodixie (`ui/src/mockMap.ts`). e2e — `ui/e2e/systems.spec.ts`.
 
 ## Логи
 

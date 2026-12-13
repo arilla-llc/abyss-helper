@@ -2,7 +2,7 @@
 
 use abyss_core::esi::{Esi, Http, HttpResponse, SCOPES};
 use abyss_core::price::JitaPrices;
-use abyss_core::profit::{current_ship, fittings, sync_character};
+use abyss_core::profit::{current_ship, sync_character};
 use abyss_core::store::Store;
 use abyss_core::{ProfitQuery, RunSummary};
 use chrono::NaiveDateTime;
@@ -84,7 +84,6 @@ impl Http for Fixtures {
             ["characters", _, "killmails", "recent"] => "killmails_recent.json".into(),
             ["characters", _, "ship"] => if self.prefix == "f" { "ship_f.json".into() } else { "ship.json".into() },
             ["dogma", "dynamic", "items", t, i] => format!("dynamic_{t}_{i}.json"),
-            ["characters", _, "fittings"] => "fittings.json".into(),
             ["killmails", id, _hash] => format!("killmail_{id}.json"),
             ["universe", "types", id] => format!("type_{id}.json"),
             ["universe", "groups", id] => format!("group_{id}.json"),
@@ -255,16 +254,11 @@ fn rate_limit_and_server_errors() {
 }
 
 #[test]
-fn ship_and_fittings() {
+fn current_ship_saved_into_run() {
     let http = Fixtures::new("", 1);
     let esi = Esi::new(&http);
     let store = Store::memory().unwrap();
     assert_eq!(current_ship(&esi, &store, CHAR, "ACCESS").unwrap(), (587, "Rifter".to_string()));
-    let fits = fittings(&esi, &store, CHAR, "ACCESS").unwrap();
-    assert_eq!(fits.len(), 1);
-    assert_eq!(fits[0].ship_name, "Rifter");
-    assert_eq!(fits[0].items[0].name, "Abyssal Stasis Webifier");
-    assert_eq!(fits[0].items[1].flag, "Cargo");
 
     // корабль сохраняется в завершённый забег и переживает повторный разбор логов
     store.upsert_run(&run("r9", "2026-12-05T09:30:00", "2026-12-05T09:42:00"), false).unwrap();

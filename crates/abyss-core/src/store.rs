@@ -148,6 +148,8 @@ impl Store {
         s.migrate_loot()?;
         s.migrate_one_burn()?;
         s.migrate_full_copies()?;
+        // 0.5.0 (`user_version=5`): почасовые снимки активности систем (вкладка «Системы»)
+        crate::systems::migrate(&s.db)?;
         Ok(s)
     }
 

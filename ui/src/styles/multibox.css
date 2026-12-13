@@ -55,3 +55,6 @@ html[data-route="thumb"][data-env="browser"] #root { width: 320px; height: 210px
 .mb-hk-row { display: grid; grid-template-columns: 1fr auto; gap: 10px; align-items: center; font-size: 13.5px; margin-bottom: 8px; }
 .mb-errs { margin: 6px 0 0; padding: 0; list-style: none; font-size: 12.5px; color: var(--danger); }
 .mb-combat { font-size: 11.5px; color: var(--text-2); margin-top: 4px; }
+.mt-ord { flex: none; min-width: 14px; height: 14px; padding: 0 3px; box-sizing: border-box; border-radius: 3px; background: rgba(147, 148, 247, .35); color: #fff; font-size: 10.5px; font-weight: 700; display: grid; place-items: center; }
+.mb-ord { display: inline-grid; place-items: center; min-width: 18px; height: 18px; margin-right: 7px; border-radius: 5px; background: var(--accent-soft); color: var(--accent); font-size: 11.5px; font-weight: 700; vertical-align: 1px; }
+.mb-order-note { font-size: 12.5px !important; color: var(--text-2); margin: 0 0 6px !important; }

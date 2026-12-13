@@ -31,7 +31,6 @@
 //! invoke<{ builtin_client_id: boolean; default_contact: string }>("esi_app_info") // встроенный Client ID
 //! invoke<void>("esi_logout", { charId })
 //! invoke<EsiCharacter[]>("esi_sync_now")                  // не чаще, чем позволяет кэш ESI
-//! invoke<Fitting[]>("esi_fittings", { charId })            // нет права на фиты — []
 //! invoke<boolean>("set_group_split", { groupId, mode: "split" | "own" | null, remember: true }) // лут группы своих окон
 //! invoke<boolean>("set_run_share", { runId, size: 3 | null }) // сколько человек делили лут (доля 1/N)
 //! invoke<{ id, name } | null>("pick_sound_file")          // свой звук: диалог (WAV/MP3/OGG ≤ 2 МБ) → копия в app_data/sounds; null = отмена
@@ -64,6 +63,10 @@
 //! invoke<void>("mb_thumb_click")                           // клик — активировать её окно EVE
 //! invoke<void>("mb_thumb_drag")                            // перетаскивание (если не закреплено)
 //! invoke<void>("mb_thumb_resize")                          // размер за угол (если не закреплено)
+//! // «Системы» (0.5.0): карта вшита (SDE), активность — публичный ESI, 2 запроса в час; всё только локально
+//! invoke<SystemHit[]>("systems_search", { query: "Jit" })  // автодополнение базы
+//! invoke<SystemsView>("systems_view", { query: { base, radius, only_highsec, min_sec, only_station, highsec_route } })
+//! invoke<SystemHours | null>("system_hours", { systemId })  // тихие часы: по часам суток UTC за 30 дней
 //! ```
 //!
 //! # События (`listen` из `@tauri-apps/api/event`)
@@ -73,7 +76,8 @@
 //! - `esi_status` — `EsiCharacter[]`, после каждой фоновой синхронизации ESI;
 //! - `cargo_copy` — `CargoOutcome`, после копии трюма (Ctrl+C в инвентаре EVE): трюм запомнен / лут забега;
 //! - `share_changed` — без данных: очередь обмена изменилась (отправлено, ошибка, нужно переподключить);
-//! - `mb_state` — `MbState` мультибокса, когда изменилось (окна EVE, активное, бой для подписей).
+//! - `mb_state` — `MbState` мультибокса, когда изменилось (окна EVE, активное, бой для подписей);
+//! - `systems_changed` — без данных: сохранён новый почасовой снимок активности систем.
 
 mod clipboard;
 mod esi;
@@ -89,7 +93,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use abyss_core::{
-    CurrentFilament, Engine, EsiCharacter, Fit, Fitting, ProfitReport, RunSummary, Settings,
+    CurrentFilament, Engine, EsiCharacter, Fit, ProfitReport, RunSummary, Settings,
     Snapshot, Stats,
 };
 use esi::EsiService;
@@ -504,15 +508,6 @@ async fn esi_sync_now(esi: State<'_, Arc<EsiService>>) -> Result<Vec<EsiCharacte
     blocking(move || Ok(esi.sync_now())).await
 }
 
-#[tauri::command]
-async fn esi_fittings(
-    esi: State<'_, Arc<EsiService>>,
-    char_id: u64,
-) -> Result<Vec<Fitting>, String> {
-    let esi = esi.inner().clone();
-    blocking(move || esi.fittings(char_id)).await
-}
-
 /// Фит по хэшу (таблица `fits`).
 #[tauri::command]
 fn get_fit(state: State<'_, AppState>, fit_hash: String) -> Option<Fit> {
@@ -790,6 +785,72 @@ fn spawn_share(app: AppHandle, db_path: PathBuf) {
             }
         })
         .expect("не удалось запустить поток обмена");
+}
+
+// ---------------------------------------------------------------- «Системы»
+
+/// Автодополнение базы по имени (вшитая карта, без сети).
+#[tauri::command]
+fn systems_search(query: String) -> Vec<abyss_core::systems::SystemHit> {
+    abyss_core::systems::map().search(&query, 12)
+}
+
+/// Таблица систем вокруг базы с активностью из накопленной истории.
+#[tauri::command]
+fn systems_view(state: State<'_, AppState>, query: abyss_core::systems::SystemsQuery) -> abyss_core::systems::SystemsView {
+    let now = chrono::Utc::now().naive_utc();
+    abyss_core::systems::view(lock(&state.engine).store(), &query, now)
+}
+
+/// «Тихие часы» системы: прыжки и убийства по часам суток (UTC) за 30 дней.
+#[tauri::command]
+fn system_hours(state: State<'_, AppState>, system_id: u32) -> Option<abyss_core::systems::SystemHours> {
+    let now = chrono::Utc::now().naive_utc();
+    abyss_core::systems::system_hours(lock(&state.engine).store(), system_id, now)
+}
+
+/// Фоновый сбор активности систем (поток `systems-sync`, своё соединение SQLite): раз в минуту проверяет срок,
+/// запросы — только когда истёк кэш ESI (2 запроса в час), без авторизации. Выключается в «Системах».
+fn spawn_systems(app: AppHandle, db_path: PathBuf) {
+    std::thread::Builder::new()
+        .name("systems-sync".into())
+        .spawn(move || {
+            let mut store: Option<abyss_core::store::Store> = None;
+            let mut http: Option<(Option<String>, esi::http::ReqwestHttp)> = None;
+            loop {
+                let (collect, contact) = {
+                    let st = app.state::<AppState>();
+                    let s = lock(&st.settings);
+                    (s.systems.collect, s.esi_contact.clone())
+                };
+                if collect {
+                    if store.is_none() {
+                        store = abyss_core::store::Store::open(&db_path).map_err(|e| eprintln!("системы: база: {e}")).ok();
+                    }
+                    if http.as_ref().is_none_or(|(c, _)| *c != contact) {
+                        http = esi::http::ReqwestHttp::new(&esi::http::user_agent(contact.as_deref())).ok().map(|h| (contact.clone(), h));
+                    }
+                    if let (Some(st), Some((_, h))) = (store.as_ref(), http.as_ref()) {
+                        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            abyss_core::systems::sync(&abyss_core::esi::Esi::new(h), st, chrono::Utc::now().naive_utc())
+                        }));
+                        match r {
+                            Ok(r) => {
+                                for (k, e) in &r.errors {
+                                    eprintln!("системы: {k}: {e}");
+                                }
+                                if !r.saved.is_empty() {
+                                    app.emit("systems_changed", ()).ok();
+                                }
+                            }
+                            Err(_) => eprintln!("системы: panic"),
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_secs(60));
+            }
+        })
+        .expect("не удалось запустить поток систем");
 }
 
 // ---------------------------------------------------------------- «Поддержать ISK»
@@ -1362,6 +1423,7 @@ pub fn run() {
             });
             spawn_clipboard(handle.clone());
             spawn_share(handle.clone(), db_path.clone());
+            spawn_systems(handle.clone(), db_path.clone());
             spawn_poller(handle);
             Ok(())
         })
@@ -1406,7 +1468,6 @@ pub fn run() {
             esi_characters,
             esi_logout,
             esi_sync_now,
-            esi_fittings,
             get_fit,
             get_current_fit,
             set_current_filament,
@@ -1437,6 +1498,9 @@ pub fn run() {
             multibox::mb_thumb_click,
             multibox::mb_thumb_drag,
             multibox::mb_thumb_resize,
+            systems_search,
+            systems_view,
+            system_hours,
         ])
         .run(tauri::generate_context!())
         .expect("ошибка запуска Abyss Helper");

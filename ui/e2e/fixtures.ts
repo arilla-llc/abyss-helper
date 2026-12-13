@@ -20,7 +20,7 @@ export async function openOverlay(page: Page, q = '') {
 }
 
 /** Главное окно на вкладке. */
-export async function openMain(page: Page, tab: 'now' | 'runs' | 'stats' | 'multibox' | 'settings' = 'now', q = '') {
+export async function openMain(page: Page, tab: 'now' | 'runs' | 'stats' | 'systems' | 'multibox' | 'settings' = 'now', q = '') {
   await page.goto(`${q ? '?' + q : ''}#/main/${tab}`);
   await expect(page.locator('.app .content h1')).toBeVisible();
 }

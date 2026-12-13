@@ -3,7 +3,7 @@ import type { Settings, Snapshot, SoundAlert, SoundSettings, Theme } from '../ty
 import { deleteSound, getSettings, isTauri, patchSettings, pickSoundFile, saveSettings, setLogsDir } from '../api';
 import { IconCheck, IconFolder, IconGlobe, IconLayers, IconMonitor, IconMoon, IconOverlay, IconPlay, IconSun, IconVolume, IconX } from '../icons';
 import { PageHead } from './MainWindow';
-import { EsiSection, FittingsSection } from './EsiSettings';
+import { EsiSection } from './EsiSettings';
 import { ShareSection } from './ShareSettings';
 import { DonateRow } from './Donate';
 import { AccountingControls } from './Accounting';
@@ -135,7 +135,6 @@ export default function SettingsTab({ snap }: { snap: Snapshot | null }) {
       <ShareSection settings={s} onSaved={setS} flash={flash} />
 
       <EsiSection settings={s} now={snap?.now} onSaved={setS} flash={flash} />
-      <FittingsSection />
 
       <DonateRow />
 

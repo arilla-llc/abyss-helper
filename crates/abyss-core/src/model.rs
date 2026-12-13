@@ -787,6 +787,24 @@ pub struct Settings {
     /// Мультибокс: миниатюры окон EVE и переключение между ними (только Windows). Место и размер миниатюр —
     /// не здесь, а в `multibox_layout.json` (их пишет оболочка).
     pub multibox: MultiboxSettings,
+    /// «Системы» (0.5.0): база, радиус и фильтры вкладки, сбор активности систем из ESI. Только локально.
+    pub systems: SystemsSettings,
+}
+
+/// Вкладка «Системы»: фильтры (они же — запрос `systems_view`) и сбор статистики.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct SystemsSettings {
+    /// Собирать почасовую активность систем (публичный ESI, 2 запроса в час). По умолчанию да.
+    pub collect: bool,
+    #[serde(flatten)]
+    pub query: crate::systems::SystemsQuery,
+}
+
+impl Default for SystemsSettings {
+    fn default() -> Self {
+        Self { collect: true, query: Default::default() }
+    }
 }
 
 /// Мультибокс (аналог EVE-O Preview). Программа НИКОГДА не отправляет в клиенты EVE ввод (клавиши, клики,
@@ -1103,6 +1121,7 @@ impl Default for Settings {
             start_minimized: false,
             first_run: false,
             multibox: MultiboxSettings::default(),
+            systems: SystemsSettings::default(),
         }
     }
 }
@@ -1369,26 +1388,6 @@ pub struct EsiCharacter {
     /// HTTP-запросов за последнюю синхронизацию (ESI и цены). `None` — синхронизации ещё не было.
     #[serde(default)]
     pub last_requests: Option<u32>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct FitItem {
-    pub type_id: i32,
-    pub name: String,
-    /// `HiSlot0`, `MedSlot1`, `LoSlot2`, `RigSlot0`, `SubSystemSlot0`, `DroneBay`, `Cargo`, …
-    pub flag: String,
-    pub quantity: i64,
-}
-
-/// Сохранённый фит (команда `esi_fittings`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Fitting {
-    pub fitting_id: u64,
-    pub name: String,
-    pub description: String,
-    pub ship_type_id: i32,
-    pub ship_name: String,
-    pub items: Vec<FitItem>,
 }
 
 // ---------------------------------------------------------------- текущий фит (ESI, ассеты)

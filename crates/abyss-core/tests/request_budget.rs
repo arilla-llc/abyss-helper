@@ -113,7 +113,6 @@ impl Http for Big {
             ["characters", _, "killmails", "recent"] => "[]".into(),
             ["characters", _, "ship"] => format!(r#"{{"ship_item_id": {SHIP}, "ship_name": "Big", "ship_type_id": 587}}"#),
             ["characters", _, "fleet"] => return Ok(HttpResponse { status: 404, body: r#"{"error":"not in fleet"}"#.into(), ..Default::default() }),
-            ["characters", _, "fittings"] => "[]".into(),
             ["dogma", "dynamic", "items", _, _] => {
                 r#"{"created_by": 1, "mutator_type_id": 47408, "source_type_id": 527, "dogma_attributes": [{"attribute_id": 20, "value": -60.0}], "dogma_effects": []}"#.into()
             }
@@ -232,4 +231,90 @@ fn budget(abyssal: i32) {
     assert!(run2 <= 3, "повторный забег: {run2}");
     assert!(fitv <= 2, "экран фита: {fitv}");
     assert!(first <= 180, "первая синхронизация: {first}");
+}
+
+// ---------------------------------------------------------------- «Системы» (0.5.0)
+
+/// Публичный ESI систем: кэш обновляется в :05 каждого часа (`Expires` — следующий :05), `Last-Modified` — :05
+/// текущего часа. `stale_once` — CDN один раз отдаёт прошлый ответ (тот же `Last-Modified`).
+struct SysEsi {
+    now: Mutex<NaiveDateTime>,
+    log: Mutex<Vec<String>>,
+    stale_once: Mutex<bool>,
+}
+
+impl Http for SysEsi {
+    fn get(&self, url: &str, bearer: Option<&str>) -> Result<HttpResponse, String> {
+        assert!(bearer.is_none(), "системы — без авторизации");
+        self.log.lock().unwrap().push(url.to_string());
+        let now = *self.now.lock().unwrap();
+        let mut lm = now.date().and_hms_opt(chrono::Timelike::hour(&now), 5, 0).unwrap();
+        if lm > now {
+            lm -= chrono::Duration::hours(1);
+        }
+        let mut stale = self.stale_once.lock().unwrap();
+        if *stale && chrono::Timelike::hour(&now) == 2 {
+            *stale = false;
+            lm -= chrono::Duration::hours(1);
+        }
+        let exp = lm + chrono::Duration::hours(1);
+        let fmt = |t: NaiveDateTime| t.format("%a, %d %b %Y %H:%M:%S GMT").to_string();
+        let body = if url.contains("/universe/system_jumps/") {
+            r#"[{"ship_jumps":1500,"system_id":30000142},{"ship_jumps":12,"system_id":30000144}]"#
+        } else if url.contains("/universe/system_kills/") {
+            r#"[{"npc_kills":3,"pod_kills":1,"ship_kills":1,"system_id":30000144}]"#
+        } else {
+            panic!("лишний запрос: {url}");
+        };
+        let mut headers = HashMap::new();
+        headers.insert("last-modified".into(), fmt(lm));
+        headers.insert("expires".into(), fmt(exp));
+        Ok(HttpResponse { status: 200, body: body.into(), headers })
+    }
+}
+
+/// Опрос систем раз в минуту в течение 6 часов: 2 запроса в час (прыжки + убийства), повтор того же
+/// `Last-Modified` не сохраняется; вшитая карта — ни одного запроса.
+#[test]
+fn request_budget_systems() {
+    use abyss_core::systems;
+    let store = Store::memory().unwrap();
+    let http = SysEsi { now: Mutex::new(t("2026-12-05T00:20:00")), log: Mutex::new(vec![]), stale_once: Mutex::new(true) };
+    let esi = Esi::new(&http);
+
+    // карта вшита: поиск базы, BFS и таблица — без сети
+    let jita = systems::map().by_name("Jita").unwrap().id;
+    assert!(!systems::map().search("Jit", 10).is_empty());
+    assert!(systems::map().bfs(jita, 5, true).len() > 20);
+    assert_eq!(esi.requests(), 0, "карта не запрашивается");
+
+    let start = t("2026-12-05T00:20:00");
+    let mut per_hour: BTreeMap<u32, usize> = BTreeMap::new();
+    let mut saved = 0;
+    let mut unchanged = 0;
+    for m in 0..(6 * 60) {
+        let now = start + chrono::Duration::minutes(m);
+        *http.now.lock().unwrap() = now;
+        let before = esi.requests();
+        let r = systems::sync(&esi, &store, now);
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        assert_eq!(r.requests as usize, esi.requests() - before);
+        saved += r.saved.len();
+        unchanged += r.unchanged.len();
+        *per_hour.entry((m / 60) as u32).or_default() += r.requests as usize;
+    }
+    println!("\n== системы: запросов по часам {per_hour:?}, сохранено {saved}, без изменений {unchanged}");
+    assert!(per_hour.values().all(|&n| n <= 2), "не больше 2 запросов в час: {per_hour:?}");
+    assert_eq!(esi.requests(), 12, "6 часов × 2");
+    assert_eq!(unchanged, 1, "CDN отдал прошлый ответ — не сохранён второй раз");
+    assert_eq!(saved, 11);
+    let n: usize = per_hour.values().sum();
+    assert_eq!(n, 12);
+    let hrs = systems::system_hours(&store, systems::map().by_name("Perimeter").unwrap().id, start + chrono::Duration::hours(6)).unwrap();
+    assert_eq!(hrs.total as usize, 5, "один снимок прыжков на час, повтор не задвоен");
+    // скользящее окно 60 мин: не больше 2 запросов
+    let poll = |k: &str| store.sys_poll(k);
+    assert!(poll("jumps").next_at.is_some() && poll("kills").error.is_none());
+    let log = http.log.lock().unwrap();
+    assert!(log.iter().all(|u| u.contains("datasource=tranquility")));
 }

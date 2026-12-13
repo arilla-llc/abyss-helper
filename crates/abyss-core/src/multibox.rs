@@ -93,6 +93,9 @@ pub struct EveWindow {
     /// Бой персонажа «сейчас» (по логам) — подписи миниатюры; `None` — только имя.
     #[serde(default)]
     pub combat: Option<CharCombat>,
+    /// Номер в порядке круга (1, 2, 3…) — показывается на миниатюре; `None` — экран входа.
+    #[serde(default)]
+    pub order: Option<u32>,
 }
 
 /// Окна → окна EVE с персонажами. Порядок — как пришли; не EVE — отбрасываются.
@@ -115,6 +118,7 @@ pub fn link_windows(raw: &[RawWindow], chars: &[(u64, String)], active: Option<u
                 active: active == Some(w.id),
                 thumb: None,
                 combat: None,
+                order: None,
             })
         })
         .collect()
@@ -381,6 +385,76 @@ pub fn default_rect(i: usize, w: i32, h: i32, mon: Rect) -> Rect {
     Rect { x: left + col as i32 * (w + gap), y: mon.y + gap + row as i32 * (h + gap), w, h }
 }
 
+/// Системные окна, которые на мгновение становятся активными и не означают «пользователь ушёл из EVE»: панель
+/// задач и трей, всплывающие меню (`#32768`), переключатель Alt+Tab / «Представление задач», «Пуск»/поиск,
+/// всплывающие подсказки. Пока активно такое окно, видимость миниатюр не меняется (не мигают) и «поверх» не
+/// переустанавливается (не перекрывать меню трея и Alt+Tab); после — переустанавливается.
+pub const SHELL_TRANSIENT_CLASSES: &[&str] = &[
+    "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "NotifyIconOverflowWindow", "TopLevelWindowForOverflowXamlIsland",
+    "#32768", "MultitaskingViewFrame", "XamlExplorerHostIslandWindow", "TaskSwitcherWnd", "TaskSwitcherOverlayWnd",
+    "ForegroundStaging", "Windows.UI.Core.CoreWindow", "Xaml_WindowedPopupClass", "tooltips_class32", "SysShadow",
+    "TaskListThumbnailWnd", "TaskListOverlayWnd",
+];
+
+pub fn is_shell_transient(class: &str) -> bool {
+    SHELL_TRANSIENT_CLASSES.contains(&class)
+}
+
+/// Что на переднем плане: `eve` / `ours` (окно Abyss Helper) / `shell` (трей, меню, Alt+Tab; нет окна — тоже) /
+/// `other`.
+pub fn foreground_kind(fg: u64, is_eve: bool, is_own: bool, class: &str) -> &'static str {
+    if fg == 0 || is_shell_transient(class) {
+        "shell"
+    } else if is_eve {
+        "eve"
+    } else if is_own {
+        "ours"
+    } else {
+        "other"
+    }
+}
+
+/// Видима ли миниатюра. `fg` — последнее «настоящее» переднее окно (`eve`/`ours`/`other`; пока активно системное —
+/// прежнее). Главное окно Abyss Helper (открыто, свёрнуто, спрятано в трей) на это не влияет само по себе.
+pub fn thumb_visible(hide_inactive: bool, hide_active: bool, fg: &str, active: bool) -> bool {
+    !(hide_inactive && fg == "other") && !(hide_active && active)
+}
+
+/// Места миниатюр в порядке круга: сохранённое место персонажа (двигали вручную) или авто-раскладка — ряд по
+/// порядку (`default_rect(i)`). Опции (поверх, закрепить, подписи, прозрачность…) сюда не входят — от них место и
+/// размер не зависят. `names[i]` — персонаж i-й миниатюры (`None` — экран входа, его место не сохраняется).
+pub fn arrange(names: &[Option<String>], saved: &HashMap<String, Rect>, w: i32, h: i32, mon: Rect) -> Vec<Rect> {
+    names
+        .iter()
+        .enumerate()
+        .map(|(i, n)| n.as_ref().and_then(|n| saved.get(&n.trim().to_lowercase()).copied()).unwrap_or_else(|| default_rect(i, w, h, mon)))
+        .collect()
+}
+
+/// Порядок миниатюр сменился (те же окна, другой порядок): места переходят к новому порядку — i-я по новому
+/// порядку встаёт на место, где стояла i-я по старому (при обмене двух окон их миниатюры меняются местами).
+/// Место по старому порядку — сохранённое или авто (`default_rect`). `None` — ни одна миниатюра не двигалась
+/// вручную (авто-раскладка и так идёт по порядку) или набор окон другой.
+pub fn reorder_layout(old: &[String], new: &[String], saved: &HashMap<String, Rect>, w: i32, h: i32, mon: Rect) -> Option<HashMap<String, Rect>> {
+    let key = |n: &String| n.trim().to_lowercase();
+    let mut a: Vec<String> = old.iter().map(key).collect();
+    let mut b: Vec<String> = new.iter().map(key).collect();
+    if old.iter().map(key).collect::<Vec<_>>() == b {
+        return None;
+    }
+    a.sort();
+    b.sort();
+    if a != b || !old.iter().any(|n| saved.contains_key(&key(n))) {
+        return None;
+    }
+    let old_rects = arrange(&old.iter().cloned().map(Some).collect::<Vec<_>>(), saved, w, h, mon);
+    let mut out = saved.clone();
+    for (i, n) in new.iter().enumerate() {
+        out.insert(key(n), old_rects[i]);
+    }
+    Some(out)
+}
+
 /// Нормализовать строку горячей клавиши («Ctrl + Shift + F1» → «ctrl+shift+F1»): модификаторы в порядке
 /// ctrl, alt, shift, super; клавиша — как `KeyboardEvent.code` («KeyA», «Digit1», «F1», «Numpad1»).
 /// `None` — пусто или неразборчиво.
@@ -586,6 +660,74 @@ mod tests {
         assert_eq!(default_rect(0, 320, 200, m), Rect { x: 420, y: 8, w: 320, h: 200 });
         assert_eq!(default_rect(1, 320, 200, m).x, 420 + 328);
         assert_eq!(default_rect(4, 320, 200, m).y, 8 + 208, "пятая — во втором ряду");
+    }
+
+    #[test]
+    fn arrange_and_reorder() {
+        let m = Rect { x: 0, y: 0, w: 1920, h: 1080 };
+        let n = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<String>>();
+        let some = |v: &[&str]| v.iter().map(|x| Some(x.to_string())).collect::<Vec<Option<String>>>();
+        let empty = HashMap::new();
+        // авто-раскладка: ряд в порядке круга; смена порядка — просто другой ряд (запоминать нечего)
+        let r = arrange(&some(&["A", "B", "C"]), &empty, 320, 210, m);
+        assert_eq!(r, (0..3).map(|i| default_rect(i, 320, 210, m)).collect::<Vec<_>>());
+        assert_eq!(arrange(&some(&["B", "A", "C"]), &empty, 320, 210, m)[0], r[0], "B встала первой");
+        assert_eq!(reorder_layout(&n(&["A", "B", "C"]), &n(&["B", "A", "C"]), &empty, 320, 210, m), None);
+        // A и B двигали вручную, C — на авто-месте; обмен A↔B — их места меняются, C — на месте
+        let ra = Rect { x: 100, y: 700, w: 400, h: 240 };
+        let rb = Rect { x: 600, y: 700, w: 300, h: 180 };
+        let saved: HashMap<String, Rect> = [("a".to_string(), ra), ("b".to_string(), rb)].into();
+        let out = reorder_layout(&n(&["A", "B", "C"]), &n(&["B", "A", "C"]), &saved, 320, 210, m).unwrap();
+        assert_eq!((out["b"], out["a"], out["c"]), (ra, rb, default_rect(2, 320, 210, m)));
+        assert_eq!(arrange(&some(&["B", "A", "C"]), &out, 320, 210, m), vec![ra, rb, default_rect(2, 320, 210, m)]);
+        // C ↔ A: C встаёт на место A, A — на авто-место C
+        let out = reorder_layout(&n(&["A", "B", "C"]), &n(&["C", "B", "A"]), &saved, 320, 210, m).unwrap();
+        assert_eq!((out["c"], out["b"], out["a"]), (ra, rb, default_rect(2, 320, 210, m)));
+        // другой набор окон — не трогаем; тот же порядок — не трогаем
+        assert_eq!(reorder_layout(&n(&["A", "B"]), &n(&["B", "A", "C"]), &saved, 320, 210, m), None);
+        assert_eq!(reorder_layout(&n(&["A", "B"]), &n(&["a", "B"]), &saved, 320, 210, m), None);
+        // экран входа — по номеру, без сохранения
+        assert_eq!(arrange(&[None, Some("A".into())], &saved, 320, 210, m), vec![default_rect(0, 320, 210, m), ra]);
+    }
+
+    /// Регресс 0.4.0 («миниатюры улетают при смене опций»): место и размер зависят только от порядка и
+    /// сохранённых мест — переключение любой опции их не меняет.
+    #[test]
+    fn options_do_not_move_thumbs() {
+        use crate::MultiboxSettings;
+        let m = Rect { x: -1920, y: 0, w: 1920, h: 1040 };
+        let saved: HashMap<String, Rect> = [("a".to_string(), Rect { x: -1500, y: 600, w: 480, h: 300 })].into();
+        let names = vec![Some("A".to_string()), Some("B".to_string()), None];
+        let base = MultiboxSettings { enabled: true, ..Default::default() };
+        let geo = |s: &MultiboxSettings| arrange(&names, &saved, s.width as i32, s.height as i32, m);
+        let before = geo(&base);
+        let variants: Vec<MultiboxSettings> = vec![
+            MultiboxSettings { always_on_top: !base.always_on_top, ..base.clone() },
+            MultiboxSettings { locked: !base.locked, ..base.clone() },
+            MultiboxSettings { labels: !base.labels, ..base.clone() },
+            MultiboxSettings { opacity: 0.3, ..base.clone() },
+            MultiboxSettings { keep_ratio: !base.keep_ratio, ..base.clone() },
+            MultiboxSettings { hide_active: !base.hide_active, ..base.clone() },
+            MultiboxSettings { hide_inactive: !base.hide_inactive, ..base.clone() },
+        ];
+        for v in &variants {
+            assert_eq!(geo(v), before, "{v:?}");
+        }
+    }
+
+    /// Трей, меню трея, Alt+Tab, панель задач — не «чужое окно»: миниатюры не прячутся и не мигают.
+    #[test]
+    fn shell_windows_are_transient() {
+        for c in ["Shell_TrayWnd", "NotifyIconOverflowWindow", "#32768", "MultitaskingViewFrame", "XamlExplorerHostIslandWindow", "TaskSwitcherWnd"] {
+            assert_eq!(foreground_kind(5, false, false, c), "shell", "{c}");
+        }
+        assert_eq!(foreground_kind(0, false, false, ""), "shell", "нет переднего окна (переход)");
+        assert_eq!(foreground_kind(5, true, false, "trinityWindow"), "eve");
+        assert_eq!(foreground_kind(5, false, true, "Tauri Window"), "ours");
+        assert_eq!(foreground_kind(5, false, false, "Chrome_WidgetWin_1"), "other");
+        assert!(thumb_visible(true, false, "eve", false) && thumb_visible(true, false, "ours", false));
+        assert!(!thumb_visible(true, false, "other", false) && thumb_visible(false, false, "other", false));
+        assert!(!thumb_visible(false, true, "eve", true));
     }
 
     #[test]

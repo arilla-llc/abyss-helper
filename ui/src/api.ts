@@ -2,7 +2,7 @@
 // Аргументы команд отправляются и в camelCase (по умолчанию Tauri 2), и в snake_case —
 // лишние ключи Tauri игнорирует, так что подойдут обе сигнатуры на стороне Rust.
 
-import type { CargoOutcome, CurrentFilament, CustomSound, EsiAppInfo, EsiCharacter, Fit, Fitting, MbState, ProfitMode, ProfitReport, RunSummary, Settings, ShareAnswer, ShareInfo, SharingSettings, ShareStatus, Snapshot, Stats } from './types';
+import type { SystemHit, SystemHours, SystemsQuery, SystemsView, CargoOutcome, CurrentFilament, CustomSound, EsiAppInfo, EsiCharacter, Fit, MbState, ProfitMode, ProfitReport, RunSummary, Settings, ShareAnswer, ShareInfo, SharingSettings, ShareStatus, Snapshot, Stats } from './types';
 import { MockBackend, mockMode } from './mock';
 
 export const isTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
@@ -245,11 +245,6 @@ export async function esiSyncNow(): Promise<EsiCharacter[]> {
   return call('esi_sync_now');
 }
 
-export async function esiFittings(charId: number): Promise<Fitting[]> {
-  if (!isTauri) return getMock().fittings(charId);
-  return call('esi_fittings', { charId, char_id: charId });
-}
-
 /** Фит по хэшу (у забега — `fit_hash`). */
 export async function getFit(fitHash: string): Promise<Fit | null> {
   if (!isTauri) return getMock().fit(fitHash);
@@ -460,4 +455,34 @@ export async function mbThumbDrag(): Promise<void> {
 export async function mbThumbResize(): Promise<void> {
   if (!isTauri) { getMock().mbDrags++; return; }
   await call('mb_thumb_resize');
+}
+
+// ── «Системы» (0.5.0): всё локально; карта вшита, активность — публичный ESI (2 запроса в час, из Rust) ──
+
+/** Автодополнение базы по имени. */
+export async function systemsSearch(query: string): Promise<SystemHit[]> {
+  return isTauri ? call('systems_search', { query }) : getMock().systemsSearch(query);
+}
+
+/** Таблица систем вокруг базы. */
+export async function systemsView(query: SystemsQuery): Promise<SystemsView> {
+  return isTauri ? call('systems_view', { query }) : getMock().systemsView(query);
+}
+
+/** «Тихие часы» системы — по часам суток (UTC). */
+export async function systemHours(systemId: number): Promise<SystemHours | null> {
+  return isTauri ? call('system_hours', { systemId, system_id: systemId }) : getMock().systemHours(systemId);
+}
+
+/** Событие `systems_changed` — сохранён новый почасовой снимок. В браузере — ничего. */
+export function subscribeSystems(cb: () => void): () => void {
+  if (!isTauri) return () => {};
+  let unlisten: (() => void) | null = null;
+  let cancelled = false;
+  import('@tauri-apps/api/event').then(({ listen }) =>
+    listen('systems_changed', () => cb()).then((u) => {
+      if (cancelled) u(); else unlisten = u;
+    }),
+  );
+  return () => { cancelled = true; unlisten?.(); };
 }

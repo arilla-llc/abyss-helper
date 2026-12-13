@@ -1,24 +1,12 @@
-// Настройки: блок «EVE API (ESI)» и «Фиты».
-import { Fragment, useEffect, useMemo, useState } from 'react';
-import type { EsiAppInfo, EsiCharacter, Fitting, HistoryInfo, Settings } from '../types';
-import { esiAppInfo, esiCharacters, esiFittings, esiLogin, esiLogout, esiSyncNow, patchSettings, subscribeEsi } from '../api';
+// Настройки: блок «EVE API (ESI)».
+import { useEffect, useState } from 'react';
+import type { EsiAppInfo, EsiCharacter, HistoryInfo, Settings } from '../types';
+import { esiAppInfo, esiCharacters, esiLogin, esiLogout, esiSyncNow, patchSettings, subscribeEsi } from '../api';
 import { fmtAgo, fmtTime } from '../format';
 import { rich, t } from '../i18n';
 import { esiError } from '../rust';
-import { IconChevron, IconLayers, IconWallet } from '../icons';
-import { Segmented } from './MainWindow';
-
-const SCOPES: Record<string, string> = {
-  'esi-assets.read_assets.v1': 'assets',
-  'esi-wallet.read_character_wallet.v1': 'wallet',
-  'esi-location.read_location.v1': 'location',
-  'esi-killmails.read_killmails.v1': 'killmails',
-  'esi-location.read_ship_type.v1': 'ship',
-  'esi-fittings.read_fittings.v1': 'fittings',
-  'esi-ui.open_window.v1': 'ui', // опциональное — только по «Поддержать ISK → Открыть в игре»
-};
-const scopeLabel = (s: string) => t(`esi.scope.${SCOPES[s]}`);
-const SCOPE_FITTINGS = 'esi-fittings.read_fittings.v1';
+import { IconChevron, IconWallet } from '../icons';
+import { ALL_SCOPES, EsiScopesInfo, REQUIRED_SCOPES, scopeLabel } from './EsiScopes';
 
 const nowIso = (now: string | undefined) => now ?? new Date().toISOString().slice(0, 19);
 
@@ -100,6 +88,7 @@ export function EsiSection({ settings, now, onSaved, flash }: {
         <p>
           {t('esi.desc')}
         </p>
+        {chars.length === 0 && <EsiScopesInfo brief />}
 
         {builtin && (
           <div className="field-row">
@@ -128,7 +117,7 @@ export function EsiSection({ settings, now, onSaved, flash }: {
                 <li>Callback URL: <code>http://localhost:8765/callback</code></li>
                 <li>
                   {t('esi.step4')}
-                  <span className="scope-chips">{Object.keys(SCOPES).map((s) => <code key={s}>{s}</code>)}</span>
+                  <span className="scope-chips">{ALL_SCOPES.map(([s]) => <code key={s}>{s}</code>)}</span>
                 </li>
                 <li>{rich('esi.step5')}</li>
               </ol>
@@ -158,7 +147,7 @@ export function EsiSection({ settings, now, onSaved, flash }: {
         {chars.length > 0 && (
           <div className="esi-chars">
             {chars.map((c) => {
-              const missing = Object.keys(SCOPES).filter((s) => s !== 'esi-ui.open_window.v1' && !c.scopes.includes(s)).map(scopeLabel);
+              const missing = REQUIRED_SCOPES.map(([s]) => s).filter((s) => !c.scopes.includes(s)).map(scopeLabel);
               const err = c.error ? esiError(c.error) : null;
               return (
                 <div className="esi-char" key={c.char_id}>
@@ -180,6 +169,7 @@ export function EsiSection({ settings, now, onSaved, flash }: {
             })}
           </div>
         )}
+        {chars.length > 0 && <EsiScopesInfo />}
       </div>
     </section>
   );
@@ -191,80 +181,3 @@ function historyLine(h: HistoryInfo) {
     + (h.events ? t('esi.hist_events', { n: h.events }) : '');
 }
 
-const SLOT_ORDER: [string, string][] = [
-  ['HiSlot', 'fit.high'], ['MedSlot', 'fit.med'], ['LoSlot', 'fit.low'], ['RigSlot', 'fit.rig'],
-  ['SubSystemSlot', 'fit.sub'], ['ServiceSlot', 'fit.service'], ['DroneBay', 'fit.drones'], ['FighterBay', 'fit.fighters'], ['Cargo', 'fit.cargo_bay'],
-];
-
-function groupFit(f: Fitting) {
-  const groups = new Map<string, Map<string, number>>();
-  for (const it of f.items) {
-    const slot = SLOT_ORDER.find(([p]) => it.flag.startsWith(p))?.[1] ?? 'fit.other';
-    const g = groups.get(slot) ?? new Map<string, number>();
-    g.set(it.name, (g.get(it.name) ?? 0) + it.quantity);
-    groups.set(slot, g);
-  }
-  return [...SLOT_ORDER.map(([, l]) => l), 'fit.other'].filter((l) => groups.has(l)).map((l) => [t(l), [...groups.get(l)!.entries()]] as const);
-}
-
-/** Сохранённые фиты (только чтение). Показывается, если у кого-то есть право на фиты. */
-export function FittingsSection() {
-  const [chars, setChars] = useState<EsiCharacter[]>([]);
-  const [who, setWho] = useState(0);
-  const [fits, setFits] = useState<Fitting[] | null>(null);
-  const [open, setOpen] = useState<number | null>(null);
-  const [err, setErr] = useState<string | null>(null);
-
-  useEffect(() => {
-    const apply = (l: EsiCharacter[]) => setChars(l.filter((c) => c.scopes.includes(SCOPE_FITTINGS)));
-    esiCharacters().then(apply).catch(() => {});
-    return subscribeEsi(apply);
-  }, []);
-  const cur = useMemo(() => chars.find((c) => c.char_id === who) ?? chars[0], [chars, who]);
-  useEffect(() => {
-    if (!cur) return;
-    setFits(null);
-    setErr(null);
-    esiFittings(cur.char_id).then(setFits).catch((e) => { setErr(String(e)); setFits([]); });
-  }, [cur?.char_id]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  if (!cur) return null;
-  return (
-    <section className="card setting">
-      <div className="set-ico"><IconLayers size={18} /></div>
-      <div className="set-body">
-        <h3>{t('esi.fits')}</h3>
-        <p>{t('esi.fits_desc')}</p>
-        {chars.length > 1 && (
-          <div className="field-row"><Segmented value={cur.char_id} onChange={setWho} options={chars.map((c) => ({ v: c.char_id, label: c.name }))} /></div>
-        )}
-        {err && <span className="hint bad"><i />{err}</span>}
-        {fits == null ? <span className="muted">{t('common.loading')}</span> : fits.length === 0 ? <span className="muted">{t('esi.no_fits')}</span> : (
-          <div className="fits">
-            {fits.map((f) => (
-              <Fragment key={f.fitting_id}>
-                <button className={`fit-row${open === f.fitting_id ? ' open' : ''}`} onClick={() => setOpen(open === f.fitting_id ? null : f.fitting_id)}>
-                  <IconChevron size={14} className="chev" />
-                  <b>{f.ship_name}</b>
-                  <span>{f.name}</span>
-                  <span className="muted">{t('esi.positions', { n: f.items.length })}</span>
-                </button>
-                {open === f.fitting_id && (
-                  <div className="fit-detail">
-                    {f.description && <p className="muted">{f.description}</p>}
-                    {groupFit(f).map(([slot, list]) => (
-                      <div className="fit-slot" key={slot}>
-                        <span className="lbl">{slot}</span>
-                        <div>{list.map(([n, q]) => <div key={n}>{q > 1 && <span className="num muted">{q}× </span>}{n}</div>)}</div>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </Fragment>
-            ))}
-          </div>
-        )}
-      </div>
-    </section>
-  );
-}

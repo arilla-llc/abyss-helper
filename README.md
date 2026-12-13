@@ -156,6 +156,35 @@ real EVE logs and ESI/Fuzzwork requests, installers, actual audio output and Win
     0.2.2: Abyss Rock fragments play in the app (CSP `connect-src 'self'`), the voice ducks the music, the overlay
     speaker button cuts a fragment; an upgrade from 0.2.1 with “Soft” switches to Abyss Rock, other presets stay.
 
+## Systems: where to run the abyss in peace (0.5.0)
+
+The **Systems** tab of the main window lists quiet high-sec systems around your base: few people, no gankers.
+
+- **Base** — your reference system, picked by name with autocomplete (not set by default). **Radius** — 1–15 jumps
+  (5 by default). Filters: high-sec only (default; high-sec = displayed security ≥ 0.5, i.e. true ≥ 0.45), minimum
+  security, NPC station only, “route through high-sec only” (gate distance without entering low/null). Security is
+  rounded like the game does: to 0.1, with 0.0 < sec < 0.05 shown as 0.1; colors as on the EVE map.
+- **Table** (sort by any column): system, sec, region, jumps from base, station, jumps/h (last hour and 24 h average;
+  7-day average in the tooltip), ships destroyed in 1 h / 24 h / 7 days, pods in 1 h / 24 h, NPCs (pirates and police)
+  in 1 h / 24 h and the **calm score** 0–100:
+  `100 − jumps/h (24 h avg) ÷ 2 − 5 × ships destroyed in 24 h − 2 × pods in 24 h`, clamped to 0–100; NPC kills are not
+  penalized. ★N — you entered the abyss from this system N times (entry system from your logs). Click a row for
+  **quiet hours**: jumps and kills by hour of day (your local time) from the collected history.
+- **Honest about the data.** Activity comes from public ESI routes, no login: `/universe/system_jumps/` (jumps in the
+  last hour) and `/universe/system_kills/` (ships, pods, NPCs in the last hour) — all systems in one response. The app
+  asks once an hour by `Expires` (**2 requests per hour** in total; the same `Last-Modified` is not stored twice) and
+  keeps hourly snapshots in `abyss.db` (30 days, high- and low-sec only). So history is short at first and the UI says
+  so: “History: 3 h of 24”. Collecting can be turned off on the tab.
+  **How many pilots are in space or docked (as on the in-game map) is not available through the API** — jumps are the guide.
+- **The map is built in**: systems, security, region, constellation, gate neighbors, NPC station —
+  `crates/abyss-core/data/map.json` (~400 KB, 5202 k-space systems without wormholes and abyss; gate-less Jove regions
+  dropped, Pochven flagged and never listed). Source — CCP’s static data export (SDE “Uprising V21.03”, npm package
+  [`eve-online-sde@126.6.18`](https://www.npmjs.com/package/eve-online-sde)), generator — `tools/gen_map.py` (how to
+  rebuild is at the top of the file). The map rarely changes; systems added after that SDE (e.g. Zarzakh) and later
+  security changes are not in it. No network is used for the map.
+- **Privacy.** Base, filters (`settings.json`), activity snapshots and your history stay on this computer; systems are
+  never sent with shared results (the run packet strips the entry system, as before).
+
 ## Multibox: several EVE windows (0.4.0, Windows only)
 
 A built-in EVE-O Preview–style tool for flying the abyss with several clients on one PC (e.g. three Nergals):
@@ -234,6 +263,31 @@ prices, burned filaments as cost. ESI updates hourly, so profit appears with up 
 You don’t need to register your own EVE application — the Client ID is built in. Several characters can be connected.
 Port 8765 must be free during login. If a scope wasn’t granted, the related feature simply stays off.
 
+### Which ESI scopes the app requests and why
+
+The same list is shown in the app **before login** (first run, the “Connect a character” card on “Now”,
+“Settings → EVE API” with no characters) and, after login, as the collapsed block “What data we read and why”.
+
+| Scope | What it gives (in plain words) | Why the app needs it |
+|---|---|---|
+| `esi-assets.read_assets.v1` | the character’s item list: what is in hangars and inside ships | compare hourly snapshots: what appeared after the abyss is loot, filaments that disappeared are cost; the ship’s fit at abyss entry |
+| `esi-wallet.read_character_wallet.v1` | wallet access; only market transactions are read (what was bought/sold, how many, at what price) | prices of bought filaments (run cost); on first connection — ~30 days of loot sales for the optional “before connection” estimate |
+| `esi-killmails.read_killmails.v1` | recent killmails — kills and losses | mark a run where the ship died in the abyss |
+| `esi-location.read_ship_type.v1` | type and name of the ship the character is sitting in | link a run to its ship and fit (“Now”, history, statistics by fit) |
+| `esi-fleets.read_fleet.v1` | whether the character is in a fleet and its role; for the commander — the member count | recognize a group run and offer to split the loot |
+| `esi-ui.open_window.v1` *(optional)* | open a window in the EVE client (character info) | only the “Support with ISK → Open in game” button; not part of the main login, EVE asks separately on the first press |
+
+- **Read-only:** the app changes nothing in the game — it doesn’t move items, spend ISK, sell or write anything (the
+  only exception is the optional “open a window”, and only when you press the button).
+- The app never sees your EVE **password** — you log in on the CCP website. **Tokens** are stored only on this PC,
+  encrypted (Windows DPAPI), see “Privacy”.
+- Character data goes to **no third parties** — except “Sharing”, and only if you turn it on yourself (the login token
+  once for verification, then run data without systems, names or corporations — see “Sharing”). For prices, only item
+  type IDs go to Fuzzwork.
+- Saved in-game fittings (`esi-fittings.read_fittings.v1`) and location (`esi-location.read_location.v1`) are **not
+  requested** — the app doesn’t need them (the run fit comes from assets). Characters connected earlier still have them
+  in their old token; log in again or revoke on the EVE website to drop them.
+
 **Exact tracking only.** By default reports show only exact tracking (asset snapshots after connecting and cargo
 copies). The “before connection” estimate from sales history and stock can be enabled in “Statistics” /
 “Settings → Tracking”. There is also “Count from today” — statistics, profit and ISK/h from that date (nothing is
@@ -280,8 +334,8 @@ time, ISK/hour, differences from the main fit of the same ship.
 In “Settings → Advanced (your own Client ID)” you can set your own EVE application (empty — the built-in one):
 [developers.eveonline.com](https://developers.eveonline.com) → **Create Application** → **Authentication & API Access**,
 Callback URL `http://localhost:8765/callback`, scopes `esi-assets.read_assets.v1`, `esi-wallet.read_character_wallet.v1`,
-`esi-location.read_location.v1`, `esi-killmails.read_killmails.v1`, `esi-location.read_ship_type.v1`,
-`esi-fittings.read_fittings.v1`. No secret key is needed (PKCE).
+`esi-killmails.read_killmails.v1`, `esi-location.read_ship_type.v1`, `esi-fleets.read_fleet.v1` and (for “Support with ISK”)
+`esi-ui.open_window.v1`. No secret key is needed (PKCE).
 
 ### For the build author: built-in Client ID and contact
 
@@ -331,7 +385,7 @@ that issued it). Publicly you appear as the server pseudonym (“Pilot-7F3A”) 
 ## Where data lives
 
 `%APPDATA%\com.arilla.eveabyss\`:
-- `abyss.db` — run database (SQLite);
+- `abyss.db` — run database (SQLite); since 0.5.0 also hourly system activity snapshots (`sys_hours`, 30 days);
 - `settings.json` — settings (logs folder, opacity, theme, language, sound, etc.);
 - `overlay.json` — overlay position;
 - `esi_accounts.json` — connected EVE characters; refresh tokens are encrypted with Windows (DPAPI) and can only be
@@ -356,10 +410,13 @@ Sharing results with the common-database server is opt-in (see “Sharing”).
 
 **Sent online** (HTTPS only)
 - `login.eveonline.com` — EVE SSO login (OAuth2 + PKCE, no app secret) and token refresh;
-- `esi.evetech.net` — data of connected characters (assets, wallet, ship, location, killmails, fittings, fleet), item
+- `esi.evetech.net` — data of connected characters (assets, wallet, ship, killmails, fleet — see “Which ESI scopes the app requests and why”), item
   type info and market prices. To recognize a cargo copy, **line names** of the copied inventory that look like item
   names are sent to ESI (`/universe/ids/`) — not the whole clipboard;
 - `market.fuzzwork.co.uk` — Jita prices (type IDs only);
+- `esi.evetech.net` without login — Systems: `/universe/system_jumps/` and `/universe/system_kills/` once an hour
+  (2 requests per hour, nothing about you in the request; can be turned off on the Systems tab). The system map is
+  built in and never requested;
 - only if you enable sharing — the common-database server: the EVE login token once (verification), then run packets
   (see “Sharing” — no systems, names or corporations) with the server’s own key; `GET /v1/site` for the donation name;
 - only when you press “Support with ISK → Open in game” — ESI `/ui/openwindow/information/` with the optional

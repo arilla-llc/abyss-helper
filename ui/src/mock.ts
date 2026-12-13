@@ -16,12 +16,15 @@
 
 import type {
   ShareAnswer, ShareInfo, ShareStatus, SharingSettings, ShareAsk,
-  Ask, CharLive, Consumable, CurrentFilament, Readiness, SupplyCheck, UseStat, DayStats, Enemy, MobRow, RoomThreat, ThreatKind, EsiAppInfo, EsiCharacter, Fit, FitModule, FitQty, FitRow, HistoryInfo, FilamentRow, ProfitBreakdown, ProfitDay, ProfitMode, ProfitSource, Stock, FilamentChoice, RunLoot, DayDetail, CargoOutcome, Fitting, LiveRun, ProfitItem, ProfitReport, RoomSummary, RunSummary, Settings, Snapshot, Stats, TierSource, Verdict,
+  Ask, CharLive, Consumable, CurrentFilament, Readiness, SupplyCheck, UseStat, DayStats, Enemy, MobRow, RoomThreat, ThreatKind, EsiAppInfo, EsiCharacter, Fit, FitModule, FitQty, FitRow, HistoryInfo, FilamentRow, ProfitBreakdown, ProfitDay, ProfitMode, ProfitSource, Stock, FilamentChoice, RunLoot, DayDetail, CargoOutcome, LiveRun, ProfitItem, ProfitReport, RoomSummary, RunSummary, Settings, Snapshot, Stats, TierSource, Verdict,
   CharCombat, EveWindow, MbState,
+  SystemHit, SystemHours, SystemRow, SystemsQuery, SystemsView, SysStats,
 } from './types';
+import { MOCK_MAP } from './mockMap';
+import { calmScore, DEFAULT_SYSTEMS, displaySec, isHighsec } from './systemsModel';
 import { filamentLabel } from './tiers';
 import { DEFAULT_SOUNDS } from './sound/alerts';
-import { DEFAULT_MULTIBOX, normalizeMb } from './multibox/model';
+import { cycleList, DEFAULT_MULTIBOX, normalizeMb } from './multibox/model';
 
 export type MockMode = 'tight' | 'danger' | 'idle' | 'after' | 'nologs' | 'start' | 'group' | 'multi';
 
@@ -608,30 +611,6 @@ function profitOf(rs: RunSummary[]) {
   return { isk_net: known.length ? net : null, isk_per_hour: time ? (exNet * 3600) / time : null };
 }
 
-const FITS: Fitting[] = [
-  {
-    fitting_id: 1, name: 'Abyss T4 Electrical', description: 'Gila, kinetic, 2 webs', ship_type_id: 17715, ship_name: 'Gila',
-    items: [
-      ['Rapid Light Missile Launcher II', 'HiSlot', 2], ['Drone Link Augmentor II', 'HiSlot', 1],
-      ['Large Shield Extender II', 'MedSlot', 2], ['Multispectrum Shield Hardener II', 'MedSlot', 2], ['Abyssal Stasis Webifier', 'MedSlot', 1],
-      ['Drone Damage Amplifier II', 'LoSlot', 3], ['Medium Core Defense Field Extender II', 'RigSlot', 3],
-      ['Vespa II', 'DroneBay', 2], ['Agitated Electrical Filament', 'Cargo', 5],
-    ].flatMap(([name, slot, n], i) => Array.from({ length: name === 'Vespa II' || name === 'Agitated Electrical Filament' ? 1 : Number(n) }, (_, k) => ({
-      type_id: 1000 + i, name: String(name), flag: slot === 'DroneBay' || slot === 'Cargo' ? String(slot) : `${slot}${k}`,
-      quantity: name === 'Vespa II' || name === 'Agitated Electrical Filament' ? Number(n) : 1,
-    }))),
-  },
-  {
-    fitting_id: 2, name: 'VNI T3 Dark', description: '', ship_type_id: 17843, ship_name: 'Vexor Navy Issue',
-    items: [
-      { type_id: 2001, name: 'Drone Link Augmentor II', flag: 'HiSlot0', quantity: 1 },
-      { type_id: 2002, name: '50MN Microwarpdrive II', flag: 'MedSlot0', quantity: 1 },
-      { type_id: 2003, name: 'Medium Armor Repairer II', flag: 'LoSlot0', quantity: 1 },
-      { type_id: 2004, name: 'Hammerhead II', flag: 'DroneBay', quantity: 5 },
-    ],
-  },
-];
-
 // ── текущие фиты (ассеты ESI): два фита Gila и один VNI; у Ishtar фит не снят ──
 let tid = 30000;
 const md = (name: string, charge?: [string, number], mutated?: FitModule['mutated']): FitModule => ({
@@ -1047,6 +1026,7 @@ export class MockBackend {
     stats_from: null, include_estimate: false,
     theme: 'dark', language: 'auto', sounds: structuredClone(DEFAULT_SOUNDS), start_minimized: false, first_run: false,
     multibox: structuredClone(DEFAULT_MULTIBOX),
+    systems: structuredClone(DEFAULT_SYSTEMS),
   };
   clickThrough = false;
   // мультибокс (демо): три Нергала + окно входа; ?mb=on — миниатюры включены, ?mb=calm — без боя,
@@ -1271,7 +1251,7 @@ export class MockBackend {
 
   // ── ESI ──
   esi: EsiCharacter[] = [
-    { char_id: MAIN.id, name: MAIN.name, scopes: ['esi-assets.read_assets.v1', 'esi-wallet.read_character_wallet.v1', 'esi-location.read_location.v1', 'esi-killmails.read_killmails.v1', 'esi-location.read_ship_type.v1', 'esi-fittings.read_fittings.v1'],
+    { char_id: MAIN.id, name: MAIN.name, scopes: ['esi-assets.read_assets.v1', 'esi-wallet.read_character_wallet.v1', 'esi-killmails.read_killmails.v1', 'esi-location.read_ship_type.v1', 'esi-fleets.read_fleet.v1'],
       last_sync: addS(BASE_NOW, -23 * 60), next_sync: addS(BASE_NOW, 37 * 60), error: null, history: HISTORY_INFO, last_requests: 6 },
     { char_id: ALT.id, name: ALT.name, scopes: ['esi-assets.read_assets.v1', 'esi-wallet.read_character_wallet.v1'],
       last_sync: addS(BASE_NOW, -26 * 3600), next_sync: null, error: 'Доступ отозван — войдите заново',
@@ -1328,7 +1308,6 @@ export class MockBackend {
     };
   }
 
-  fittings(charId: number): Fitting[] { return charId === MAIN.id ? FITS : []; }
   fit(hash: string): Fit | null { return CUR_FITS.find((f) => f.fit_hash === hash) ?? null; }
   currentFit(charId: number): Fit | null { return charId === MAIN.id ? GILA_A : null; }
 
@@ -1377,10 +1356,12 @@ export class MockBackend {
     const on = m.enabled || q === 'on';
     const fight = q !== 'calm';
     const shows = (n: string | null) => !n || (m.chars.find((c) => c.name.toLowerCase() === n.toLowerCase())?.show ?? true);
+    const cycle = cycleList(m.order, MB_WINDOWS.flatMap((w) => (w.name ? [w.name] : [])));
     const windows: EveWindow[] = MB_WINDOWS.map((w) => {
       const combat = fight ? mbCombat(w.name, this.mbTick) : null;
-      return { ...w, active: w.id === this.mbActive, thumb: on && shows(w.name) ? `mbthumb-${w.id.toString(16)}` : null, combat };
-    });
+      const order = w.name ? cycle.indexOf(w.name) + 1 : null;
+      return { ...w, active: w.id === this.mbActive, thumb: on && shows(w.name) ? `mbthumb-${w.id.toString(16)}` : null, combat, order };
+    }).sort((a, b) => (a.order ?? 99) - (b.order ?? 99));
     // занятое сочетание (демо): F12
     const taken = [...m.chars.map((c) => c.hotkey), m.hotkey_next, m.hotkey_prev, m.hotkey_hit].filter((h): h is string => h === 'F12');
     return {
@@ -1401,11 +1382,113 @@ export class MockBackend {
     if (win && win.id !== this.mbActive) this.mbActivate(win.id);
   }
 
+  systemsSearch(query: string): SystemHit[] {
+    const q = query.trim().toLowerCase();
+    if (!q) return [];
+    return [...SYS.values()]
+      .map((x) => ({ x, r: x.name.toLowerCase() === q ? 0 : x.name.toLowerCase().startsWith(q) ? 1 : x.name.toLowerCase().includes(q) ? 2 : 9 }))
+      .filter((o) => o.r < 9)
+      .sort((a, b) => a.r - b.r || a.x.name.length - b.x.name.length || a.x.name.localeCompare(b.x.name))
+      .slice(0, 12)
+      .map(({ x }) => ({ id: x.id, name: x.name, sec: displaySec(x.sec), region: x.region }));
+  }
+
+  systemsView(q: SystemsQuery): SystemsView {
+    const mode = sysMode();
+    const hrs = mode === 'none' ? 0 : mode === 'fresh' ? 3 : 24;
+    const coverage = { jumps_24h: hrs, jumps_7d: mode === 'full' ? 61 : hrs, kills_24h: hrs, kills_7d: mode === 'full' ? 61 : hrs,
+      jumps_30d: mode === 'full' ? 61 : hrs, first_at: mode === 'none' ? null : '2026-12-02T09:05:00', fresh_jumps: hrs > 0, fresh_kills: hrs > 0 };
+    const poll = (['jumps', 'kills'] as const).map((kind) => ({ kind, last_modified: hrs ? '2026-12-04T19:05:00' : null, expires: '2026-12-04T20:05:00',
+      next_at: '2026-12-04T20:05:30', last_at: hrs ? '2026-12-04T19:06:00' : '2026-12-04T19:40:00', error: null }));
+    const base = q.base != null ? SYS.get(q.base) : undefined;
+    const rows: SystemRow[] = [];
+    if (base) {
+      const dist = new Map<number, number>([[base.id, 0]]);
+      const queue = [base.id];
+      const radius = Math.min(15, Math.max(1, q.radius));
+      while (queue.length) {
+        const c = queue.shift()!;
+        const d = dist.get(c)!;
+        if (d >= radius) continue;
+        for (const n of SYS.get(c)?.nb ?? []) {
+          const ns = SYS.get(n);
+          if (!ns || dist.has(n) || (q.highsec_route && !isHighsec(ns.sec))) continue;
+          dist.set(n, d + 1);
+          queue.push(n);
+        }
+      }
+      for (const [id, d] of dist) {
+        const x = SYS.get(id)!;
+        const ds = displaySec(x.sec);
+        if (q.only_highsec && !isHighsec(x.sec)) continue;
+        if (q.min_sec != null && ds < q.min_sec - 1e-9) continue;
+        if (q.only_station && !x.station) continue;
+        const st = mockSysStats(x.id, x.name);
+        rows.push({ id: x.id, name: x.name, sec: ds, sec_raw: x.sec, region: x.region, constellation: '', jumps_from_base: d, station: x.station,
+          ...st, calm: calmScore(st), my_runs: MOCK_MY_RUNS[x.name] ?? 0 });
+      }
+      rows.sort((a, b) => a.jumps_from_base - b.jumps_from_base || a.name.localeCompare(b.name));
+    }
+    return { base: base ? { id: base.id, name: base.name, sec: displaySec(base.sec), region: base.region } : null, rows, coverage, poll,
+      map_source: 'CCP EVE Static Data Export (Uprising V21.03) via npm eve-online-sde@126.6.18', map_generated: '2026-12-13' };
+  }
+
+  systemHours(id: number): SystemHours | null {
+    const x = SYS.get(id);
+    if (!x) return null;
+    const mode = sysMode();
+    const st = mockSysStats(x.id, x.name);
+    const avg = st.jumps_avg_24h ?? 0;
+    // тише всего ночью по Европе (UTC 2–6), пик вечером (UTC 18–21)
+    const hours = Array.from({ length: 24 }, (_, h) => {
+      const have = mode === 'full' || (mode === 'fresh' && h >= 16 && h <= 18);
+      const wave = 0.35 + 0.65 * (0.5 - 0.5 * Math.cos(((h - 4) / 24) * 2 * Math.PI));
+      return { hour: h, jumps: have ? Math.round(avg * wave * 1.4 * 10) / 10 : null,
+        kills: have ? ((st.ships_24h ?? 0) > 0 && h >= 17 && h <= 21 ? Math.round((st.ships_24h ?? 0) / 5 * 10) / 10 : 0) : null,
+        npc: have ? Math.round(((st.npc_24h ?? 0) / 24) * 10) / 10 : null, samples: have ? (mode === 'full' ? 3 : 1) : 0, kill_samples: have ? (mode === 'full' ? 3 : 1) : 0 };
+    });
+    return { id, name: x.name, hours, total: mode === 'none' ? 0 : mode === 'fresh' ? 3 : 61 };
+  }
+
   saveSettings(s: Settings) {
     this.settings = s;
     OPTS = optsOf(s);
     localStorage.setItem('mock-settings', JSON.stringify(s));
   }
+}
+
+// ── «Системы» (демо): кусок настоящей карты вокруг Dodixie (src/mockMap.ts), активность — выдуманная ──
+// ?sys=fresh — накоплено только 3 ч истории; ?sys=none — истории ещё нет (сбор только начался).
+const SYS = new Map(MOCK_MAP.map(([id, name, sec, region, st, nb]) => [id, { id, name, sec, region, station: st === 1, nb }]));
+/** Свои забеги из систем (система входа по логам). */
+const MOCK_MY_RUNS: Record<string, number> = { Botane: 12, Ourapheh: 3 };
+/** Особые системы демо: торговый хаб, «ганкерская» и совсем тихая. */
+const MOCK_SYS_FIXED: Record<string, Partial<SysStats>> = {
+  Dodixie: { jumps_1h: 1180, jumps_avg_24h: 1040, jumps_avg_7d: 990, ships_1h: 1, ships_24h: 9, ships_7d: 51, pods_1h: 0, pods_24h: 4, npc_1h: 0, npc_24h: 12 },
+  Botane: { jumps_1h: 6, jumps_avg_24h: 9.5, jumps_avg_7d: 11.2, ships_1h: 0, ships_24h: 0, ships_7d: 0, pods_1h: 0, pods_24h: 0, npc_1h: 14, npc_24h: 160 },
+  Ourapheh: { jumps_1h: 41, jumps_avg_24h: 36, jumps_avg_7d: 33.4, ships_1h: 1, ships_24h: 4, ships_7d: 17, pods_1h: 1, pods_24h: 3, npc_1h: 2, npc_24h: 40 },
+};
+
+function sysMode(): 'full' | 'fresh' | 'none' {
+  const q = new URLSearchParams(location.search).get('sys');
+  return q === 'fresh' || q === 'none' ? q : 'full';
+}
+
+function mockSysStats(id: number, name: string): SysStats {
+  if (sysMode() === 'none') {
+    return { jumps_1h: null, jumps_avg_24h: null, jumps_avg_7d: null, ships_1h: null, ships_24h: null, ships_7d: null, pods_1h: null, pods_24h: null, npc_1h: null, npc_24h: null };
+  }
+  const h = Math.imul(id, 2654435761) >>> 0;
+  const avg = 4 + (h % 70);
+  const ships = h % 5 === 0 ? 1 + (h >>> 5) % 3 : 0;
+  const s: SysStats = {
+    jumps_1h: Math.round(avg * (0.6 + ((h >>> 8) % 9) / 10)), jumps_avg_24h: avg, jumps_avg_7d: Math.round(avg * 10.4) / 10,
+    ships_1h: 0, ships_24h: ships, ships_7d: ships * 4 + (h >>> 3) % 3, pods_1h: 0, pods_24h: ships > 1 ? 1 : 0,
+    npc_1h: (h >>> 4) % 12, npc_24h: (h >>> 4) % 12 * 9,
+  };
+  Object.assign(s, MOCK_SYS_FIXED[name] ?? {});
+  if (sysMode() === 'fresh') { s.jumps_avg_7d = s.jumps_avg_24h; s.ships_7d = s.ships_24h; }
+  return s;
 }
 
 // ── мультибокс (демо) ─────────────────────────────────────────────────────

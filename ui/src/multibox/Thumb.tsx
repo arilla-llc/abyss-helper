@@ -70,6 +70,7 @@ export default function Thumb() {
     <div className={cls} style={{ ['--op' as string]: String(st?.opacity ?? 0.9) }} onMouseDown={onDown} data-testid="thumb" title={w?.title}>
       {labels && (
         <div className="mt-top">
+          {w?.order != null && <span className="mt-ord num" data-testid="mt-ord" title={t('mb.order_title')}>{w.order}</span>}
           <b className="mt-name" data-testid="mt-name">{name}</b>
           {c?.scram && <span className="mt-flag scram" data-testid="mt-scram">{t('mb.scram')}</span>}
           {c?.neut && <span className="mt-flag neut" data-testid="mt-neut">{t('mb.neut')}</span>}

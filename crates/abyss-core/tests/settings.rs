@@ -162,3 +162,19 @@ fn multibox_defaults_and_partial() {
     assert_eq!(m.char("a").unwrap().hotkey.as_deref(), Some("ctrl+Digit1"));
     assert!(m.shows(Some("A")) && !m.shows(Some("b")) && m.shows(Some("Unknown")) && m.shows(None));
 }
+
+/// 0.5.0: «Системы» — старые settings.json без раздела: база не задана, радиус 5, только хайсек, сбор включён;
+/// частичный раздел дополняется; JSON плоский (фильтры рядом с `collect`).
+#[test]
+fn systems_defaults_and_partial() {
+    let s: Settings = serde_json::from_str(r#"{"logs_dir":null}"#).unwrap();
+    let q = &s.systems.query;
+    assert!(s.systems.collect && q.base.is_none() && q.radius == 5 && q.only_highsec && !q.only_station && !q.highsec_route);
+    let s: Settings = serde_json::from_str(r#"{"systems":{"base":30000142,"radius":3,"highsec_route":true}}"#).unwrap();
+    assert_eq!(s.systems.query.base, Some(30000142));
+    assert_eq!(s.systems.query.radius, 3);
+    assert!(s.systems.query.highsec_route && s.systems.query.only_highsec && s.systems.collect);
+    let back = serde_json::to_value(&s).unwrap();
+    assert_eq!(back["systems"]["base"], 30000142);
+    assert_eq!(back["systems"]["collect"], true);
+}

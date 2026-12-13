@@ -21,10 +21,15 @@ use windows_sys::Win32::Graphics::Dwm::{
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
+#[cfg(target_pointer_width = "64")]
+use windows_sys::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW;
+#[cfg(not(target_pointer_width = "64"))]
+use windows_sys::Win32::UI::WindowsAndMessaging::SetWindowLongW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumWindows, GetClassNameW, GetClientRect, GetForegroundWindow, GetWindowTextLengthW,
-    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, SetForegroundWindow, ShowWindow,
-    SW_HIDE, SW_RESTORE, SW_SHOWNOACTIVATE,
+    GetWindow, GetWindowRect, GetWindowTextW, GW_OWNER, GWLP_HWNDPARENT, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, SetForegroundWindow,
+    SetWindowPos, ShowWindow, ShowWindowAsync, HWND_NOTOPMOST, HWND_TOPMOST, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOWNOACTIVATE,
 };
 
 /// Класс окна клиента EVE.
@@ -174,11 +179,79 @@ pub fn client_size(id: u64) -> Option<(i32, i32)> {
     (w > 0 && h > 0).then_some((w, h))
 }
 
+// ---- окна-хосты миниатюр (НАШИ окна, не EVE). После создания ими управляет только этот код: сеттеры tao
+// (set_position/set_size/set_always_on_top/set_resizable/show/hide) не вызываются — tao считает окно скрытым
+// (видимость наша) и при любом из них прячет его (ShowWindow(SW_HIDE) в apply_diff): из-за этого в 0.4.0 миниатюры
+// пропадали/«улетали» при смене «Всегда поверх»/«Закрепить». Всё асинхронно (не ждём главный поток).
+
 /// Показать окно-миниатюру без активации (не отбирать фокус у EVE) / скрыть.
 pub fn show_no_activate(id: u64, show: bool) {
     unsafe {
-        ShowWindow(hwnd(id), if show { SW_SHOWNOACTIVATE } else { SW_HIDE });
+        ShowWindowAsync(hwnd(id), if show { SW_SHOWNOACTIVATE } else { SW_HIDE });
     }
+}
+
+/// Место и размер окна-миниатюры (физ. px экрана), без смены порядка окон и фокуса.
+pub fn set_rect(id: u64, r: Rect) {
+    unsafe {
+        SetWindowPos(
+            hwnd(id),
+            std::ptr::null_mut(),
+            r.x,
+            r.y,
+            r.w.max(80),
+            r.h.max(60),
+            SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+        );
+    }
+}
+
+/// «Всегда поверх» окна-миниатюры — только порядок окон, место и размер не трогаются.
+pub fn set_topmost(id: u64, on: bool) {
+    unsafe {
+        SetWindowPos(
+            hwnd(id),
+            if on { HWND_TOPMOST } else { HWND_NOTOPMOST },
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS,
+        );
+    }
+}
+
+/// Класс окна (для «системное ли это окно» — трей, меню, Alt+Tab).
+pub fn class_of(id: u64) -> String {
+    if id == 0 {
+        return String::new();
+    }
+    window_class(hwnd(id))
+}
+
+/// Окно-хост миниатюры не должно иметь владельца: окно с владельцем уходит в z-порядке вместе с ним (свернули/
+/// спрятали главное окно — миниатюры назад). Tauri владельца не ставит; на всякий случай — снять.
+pub fn detach_owner(id: u64) {
+    unsafe {
+        let h = hwnd(id);
+        if !GetWindow(h, GW_OWNER).is_null() {
+            #[cfg(target_pointer_width = "64")]
+            SetWindowLongPtrW(h, GWLP_HWNDPARENT, 0);
+            #[cfg(not(target_pointer_width = "64"))]
+            SetWindowLongW(h, GWLP_HWNDPARENT, 0);
+        }
+    }
+}
+
+/// Место и размер окна (физ. px экрана — процесс DPI-aware per-monitor, как и `multibox_layout.json`).
+pub fn window_rect(id: u64) -> Option<Rect> {
+    let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    unsafe {
+        if GetWindowRect(hwnd(id), &mut r) == 0 {
+            return None;
+        }
+    }
+    Some(Rect { x: r.left, y: r.top, w: r.right - r.left, h: r.bottom - r.top })
 }
 
 /// Зарегистрировать DWM-миниатюру: картинка окна `src` рисуется в окне `dest` (только изображение,

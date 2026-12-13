@@ -7,11 +7,11 @@ pub mod http;
 pub mod sso;
 pub mod tokens;
 
-use abyss_core::esi::{Esi, EsiError, ESI_BASE, SCOPES, SCOPE_FITTINGS, SCOPE_FLEET, SCOPE_SHIP, SCOPE_UI_OPEN};
+use abyss_core::esi::{Esi, EsiError, ESI_BASE, SCOPES, SCOPE_FLEET, SCOPE_SHIP, SCOPE_UI_OPEN};
 use abyss_core::price::JitaPrices;
 use abyss_core::{fit, profit};
 use abyss_core::store::Store;
-use abyss_core::{EsiCharacter, Fit, Fitting, HistoryInfo, RunFit, Settings};
+use abyss_core::{EsiCharacter, Fit, HistoryInfo, RunFit, Settings};
 use chrono::{Duration as CDuration, NaiveDateTime, Utc};
 use http::{or_default, user_agent, ReqwestHttp, DEFAULT_ESI_CLIENT_ID};
 use std::collections::HashMap;
@@ -550,18 +550,6 @@ impl EsiService {
         };
         let out = store.process_cargo_copy(char_id, char_name, copy.clone(), in_run, &price)?;
         Ok(Some(out))
-    }
-
-    /// Сохранённые фиты. Нет права — пустой список.
-    pub fn fittings(&self, char_id: u64) -> Result<Vec<Fitting>, String> {
-        if !self.has_account_scope(char_id, SCOPE_FITTINGS) {
-            return Ok(vec![]);
-        }
-        let token = self.access_token(char_id)?;
-        let http = self.http();
-        let esi = Esi::new(&*http);
-        let store = lock(&self.store);
-        profit::fittings(&esi, &store, char_id, &token).map_err(|e| e.to_string())
     }
 
     /// Фоновый поток: просыпается раз в минуту (или по `wake`) и синхронизирует, у кого подошёл срок.

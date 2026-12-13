@@ -24,7 +24,7 @@
 //!   заново при каждом новом снимке. Мутированные модули и филаменты — количеством.
 
 use crate::esi::*;
-use crate::model::{FitItem, Fitting, HistoryInfo, Stock, StockFilament, StockItem};
+use crate::model::{HistoryInfo, Stock, StockFilament, StockItem};
 use crate::price::{Price, PriceSource};
 use crate::store::Store;
 use chrono::{Duration, NaiveDateTime};
@@ -942,31 +942,6 @@ pub fn current_ship_item(esi: &Esi, store: &Store, char_id: u64, token: &str) ->
     let types = resolve_types(esi, store, &BTreeSet::from([s.ship_type_id]))?;
     let name = types.get(&s.ship_type_id).map(|t| t.name.clone()).unwrap_or_else(|| format!("#{}", s.ship_type_id));
     Ok((s.ship_type_id, name, s.ship_item_id))
-}
-
-/// Сохранённые фиты персонажа с названиями модулей.
-pub fn fittings(esi: &Esi, store: &Store, char_id: u64, token: &str) -> Result<Vec<Fitting>, EsiError> {
-    let fits = esi.fittings(char_id, token)?;
-    let ids: BTreeSet<i32> = fits.iter().flat_map(|f| std::iter::once(f.ship_type_id).chain(f.items.iter().map(|i| i.type_id))).collect();
-    let types = resolve_types(esi, store, &ids)?;
-    let name = |t: i32| types.get(&t).map(|r| r.name.clone()).unwrap_or_else(|| format!("#{t}"));
-    let mut out: Vec<Fitting> = fits
-        .into_iter()
-        .map(|f| Fitting {
-            fitting_id: f.fitting_id,
-            name: f.name,
-            description: f.description,
-            ship_type_id: f.ship_type_id,
-            ship_name: name(f.ship_type_id),
-            items: f
-                .items
-                .into_iter()
-                .map(|i| FitItem { type_id: i.type_id, name: name(i.type_id), flag: i.flag, quantity: i.quantity })
-                .collect(),
-        })
-        .collect();
-    out.sort_by(|a, b| a.ship_name.cmp(&b.ship_name).then(a.name.cmp(&b.name)));
-    Ok(out)
 }
 
 #[cfg(test)]

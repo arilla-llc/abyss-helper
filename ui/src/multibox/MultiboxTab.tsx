@@ -65,6 +65,7 @@ export default function MultiboxTab() {
         <div className="set-body">
           <h3>{t('mb.windows')}</h3>
           <p>{t('mb.windows_desc')}</p>
+          {sorted.length > 0 && <p className="mb-order-note" data-testid="mb-order-note">{t('mb.order_desc')}</p>}
           {sorted.length === 0 ? (
             <p className="muted" data-testid="mb-none">{supported ? t('mb.none') : '—'}</p>
           ) : (
@@ -85,7 +86,7 @@ export default function MultiboxTab() {
                         </>}
                       </td>
                       <td className="mb-name">
-                        <b>{w.name ?? t('mb.login')}</b>
+                        <b>{i >= 0 && <span className="mb-ord num" data-testid="mb-ord">{i + 1}</span>}{w.name ?? t('mb.login')}</b>
                         <span className="muted">{w.name ? (w.char_id ? t('mb.logs_yes') : t('mb.logs_no')) : t('mb.login_desc')}</span>
                         <div className="mb-chips">
                           {w.active && <span className="mb-chip on" data-testid="mb-active">{t('mb.active')}</span>}

@@ -25,6 +25,16 @@ pub fn client_size(_id: u64) -> Option<(i32, i32)> {
     None
 }
 pub fn show_no_activate(_id: u64, _show: bool) {}
+pub fn set_rect(_id: u64, _r: Rect) {}
+pub fn set_topmost(_id: u64, _on: bool) {}
+pub fn class_of(_id: u64) -> String {
+    String::new()
+}
+#[allow(dead_code)] // вызывается только в cfg(windows)
+pub fn detach_owner(_id: u64) {}
+pub fn window_rect(_id: u64) -> Option<Rect> {
+    None
+}
 pub fn thumb_register(_dest: u64, _src: u64) -> Result<isize, String> {
     Err("not_supported".into())
 }

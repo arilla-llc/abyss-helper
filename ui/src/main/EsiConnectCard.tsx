@@ -4,6 +4,7 @@ import type { EsiAppInfo, EsiCharacter } from '../types';
 import { esiAppInfo, esiCharacters, esiLogin, esiNeedsLogin, getSettings, subscribeEsi } from '../api';
 import { IconWallet } from '../icons';
 import { t } from '../i18n';
+import { EsiScopesInfo } from './EsiScopes';
 
 export function EsiConnectCard({ onSettings }: { onSettings: () => void }) {
   const [chars, setChars] = useState<EsiCharacter[] | null>(null);
@@ -45,6 +46,7 @@ export function EsiConnectCard({ onSettings }: { onSettings: () => void }) {
           {t('esic.body')}{' '}
           <button className="link-btn inline" onClick={onSettings}>{t('esic.more')}</button>
         </span>
+        <EsiScopesInfo brief onSettings={onSettings} />
         {busy && <span className="hint"><i />{t('esic.waiting')}</span>}
         {err && <span className="hint bad"><i />{err}</span>}
         {!canLogin && <span className="hint bad"><i />{t('esic.no_builtin')}</span>}
