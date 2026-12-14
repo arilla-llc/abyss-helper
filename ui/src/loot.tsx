@@ -26,7 +26,9 @@ export function lootSource(l: RunLoot | null | undefined, sync: EsiSyncInfo | nu
     case 'clipboard': {
       const wait = (l.unconfirmed?.length ?? 0) + (l.unconfirmed_burned?.length ?? 0) > 0 ? t('loot.src.clip_wait') : '';
       const part = l.partial ? t('loot.src.clip_partial') : '';
-      return (l.copy_before ? t('loot.src.clip_pair') : t('loot.src.clip_after')) + wait + part;
+      // 0.5.1: свежая копия «до» (≤ 15 мин до входа) — рост расходников в луте, иначе — перезарядка
+      const sup = l.fresh ? t('loot.src.clip_fresh') : t('loot.src.clip_refill');
+      return (l.copy_before ? t('loot.src.clip_pair') : t('loot.src.clip_after')) + sup + wait + part;
     }
     case 'exact':
       return t('loot.src.exact') + (l.late ? t('loot.src.late') : '');

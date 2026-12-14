@@ -1,7 +1,7 @@
 import { Fragment, useEffect, useMemo, useState } from 'react';
 import type { Enemy, EsiSyncInfo, RoomSummary, RunSummary, ShareStatus } from '../types';
-import { getRuns, getSnapshot, setGroupSplit, setRunShare, setRunTier, shareAnswer, shareInfo, shareStatuses, subscribeShare } from '../api';
-import { ShareErr } from './ShareSettings';
+import { getRuns, getSnapshot, setGroupSplit, setRunShare, setRunTier, shareInfo, shareStatuses, subscribeShare } from '../api';
+import { ShareRunDialog } from './ShareRun';
 import { FilamentGrid, StatusChip, TierChip, WeatherChip } from '../common';
 import { parseFilament } from '../tiers';
 import { fmtDate, fmtIsk, fmtIskSigned, fmtNum, fmtShort, fmtTime, fmtWeekday, localDay } from '../format';
@@ -91,10 +91,14 @@ function GroupBox({ r, onChange }: { r: RunSummary; onChange: () => void }) {
   );
 }
 
+/** В абисс входит не больше трёх кораблей (фрегаты — до 3, эсминцы — до 2, крейсер — 1). */
+export const MAX_PARTY = 3;
+const PARTY_SIZES = [1, 2, 3];
+
 /** «Сколько человек делили лут» — доля 1/N. */
 function ShareBox({ r, onChange }: { r: RunSummary; onChange: () => void }) {
   const p = r.party;
-  const size = p?.size ?? null;
+  const size = p?.size != null ? Math.min(p.size, MAX_PARTY) : null; // старые данные могли хранить 4–5
   const own = r.group?.run_ids.length ?? 1;
   const set = (n: number | null) => setRunShare(r.id, n).then(onChange).catch(console.error);
   const seen = p?.others.length ? t('runs.seen', { who: p.others.join(', ') }) : p?.sources.length ? t('runs.seen_fleet') : null;
@@ -102,7 +106,7 @@ function ShareBox({ r, onChange }: { r: RunSummary; onChange: () => void }) {
     <div className="rd-share">
       <span className="lbl">{t('runs.shared')}</span>
       <div className="seg-mini">
-        {[1, 2, 3, 4, 5].filter((n) => n >= own).map((n) => (
+        {PARTY_SIZES.filter((n) => n >= own).map((n) => (
           <button key={n} className={(size ?? own) === n ? 'on' : ''} onClick={() => set(n)} title={n === own ? t('runs.own_only') : t('ov.share_n', { s: `${own}/${n}` })}>{n}</button>
         ))}
       </div>
@@ -140,25 +144,22 @@ function ShareMark({ st }: { st: ShareStatus | undefined }) {
   return <i className={`share-st s-${k}`} data-testid="share-st" data-status={k} title={t(`share.st.${k}`)}>↑{GLYPH[k]}</i>;
 }
 
-/** В деталях забега: статус обмена и «Поделиться». */
-function RunShareBox({ r, st, onDone }: { r: RunSummary; st: ShareStatus | undefined; onDone: () => void }) {
-  const [err, setErr] = useState<unknown>(null);
-  const [busy, setBusy] = useState(false);
+/** В деталях забега: статус обмена и «Поделиться…» — окно с выбором блоков и предпросмотром. Работает в любом
+ *  режиме обмена; сервер не подключён — окно предложит подключить. */
+function RunShareBox({ r, st, connected, onDone }: { r: RunSummary; st: ShareStatus | undefined; connected: boolean; onDone: () => void }) {
+  const [open, setOpen] = useState(false);
   const k = shareKind(st);
   const can = r.status !== 'active' && r.ended_at != null;
-  const go = async () => {
-    setErr(null); setBusy(true);
-    try { await shareAnswer([r.id], 'all'); onDone(); } catch (e) { setErr(e); } finally { setBusy(false); }
-  };
+  if (!can) return null;
   return (
     <div className="rd-sharebox" data-testid="share-box">
       <span className="lbl">{t('share.title_short')}</span>
-      <span className={`share-st s-${k}`}>{t(`share.st.${k}`)}</span>
+      {connected && <span className={`share-st s-${k}`}>{t(`share.st.${k}`)}</span>}
       {k === 'error' && st?.error && <span className="muted small" data-raw>{st.error}</span>}
-      {can && k !== 'queued' && k !== 'sent' && (
-        <button className="btn sm" onClick={go} disabled={busy} data-testid="share-run">{k === 'error' ? t('share.retry') : t('share.share')}</button>
-      )}
-      {err != null && <ShareErr e={err} />}
+      <button className={k === 'sent' || k === 'queued' ? 'link-btn' : 'btn sm'} onClick={() => setOpen(true)} data-testid="share-run">
+        {k === 'error' ? t('share.retry') : k === 'sent' || k === 'queued' ? t('share.run.again') : t('share.run.btn')}
+      </button>
+      {open && <ShareRunDialog run={r} status={st} onClose={() => setOpen(false)} onSent={onDone} />}
     </div>
   );
 }
@@ -321,7 +322,7 @@ export default function RunsTab() {
                         {r.ship_name && <>{t('runs.ship', { s: r.ship_name })} · </>}{t('runs.foot', { a: fmtTime(r.started_at), b: fmtTime(r.ended_at), d: fmtNum(r.dmg_in) })}
                       </div>
                       <LootBlock r={r} sync={sync.s} now={sync.now} onChange={reload} />
-                      {shareOn && <RunShareBox r={r} st={shares[r.id]} onDone={reloadShare} />}
+                      <RunShareBox r={r} st={shares[r.id]} connected={shareOn} onDone={reloadShare} />
                       {(r.fit_hash || r.ship_item_id) && <FitPanel hash={r.fit_hash} stale={r.fit_stale} title={t('fit.entry')} />}
                     </div>
                   )}

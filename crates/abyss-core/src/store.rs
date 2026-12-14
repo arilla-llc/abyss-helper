@@ -249,7 +249,7 @@ impl Store {
                 }
             }
             let used = if b.consumables && a.consumables { self.run_consumables_of(&id) } else { None };
-            let mut l = crate::cargo::run_loot_of(b, a, &price, &crate::run_loot::BurnHint::of(&run), used.as_deref());
+            let mut l = crate::cargo::run_loot_of(b, a, &price, &crate::run_loot::BurnHint::of(&run), used.as_deref(), None);
             // старая копия: лут с непосчитанными предметами (например, филаментом) всё равно не меньше прежнего
             if l.partial && l.isk_loot + 0.5 < old.isk_loot {
                 continue;

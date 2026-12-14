@@ -289,8 +289,21 @@ pub struct Party {
     #[serde(default)]
     pub fleet_size: Option<u32>,
     /// Ответ «сколько человек делили лут» (вместе с пользователем); `None` — не спрашивали / не ответил.
-    #[serde(default)]
+    /// Всегда 1..=[`MAX_PARTY`]: значения больше из старых данных при чтении приводятся к [`MAX_PARTY`].
+    #[serde(default, deserialize_with = "de_party_size")]
     pub size: Option<u32>,
+}
+
+/// Больше кораблей в один абисс не входит: фрегаты — до 3, эсминцы — до 2, крейсер — 1.
+pub const MAX_PARTY: u32 = 3;
+
+/// «Сколько делили» в допустимых пределах (1..=[`MAX_PARTY`]).
+pub fn clamp_party(n: u32) -> u32 {
+    n.clamp(1, MAX_PARTY)
+}
+
+fn de_party_size<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u32>, D::Error> {
+    Ok(Option::<u32>::deserialize(d)?.map(clamp_party))
 }
 
 impl Party {
@@ -513,6 +526,10 @@ pub struct RunLoot {
     /// У забега по копиям трюма филамент взят из ESI (в копии его не было).
     #[serde(default)]
     pub burn_esi: bool,
+    /// Пара копий трюма свежая (копия «до» ≤ 15 мин до входа, «после» ≤ 5 мин после выхода, только этот
+    /// забег): рост зарядов/пасты/бустеров вошёл в лут. `false` — их рост считается перезарядкой.
+    #[serde(default)]
+    pub fresh: bool,
     /// Лут по копиям трюма, ещё не пришедший в снимках ассетов ESI: входит в итог дня, пока ESI его не
     /// подтвердит (тогда он уже в событиях учёта и второй раз не считается).
     #[serde(default)]
@@ -797,13 +814,16 @@ pub struct Settings {
 pub struct SystemsSettings {
     /// Собирать почасовую активность систем (публичный ESI, 2 запроса в час). По умолчанию да.
     pub collect: bool,
+    /// «Маршрут в игре»: кому из подключённых персонажей ставить маршрут (запомненный выбор); `None` — по
+    /// активному окну EVE / последнему активному по логам.
+    pub route_char: Option<u64>,
     #[serde(flatten)]
     pub query: crate::systems::SystemsQuery,
 }
 
 impl Default for SystemsSettings {
     fn default() -> Self {
-        Self { collect: true, query: Default::default() }
+        Self { collect: true, route_char: None, query: Default::default() }
     }
 }
 
@@ -827,6 +847,9 @@ pub struct MultiboxSettings {
     pub hide_inactive: bool,
     /// Сохранять пропорции окна EVE при изменении размера миниатюры.
     pub keep_ratio: bool,
+    /// Показывать миниатюры окон экрана входа / загрузки (заголовок «EVE», 0.5.1; по умолчанию нет): миниатюра
+    /// персонажа появляется, когда окно получило его имя, — сразу на его месте.
+    pub show_login: bool,
     /// Подписи (имя, цель, урон) и цветная рамка.
     pub labels: bool,
     /// Размер новой миниатюры, физ. пиксели.
@@ -852,6 +875,7 @@ impl Default for MultiboxSettings {
             hide_active: false,
             hide_inactive: true,
             keep_ratio: true,
+            show_login: false,
             labels: true,
             width: 320,
             height: 210,
@@ -869,9 +893,12 @@ impl MultiboxSettings {
     pub fn char(&self, name: &str) -> Option<&MultiboxChar> {
         self.chars.iter().find(|c| c.name.eq_ignore_ascii_case(name))
     }
-    /// Показывать ли миниатюру персонажа (по умолчанию да).
+    /// Показывать ли миниатюру персонажа (по умолчанию да); `None` — экран входа (по опции `show_login`).
     pub fn shows(&self, name: Option<&str>) -> bool {
-        name.and_then(|n| self.char(n)).is_none_or(|c| c.show)
+        match name {
+            Some(n) => self.char(n).is_none_or(|c| c.show),
+            None => self.show_login,
+        }
     }
 }
 

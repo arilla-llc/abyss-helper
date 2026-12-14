@@ -168,7 +168,7 @@ pub fn build_packet(run: &RunSummary, fit: Option<&Fit>, blocks: &ShareBlocks) -
 
     // группа: свои окна и/или другие игроки (ответ «сколько делили»)
     let own = run.group.as_ref().map(|g| g.run_ids.len().max(1)).unwrap_or(if run.group_id.is_some() { 2 } else { 1 }) as u32;
-    let size = run.party.as_ref().and_then(|x| x.size).unwrap_or(own).max(own).clamp(1, 50);
+    let size = run.party.as_ref().and_then(|x| x.size).map(crate::model::clamp_party).unwrap_or(own).max(own).clamp(1, 50);
     p.insert("group_size".into(), json!(size));
     let share = loot.and_then(|l| l.share).filter(|s| s.is_finite() && *s > 0.0 && *s <= 1.0).map(round3);
     p.insert("share".into(), json!(share));

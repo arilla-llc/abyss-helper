@@ -88,6 +88,7 @@ export default function MultiboxTab() {
                       <td className="mb-name">
                         <b>{i >= 0 && <span className="mb-ord num" data-testid="mb-ord">{i + 1}</span>}{w.name ?? t('mb.login')}</b>
                         <span className="muted">{w.name ? (w.char_id ? t('mb.logs_yes') : t('mb.logs_no')) : t('mb.login_desc')}</span>
+                        {!w.name && m.enabled && !m.show_login && <span className="muted" data-testid="mb-login-nothumb">{' · '}{t('mb.login_no_thumb')}</span>}
                         <div className="mb-chips">
                           {w.active && <span className="mb-chip on" data-testid="mb-active">{t('mb.active')}</span>}
                           {w.minimized && <span className="mb-chip">{t('mb.minimized')}</span>}
@@ -130,6 +131,7 @@ export default function MultiboxTab() {
             {([
               ['enabled', 'mb.opt_enabled'], ['labels', 'mb.opt_labels'], ['always_on_top', 'mb.opt_top'], ['locked', 'mb.opt_locked'],
               ['hide_active', 'mb.opt_hide_active'], ['hide_inactive', 'mb.opt_hide_inactive'], ['keep_ratio', 'mb.opt_ratio'],
+              ['show_login', 'mb.opt_show_login'],
             ] as const).map(([k, key]) => (
               <label className="toggle" key={k}>
                 <input type="checkbox" data-testid={`mb-opt-${k}`} checked={!!m[k]} disabled={!supported && k !== 'enabled'}

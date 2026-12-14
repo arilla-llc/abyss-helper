@@ -3,8 +3,8 @@
 // 2 запроса в час, почасовые снимки 30 дней. «Сколько пилотов в космосе / на станциях» ESI не отдаёт —
 // это нигде не обещаем, ориентир — прыжки. База, системы и своя история — только локально.
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
-import type { HourBucket, SystemHit, SystemHours, SystemRow, SystemsSettings, SystemsView } from '../types';
-import { getSettings, patchSettings, subscribeSystems, systemHours, systemsSearch, systemsView } from '../api';
+import type { HourBucket, RouteInfo, SystemHit, SystemHours, SystemRow, SystemsSettings, SystemsView } from '../types';
+import { getSettings, patchSettings, subscribeSystems, systemHours, systemsRoute, systemsRouteInfo, systemsSearch, systemsView } from '../api';
 import { IconAlert, IconGlobe, IconX } from '../icons';
 import { PageHead } from './MainWindow';
 import { intlLocale, rich, t, useLang } from '../i18n';
@@ -67,6 +67,35 @@ export default function SystemsTab() {
     patchSettings({ systems: next }).catch(() => {});
   };
 
+  // «Маршрут в игре»: кому ставить (несколько персонажей — выбор, запоминается), состояние последнего нажатия
+  const [route, setRoute] = useState<RouteInfo | null>(null);
+  const [who, setWho] = useState<number | null>(null);
+  const [rt, setRt] = useState<RouteState | null>(null);
+  const loadRoute = () => systemsRouteInfo().then((i) => { setRoute(i); setWho((w) => (w != null && i.chars.some((c) => c.char_id === w) ? w : i.default_id)); return i; }).catch(() => null);
+  useEffect(() => { loadRoute(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  const whoName = route?.chars.find((c) => c.char_id === who)?.name ?? '';
+  const pickWho = (id: number) => { setWho(id); setRt(null); save({ route_char: id }); };
+  /** Нажатие «Маршрут в игре»: один запрос ESI. Права ещё нет — сначала объяснить и спросить (`confirm`). */
+  const goRoute = async (sys: { id: number; name: string }, confirmed = false) => {
+    if (rt?.kind === 'busy') return;
+    const info = route ?? await loadRoute();
+    const id = who ?? info?.default_id ?? null;
+    const ch = info?.chars.find((c) => c.char_id === id);
+    if (!info || !ch) { setRt({ kind: 'need_esi', sys }); return; }
+    if (!ch.granted && !confirmed) { setRt({ kind: 'ask', sys, who: ch.name }); return; }
+    setRt({ kind: 'busy', sys, who: ch.name, login: !ch.granted });
+    try {
+      const d = await systemsRoute(sys.id, ch.char_id);
+      setRt({ kind: 'ok', sys, who: d.char_name || ch.name, logged: d.logged });
+      // выбор запомнен в Rust — держим локальную копию настроек в согласии
+      setWho(d.char_id);
+      setCfg((c) => (c ? { ...c, route_char: d.char_id } : c));
+    } catch (e) {
+      setRt({ kind: 'err', sys, who: ch.name, ...routeError(e) });
+    }
+    loadRoute();
+  };
+
   const rows = useMemo(() => [...(view?.rows ?? [])].sort((a, b) => compare(a, b, sort)), [view, sort]);
   const by = (key: SortKey) => setSort((s) => (s.key === key ? { key, dir: s.dir === 1 ? -1 : 1 } : { key, dir: key === 'name' || key === 'region' || key === 'jumps_from_base' ? 1 : -1 }));
 
@@ -122,10 +151,21 @@ export default function SystemsTab() {
             </span>
           )}
         </div>
+        {route && route.chars.length > 1 && (
+          <div className="sys-row sys-route-who" data-testid="sys-route-who">
+            <span className="sys-lbl">{t('sys.route_who')}</span>
+            <select className="input sys-sel" data-testid="sys-route-char" value={who ?? ''} onChange={(e) => pickWho(Number(e.target.value))}>
+              {route.chars.map((c) => <option key={c.char_id} value={c.char_id}>{c.name}</option>)}
+            </select>
+            <span className="muted">{t('sys.route_who_note')}</span>
+          </div>
+        )}
         {!cfg.collect && <div className="sys-note" data-testid="sys-collect-off"><IconAlert size={15} />{t('sys.collect_off')}</div>}
         {cfg.collect && cov && cov.jumps_24h + cov.jumps_7d === 0 && <div className="sys-note" data-testid="sys-no-history"><IconAlert size={15} />{t('sys.coverage_none')}</div>}
         {err && <div className="sys-note bad"><IconAlert size={15} />ESI: <span data-raw>{err}</span></div>}
       </section>
+
+      {rt && <RouteMsg rt={rt} onAllow={() => goRoute(rt.sys, true)} onClose={() => setRt(null)} />}
 
       {cfg.base == null ? (
         <div className="card empty sys-empty" data-testid="sys-pick-base"><IconGlobe size={18} />{t('sys.base_none')}</div>
@@ -143,7 +183,7 @@ export default function SystemsTab() {
                 <th colSpan={3}>{t('sys.grp_ships')}</th>
                 <th colSpan={2}>{t('sys.grp_pods')}</th>
                 <th colSpan={2} title={t('sys.npc_tip')}>{t('sys.grp_npc')}</th>
-                <th />
+                <th colSpan={2} />
               </tr>
               <tr>
                 <Th k="name" label={t('sys.col_system')} cls="l" />
@@ -161,11 +201,13 @@ export default function SystemsTab() {
                 <Th k="npc_1h" label={t('sys.sub_1h')} cls="g" title={t('sys.npc_tip')} />
                 <Th k="npc_24h" label={t('sys.sub_24h')} title={t('sys.npc_tip')} />
                 <Th k="calm" label={t('sys.col_calm')} title={t('sys.calm_tip')} cls="g" />
+                <th className="sys-act" aria-label={t('sys.route')} />
               </tr>
             </thead>
             <tbody>
               {rows.map((r) => (
-                <SysRow key={r.id} r={r} open={open === r.id} onClick={() => setOpen(open === r.id ? null : r.id)} />
+                <SysRow key={r.id} r={r} open={open === r.id} onClick={() => setOpen(open === r.id ? null : r.id)}
+                  onRoute={() => goRoute(r)} busy={rt?.kind === 'busy'} who={whoName} />
               ))}
             </tbody>
           </table>
@@ -191,7 +233,50 @@ function Toggle({ id, on, label, onChange }: { id: string; on: boolean; label: s
   );
 }
 
-function SysRow({ r, open, onClick }: { r: SystemRow; open: boolean; onClick: () => void }) {
+type Sys = { id: number; name: string };
+/** Состояние «Маршрут в игре» для последнего нажатия. */
+type RouteState =
+  | { kind: 'ask'; sys: Sys; who: string }                       // права ещё нет — объяснить и спросить
+  | { kind: 'busy'; sys: Sys; who: string; login: boolean }      // запрос (login — ждём вход EVE в браузере)
+  | { kind: 'ok'; sys: Sys; who: string; logged: boolean }
+  | { kind: 'err'; sys: Sys; who: string; code: string; raw: string | null }
+  | { kind: 'need_esi'; sys: Sys };
+
+const ROUTE_ERRORS = ['not_in_game', 'need_scope', 'network', 'rate_limited', 'bad_system', 'esi'];
+/** Код ошибки из Rust → ключ текста; `raw` — исходная часть (HTTP-код, текст входа) как есть. */
+export function routeError(e: unknown): { code: string; raw: string | null } {
+  const s = typeof e === 'string' ? e : e instanceof Error ? e.message : String(e);
+  const [code, ...rest] = s.split(': ');
+  return ROUTE_ERRORS.includes(code) ? { code, raw: rest.join(': ') || null } : { code: 'other', raw: s };
+}
+
+/** Строка состояния «Маршрут в игре» над таблицей: вопрос про право, ход, итог или понятная ошибка. */
+function RouteMsg({ rt, onAllow, onClose }: { rt: RouteState; onAllow: () => void; onClose: () => void }) {
+  const tone = rt.kind === 'ok' ? 'ok' : rt.kind === 'err' || rt.kind === 'need_esi' ? 'bad' : '';
+  return (
+    <div className={`sys-route-msg ${tone}`} data-testid="sys-route-msg" data-kind={rt.kind} data-code={rt.kind === 'err' ? rt.code : undefined} role="status">
+      {rt.kind === 'ask' && (
+        <>
+          <span>{rich('sys.route_ask', { who: rt.who, sys: rt.sys.name })}</span>
+          <span className="sys-route-btns">
+            <button className="btn primary sm" onClick={onAllow} data-testid="sys-route-allow">{t('sys.route_allow')}</button>
+            <button className="btn ghost sm" onClick={onClose} data-testid="sys-route-cancel">{t('sys.route_cancel')}</button>
+          </span>
+        </>
+      )}
+      {rt.kind === 'busy' && <span>{t(rt.login ? 'sys.route_login' : 'sys.route_busy', { sys: rt.sys.name, who: rt.who })}</span>}
+      {rt.kind === 'ok' && <span>{rt.logged && <>{t('sys.route_granted')} </>}{rich('sys.route_done', { sys: rt.sys.name, who: rt.who })}</span>}
+      {rt.kind === 'err' && <span>{t(`sys.route_err.${rt.code}`, { who: rt.who, sys: rt.sys.name })}{rt.raw && <span className="muted small" data-raw> ({rt.raw})</span>}</span>}
+      {rt.kind === 'need_esi' && <span>{t('sys.route_need_esi')}</span>}
+      {rt.kind !== 'ask' && rt.kind !== 'busy' && (
+        <button className="btn ghost sm icon" onClick={onClose} aria-label={t('common.close')} title={t('common.close')} data-testid="sys-route-close"><IconX size={13} /></button>
+      )}
+    </div>
+  );
+}
+
+function SysRow({ r, open, onClick, onRoute, busy, who }: { r: SystemRow; open: boolean; onClick: () => void; onRoute: () => void; busy: boolean; who: string }) {
+  const title = who ? t('sys.route_title', { name: r.name, who }) : t('sys.route_title_any', { name: r.name });
   return (
     <>
       <tr className={`sys-tr${open ? ' open' : ''}`} data-testid="sys-row" data-name={r.name} onClick={onClick}>
@@ -213,13 +298,32 @@ function SysRow({ r, open, onClick }: { r: SystemRow; open: boolean; onClick: ()
         <td className="num g">{num(r.npc_1h)}</td>
         <td className="num">{num(r.npc_24h)}</td>
         <td className="g"><Calm v={r.calm} /></td>
+        <td className="sys-act">
+          <button className="sys-route-btn" disabled={busy} title={title} aria-label={title} data-testid="sys-route"
+            onClick={(e) => { e.stopPropagation(); onRoute(); }}><IconRoute /></button>
+        </td>
       </tr>
       {open && (
         <tr className="sys-detail" data-testid="sys-detail">
-          <td colSpan={15}><HoursChart id={r.id} name={r.name} /></td>
+          <td colSpan={16}>
+            <div className="sys-detail-act">
+              <button className="btn sm" disabled={busy} onClick={onRoute} title={title} data-testid="sys-route-detail"><IconRoute />{t('sys.route')}</button>
+              {who && <span className="muted">{t('sys.route_for', { who })}</span>}
+            </div>
+            <HoursChart id={r.id} name={r.name} />
+          </td>
         </tr>
       )}
     </>
+  );
+}
+
+/** Значок «маршрут»: две точки и путь между ними. */
+function IconRoute() {
+  return (
+    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <circle cx="3.5" cy="12.5" r="1.7" /><circle cx="12.5" cy="3.5" r="1.7" /><path d="M5.2 12.5H10a2.4 2.4 0 0 0 0-4.8H6a2.4 2.4 0 0 1 0-4.8h4.8" />
+    </svg>
   );
 }
 

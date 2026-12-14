@@ -10,12 +10,15 @@
 // ?ask=split|party — вопрос оверлея о делёжке лута. ?toast=run|baseline|no_before|in_run — уведомление о копии трюма. ?esi=none — ни один персонаж не подключён к ESI,
 // ?esi=expired — у всех «вход устарел». Тиры: раньше T3/T4, последние дни — T5 Electrical.
 // ?lang=en|ru|… — язык интерфейса, ?theme=dark|light|system — тема главного окна (поверх сохранённых настроек).
+// «Маршрут в игре» («Системы»): первый раз у персонажа — «вход» с правом ставить маршрут; ?route=fail — персонаж
+// не в игре, ?route=net — нет связи, ?route=noscope — право не выдано. ?esi=two — оба персонажа с действующим входом.
 // Обмен результатами (мок сервера): ?share=on — обмен уже включён (Pilot-7F3A, статусы у нескольких забегов);
+// ?sharemode=off|always — режим при ?share=on (по умолчанию «спрашивать»);
 // ?share=fail — подключение не проходит; ?server=none — в сборке нет адреса сервера. В ?mock=idle|after с
 // ?share=on — вопрос «Поделиться забегом?» в оверлее (2 мин от «выхода»).
 
 import type {
-  ShareAnswer, ShareInfo, ShareStatus, SharingSettings, ShareAsk,
+  ShareAnswer, ShareBlocks, ShareInfo, ShareMode, SharePreview, ShareStatus, SharingSettings, ShareAsk, RouteDone, RouteInfo,
   Ask, CharLive, Consumable, CurrentFilament, Readiness, SupplyCheck, UseStat, DayStats, Enemy, MobRow, RoomThreat, ThreatKind, EsiAppInfo, EsiCharacter, Fit, FitModule, FitQty, FitRow, HistoryInfo, FilamentRow, ProfitBreakdown, ProfitDay, ProfitMode, ProfitSource, Stock, FilamentChoice, RunLoot, DayDetail, CargoOutcome, LiveRun, ProfitItem, ProfitReport, RoomSummary, RunSummary, Settings, Snapshot, Stats, TierSource, Verdict,
   CharCombat, EveWindow, MbState,
   SystemHit, SystemHours, SystemRow, SystemsQuery, SystemsView, SysStats,
@@ -1186,10 +1189,13 @@ export class MockBackend {
   /** «Поделиться забегом?» — как в Rust: обмен включён, режим «спрашивать», забег ≤ 2 мин назад, решения нет. */
   shareAsk(now: string, rl: RunSummary | null): ShareAsk | null {
     const sh = this.settings.sharing;
-    if (this.live || !rl || !sh?.enabled || sh.mode !== 'ask' || !this.share.ready()) return null;
+    if (this.live || !rl || !sh?.enabled || !this.share.ready()) return null;
     if (this.mode !== 'idle' && this.mode !== 'after') return null;
     const ago = 5 + this.tick; // «вышел» за 5 с до открытия окна
     if (ago >= 120 || this.share.st.statuses[rl.id]) return null;
+    // «Автоматически»: только что завершённый забег уходит сам, с блоками из настроек (как поток share-sync)
+    if (sh.mode === 'always') { this.share.auto([rl.id], sh.blocks); return null; }
+    if (sh.mode !== 'ask') return null;
     return { run_ids: [rl.id], chars: [rl.char_name], ended_at: addS(now, -ago), duration_s: rl.duration_s, ship_name: rl.ship_name ?? null, tier: rl.tier ?? null, weather: rl.weather };
   }
 
@@ -1217,7 +1223,8 @@ export class MockBackend {
     const r = HISTORY.find((x) => x.id === runId);
     if (!r) return;
     const list = r.group_id ? groupMembers(r.group_id) : [r];
-    list.forEach((m) => { m.party = { ...(m.party ?? { others: [], sources: [] }), size }; applyShare(m); });
+    const capped = size == null ? null : Math.min(3, Math.max(1, size)); // как clamp_party в ядре
+    list.forEach((m) => { m.party = { ...(m.party ?? { others: [], sources: [] }), size: capped }; applyShare(m); });
   }
 
   runs(limit: number, offset: number, charId?: number, tier?: number): RunSummary[] {
@@ -1273,6 +1280,7 @@ export class MockBackend {
     const q = new URLSearchParams(location.search).get('esi');
     if (q === 'none') this.esi = [];
     if (q === 'expired') this.esi = this.esi.map((c) => ({ ...c, next_sync: null, error: 'вход устарел — нажмите «Войти через EVE» заново' }));
+    if (q === 'two') this.esi = this.esi.map((c) => ({ ...c, scopes: [...this.esi[0].scopes], error: null, next_sync: addS(BASE_NOW, 37 * 60) }));
     return q;
   })();
 
@@ -1349,13 +1357,42 @@ export class MockBackend {
     return first;
   }
 
+  // ── «Маршрут в игре» ──
+  /** Кому ставить маршрут: запомненный выбор, иначе «активное окно EVE» — в демо первый персонаж. */
+  routeInfo(): RouteInfo {
+    const chars = this.esi.filter((c) => !c.error).map((c) => ({ char_id: c.char_id, name: c.name, granted: !!localStorage.getItem(`mock-route-scope:${c.char_id}`) }));
+    const saved = this.settings.systems?.route_char ?? null;
+    return { chars, default_id: chars.find((c) => c.char_id === saved)?.char_id ?? chars[0]?.char_id ?? null };
+  }
+  /** Один «запрос ESI» на вызов (счётчик `__abyssRouteCalls`); первый раз у персонажа — «вход» с правом. */
+  async route(systemId: number, charId: number): Promise<RouteDone> {
+    await new Promise((r) => setTimeout(r, 250));
+    const q = new URLSearchParams(location.search).get('route');
+    const ch = this.esi.find((c) => c.char_id === charId && !c.error);
+    const sys = SYS.get(systemId);
+    if (!sys) throw 'bad_system';
+    if (!ch) throw 'esi: not connected';
+    if (q === 'noscope') throw 'need_scope';
+    const key = `mock-route-scope:${charId}`;
+    const logged = !localStorage.getItem(key);
+    localStorage.setItem(key, '1');
+    const w = window as unknown as { __abyssRouteCalls?: { systemId: number; charId: number }[] };
+    (w.__abyssRouteCalls ??= []).push({ systemId, charId });
+    if (q === 'fail') throw 'not_in_game: HTTP 504';
+    if (q === 'net') throw 'network: connection refused';
+    this.saveSettings({ ...this.settings, systems: { ...(this.settings.systems ?? structuredClone(DEFAULT_SYSTEMS)), route_char: charId } });
+    return { logged, char_id: charId, char_name: ch.name, system: sys.name };
+  }
+
   mbState(): MbState {
     const q = new URLSearchParams(location.search).get('mb');
     const m = normalizeMb(this.settings.multibox);
     if (q === 'unsupported') return { supported: false, enabled: m.enabled, windows: [], foreground: 'other', opacity: m.opacity, labels: m.labels, locked: m.locked, hotkey_errors: [] };
     const on = m.enabled || q === 'on';
     const fight = q !== 'calm';
-    const shows = (n: string | null) => !n || (m.chars.find((c) => c.name.toLowerCase() === n.toLowerCase())?.show ?? true);
+    // экран входа — только с опцией «Показывать окна экрана входа» (0.5.1; `?mblogin=1` — для миниатюры в e2e)
+    const login = m.show_login || new URLSearchParams(location.search).get('mblogin') === '1';
+    const shows = (n: string | null) => (n ? (m.chars.find((c) => c.name.toLowerCase() === n.toLowerCase())?.show ?? true) : login);
     const cycle = cycleList(m.order, MB_WINDOWS.flatMap((w) => (w.name ? [w.name] : [])));
     const windows: EveWindow[] = MB_WINDOWS.map((w) => {
       const combat = fight ? mbCombat(w.name, this.mbTick) : null;
@@ -1514,6 +1551,7 @@ const TAKEN = ['taken name', 'riven exiles'];
 type MockShareState = {
   connected: boolean; pseudonym: string; display_name: string | null; char_id: number | null; char_name: string | null;
   connected_at: string | null; reconnect: boolean; statuses: Record<string, ShareStatus>; server_runs: string[];
+  sent_blocks?: Record<string, ShareBlocks>; // блоки ручной отправки по забегам
 };
 
 /** Сервер и очередь в демо: состояние в localStorage (общее для окна-оверлея и главного окна). */
@@ -1535,7 +1573,8 @@ export class MockShare {
       if (ids[7]) this.st.statuses[ids[7]] = { status: 'error', error: 'server: HTTP 422 invalid payload (rooms[0].duration_s: must be 0..1500)', sent: false };
       if (ids[8]) this.st.statuses[ids[8]] = { status: 'declined', error: null, sent: false };
       this.st.server_runs = ids.slice(1, 6);
-      this.setSharing({ enabled: true });
+      const m = new URLSearchParams(location.search).get('sharemode');
+      this.setSharing({ enabled: true, ...(m === 'off' || m === 'always' || m === 'ask' ? { mode: m } : {}) });
       this.save();
     }
     window.addEventListener('storage', (e) => {
@@ -1569,14 +1608,14 @@ export class MockShare {
       last_error: null, last_sent_at: null,
     };
   }
-  async connect(charId: number): Promise<ShareInfo> {
+  async connect(charId: number, mode?: ShareMode): Promise<ShareInfo> {
     await new Promise((r) => setTimeout(r, 400));
     if (!this.url()) throw 'no_server';
     if (new URLSearchParams(location.search).get('share') === 'fail') throw 'unauthorized: token expired';
     const ch = this.b.esiChars().find((c) => c.char_id === charId);
     if (!ch) throw 'esi: not connected';
     this.st = { ...this.st, connected: true, reconnect: false, char_id: charId, char_name: ch.name, connected_at: this.b.now() };
-    this.setSharing({ enabled: true, display_name: this.st.display_name });
+    this.setSharing({ enabled: true, display_name: this.st.display_name, ...(mode ? { mode } : {}) });
     this.save();
     return this.info();
   }
@@ -1622,6 +1661,54 @@ export class MockShare {
     }
     if (!this.ready()) throw 'not_connected';
     if (a === 'always') this.setSharing({ mode: 'always' });
+    this.queue(ids);
+  }
+  /** Пакет забега как `share::build_packet` в ядре (упрощённо): без систем, имён и точного времени. */
+  preview(runId: string, blocks: ShareBlocks): SharePreview {
+    const r = HISTORY.find((x) => x.id === runId);
+    if (!r || r.status === 'active' || !r.ended_at) throw 'not_shareable';
+    const fit = blocks.fit && r.fit_hash ? this.b.fit(r.fit_hash) : null;
+    const l = blocks.loot && r.loot && r.loot.attribution !== 'pending' ? r.loot : null;
+    const own = r.group?.run_ids.length ?? 1;
+    const packet: Record<string, unknown> = {
+      run_uuid: r.id, started_hour: r.started_at.slice(0, 13) + ':00:00Z', duration_s: Math.min(1500, r.duration_s), status: r.status,
+      tier: r.tier ?? null, weather: r.weather, weather_level: r.weather_level ?? null, ship_type_id: r.ship_type_id ?? null, ship_name: r.ship_name ?? null,
+      rooms: r.rooms.map((room) => ({
+        idx: room.idx, spawn: room.spawn, duration_s: room.duration_s,
+        ...(blocks.combat ? {
+          dmg_out: room.dmg_out, dmg_in: room.dmg_in,
+          threats: (room.threats ?? []).filter((t) => t.source === 'log').map((t) => ({ kind: t.kind, source: t.source, mobs: t.mobs.map((m) => ({ name: m.name, count: m.count, amount: m.amount })) })),
+          enemies: (room.enemy_stats ?? []).map((e) => ({ name: e.name, family: e.family, dmg_in: e.dmg_in, dmg_out: e.dmg_out, neut_gj: e.neut_gj, scrams: e.scrams })),
+        } : {}),
+      })),
+      fit: fit ? {
+        fit_hash: fit.fit_hash.toLowerCase(), ship_type_id: fit.ship_type_id, ship_name: fit.ship_name,
+        high: fit.high, med: fit.med, low: fit.low, rig: fit.rig, subsystem: fit.subsystem, drones: fit.drones, cargo_summary: fit.cargo_summary, eft: fit.eft,
+      } : null,
+      loot: l ? {
+        items: l.items.map((i) => ({ type_id: i.type_id, name: i.name, qty: i.qty, isk: i.isk == null ? null : Math.round(i.isk), mutated: !!i.mutated })),
+        isk_loot: Math.round(l.isk_loot), isk_burned: Math.round(l.isk_burned), isk_supplies: Math.round(l.isk_supplies ?? 0), source: l.attribution,
+      } : null,
+      group_size: Math.max(own, Math.min(3, r.party?.size ?? own)),
+      share: l?.share ?? null,
+      client_version: '0.6.0',
+    };
+    return { packet };
+  }
+  /** Ручная отправка с блоками для этих забегов: выбор запоминается (`sent_blocks`) — как `share_queue.blocks`. */
+  async send(ids: string[], blocks: ShareBlocks) {
+    if (!this.url()) throw 'no_server';
+    if (!this.ready()) throw 'not_connected';
+    ids.forEach((id) => this.preview(id, blocks));
+    this.st.sent_blocks = { ...(this.st.sent_blocks ?? {}), ...Object.fromEntries(ids.map((id) => [id, { ...blocks }])) };
+    this.queue(ids);
+  }
+  /** Режим «Автоматически»: забег ставится в очередь сам, с блоками из настроек. */
+  auto(ids: string[], blocks: ShareBlocks) {
+    this.st.sent_blocks = { ...(this.st.sent_blocks ?? {}), ...Object.fromEntries(ids.map((id) => [id, { ...blocks }])) };
+    this.queue(ids);
+  }
+  private queue(ids: string[]) {
     ids.forEach((id) => { this.st.statuses[id] = { status: 'queued', error: null, sent: false }; });
     this.save();
     // «фоновый поток»: через секунду — отправлено

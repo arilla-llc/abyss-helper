@@ -175,4 +175,118 @@ test.describe('Системы', () => {
     await page.getByTestId('sys-collect').locator('..').click();
     await expect(page.getByTestId('sys-collect-off')).toContainText('Сбор активности выключен');
   });
+
+  test('«Маршрут в игре»: первый раз — отдельное право (вопрос → вход), дальше сразу; один запрос на нажатие', async ({ page }) => {
+    await openMain(page, 'systems');
+    await pickBase(page, 'dod', 'Dodixie');
+    const calls = () => page.evaluate(() => (window as any).__abyssRouteCalls ?? []);
+    const msg = page.getByTestId('sys-route-msg');
+    const btn = row(page, 'Botane').getByTestId('sys-route');
+    await expect(btn).toHaveAttribute('title', 'Проложить маршрут до Botane в клиенте EVE (Main Pilot)');
+    // один персонаж с действующим входом — выбора нет
+    await expect(page.getByTestId('sys-route-who')).toHaveCount(0);
+    // кнопка в строке не раскрывает карточку; права ещё нет — сначала объяснение, запроса нет
+    await btn.click();
+    await expect(page.getByTestId('sys-detail')).toHaveCount(0);
+    await expect(msg).toHaveAttribute('data-kind', 'ask');
+    await expect(msg).toContainText('Нужно отдельное право EVE — «ставить точку маршрута»');
+    await expect(msg.locator('code')).toHaveText('esi-ui.write_waypoint.v1');
+    await expect(msg).toContainText('Откроется страница входа EVE для Main Pilot');
+    await expect(msg).toContainText('умеет только ставить маршрут');
+    expect(await calls()).toEqual([]);
+    // «Отмена» — ничего не произошло
+    await msg.getByTestId('sys-route-cancel').click();
+    await expect(msg).toHaveCount(0);
+    expect(await calls()).toEqual([]);
+    // «Продолжить» — вход с правом и маршрут: ровно один запрос
+    await btn.click();
+    await msg.getByTestId('sys-route-allow').click();
+    await expect(msg).toHaveAttribute('data-kind', 'ok');
+    await expect(msg).toContainText('Право выдано.');
+    await expect(msg).toContainText('Маршрут до Botane отправлен в клиент EVE — Main Pilot.');
+    const first = await calls();
+    expect(first).toHaveLength(1);
+    expect(first[0].systemId).toBeGreaterThan(30000000);
+    // дальше — сразу, без вопроса; из раскрытой карточки — та же кнопка с подписью
+    await row(page, 'Botane').click();
+    const det = page.getByTestId('sys-detail');
+    await expect(det.getByTestId('sys-route-detail')).toHaveText('Маршрут в игре');
+    await expect(det).toContainText('для Main Pilot');
+    await det.getByTestId('sys-route-detail').click();
+    await expect(msg).toHaveAttribute('data-kind', 'ok');
+    await expect(msg).not.toContainText('Право выдано.');
+    expect(await calls()).toHaveLength(2);
+    expect((await calls())[1]).toEqual(first[0]);
+    // другая система — другой id, по-прежнему один запрос на нажатие
+    await row(page, 'Dodixie').getByTestId('sys-route').click();
+    await expect(msg).toContainText('Маршрут до Dodixie отправлен');
+    const all = await calls();
+    expect(all).toHaveLength(3);
+    expect(all[2].systemId).not.toBe(first[0].systemId);
+    await msg.getByTestId('sys-route-close').click();
+    await expect(msg).toHaveCount(0);
+    // выбор персонажа запомнен в настройках
+    expect(await page.evaluate(() => JSON.parse(localStorage.getItem('mock-settings')!).systems.route_char)).toBe(all[0].charId);
+  });
+
+  test('«Маршрут в игре»: несколько персонажей (?esi=two) — выбор, кому ставить, запоминается', async ({ page }) => {
+    await openMain(page, 'systems', 'esi=two');
+    await pickBase(page, 'dod', 'Dodixie');
+    const who = page.getByTestId('sys-route-char');
+    await expect(page.getByTestId('sys-route-who')).toContainText('Маршрут ставить');
+    await expect(who.locator('option')).toHaveText(['Main Pilot', 'Alt Pilot']);
+    // по умолчанию — «активное окно EVE» (в демо первый персонаж)
+    await expect(who.locator('option:checked')).toHaveText('Main Pilot');
+    await who.selectOption({ label: 'Alt Pilot' });
+    await expect(row(page, 'Botane').getByTestId('sys-route')).toHaveAttribute('title', /\(Alt Pilot\)$/);
+    await row(page, 'Botane').getByTestId('sys-route').click();
+    const msg = page.getByTestId('sys-route-msg');
+    await expect(msg).toContainText('Откроется страница входа EVE для Alt Pilot');
+    await msg.getByTestId('sys-route-allow').click();
+    await expect(msg).toContainText('отправлен в клиент EVE — Alt Pilot');
+    const calls = await page.evaluate(() => (window as any).__abyssRouteCalls);
+    expect(calls).toHaveLength(1);
+    // выбор запомнен: после перезагрузки — снова Alt, и право у него уже есть (без вопроса)
+    await page.reload();
+    await expect(page.getByTestId('sys-route-char').locator('option:checked')).toHaveText('Alt Pilot');
+    await row(page, 'Dodixie').getByTestId('sys-route').click();
+    await expect(page.getByTestId('sys-route-msg')).toHaveAttribute('data-kind', 'ok');
+    // у Main права ещё нет — для него снова вопрос
+    await page.getByTestId('sys-route-char').selectOption({ label: 'Main Pilot' });
+    await row(page, 'Dodixie').getByTestId('sys-route').click();
+    await expect(page.getByTestId('sys-route-msg')).toHaveAttribute('data-kind', 'ask');
+  });
+
+  test('«Маршрут в игре»: понятные ошибки — персонаж не в игре, нет права, сеть, EVE не подключён', async ({ page }) => {
+    const go = async (q: string) => {
+      await openMain(page, 'systems', q);
+      if (!(await page.getByTestId('sys-base').count())) await pickBase(page, 'dod', 'Dodixie');
+      await row(page, 'Botane').getByTestId('sys-route').click();
+      const msg = page.getByTestId('sys-route-msg');
+      if ((await msg.getAttribute('data-kind')) === 'ask') await msg.getByTestId('sys-route-allow').click();
+      return msg;
+    };
+    let msg = await go('route=fail');
+    await expect(msg).toHaveAttribute('data-code', 'not_in_game');
+    await expect(msg).toContainText('Main Pilot сейчас не в игре (или клиент ещё не вошёл) — маршрут ставится только в запущенный клиент');
+    await expect(msg).toContainText('HTTP 504');
+    msg = await go('route=net');
+    await expect(msg).toHaveAttribute('data-code', 'network');
+    await expect(msg).toContainText('Нет связи с EVE ESI');
+    await expect(msg).toContainText('connection refused');
+    msg = await go('route=noscope');
+    await expect(msg).toHaveAttribute('data-code', 'need_scope');
+    await expect(msg).toContainText('Нет права ставить маршрут — нажмите ещё раз и разрешите его при входе EVE');
+    // ошибка — тоже ровно один запрос, без повторов (noscope до запроса не доходит)
+    await openMain(page, 'systems', 'route=fail');
+    await row(page, 'Botane').getByTestId('sys-route').click();
+    await expect(page.getByTestId('sys-route-msg')).toHaveAttribute('data-kind', 'err');
+    expect(await page.evaluate(() => (window as any).__abyssRouteCalls.length)).toBe(1);
+    // EVE не подключён — подсказка войти, запроса нет
+    await openMain(page, 'systems', 'esi=none');
+    await row(page, 'Botane').getByTestId('sys-route').click();
+    await expect(page.getByTestId('sys-route-msg')).toHaveAttribute('data-kind', 'need_esi');
+    await expect(page.getByTestId('sys-route-msg')).toContainText('сначала войдите через EVE');
+    expect(await page.evaluate(() => (window as any).__abyssRouteCalls ?? [])).toEqual([]);
+  });
 });

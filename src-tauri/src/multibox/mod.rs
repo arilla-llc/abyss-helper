@@ -18,8 +18,11 @@
 //!   подписи (имя, цель, урон) — в полосах сверху/снизу, рамка — вокруг; мышь получает HTML: клик —
 //!   `mb_thumb_click`, перетаскивание — `mb_thumb_drag`, угол — `mb_thumb_resize`;
 //! - место и размер миниатюр — `multibox_layout.json` по имени персонажа, физ. px экрана (пишет только Rust, только
-//!   то, что двигал пользователь); остальные — авто-раскладка рядом в порядке круга; смена порядка меняет миниатюры
-//!   местами (`mb::reorder_layout`). Опции на место/размер не влияют (`mb::arrange` их не принимает);
+//!   то, что двигал пользователь); остальные — авто-слоты рядом (`mb::place`: своя миниатюра остаётся в своём слоте,
+//!   новая — в первый свободный по порядку, без прыжков); смена порядка меняет миниатюры местами
+//!   (`mb::reorder_layout` / `mb::reorder_slots`). Опции на место/размер не влияют;
+//! - окна экрана входа / загрузки («EVE») миниатюрой по умолчанию не показываются (`show_login`); получив имя
+//!   персонажа, окно сразу показывается на его сохранённом месте или в свободном слоте;
 //! - после создания окном-хостом управляет только Win32 (место, «поверх», видимость) — сеттеры tao не вызываются.
 //! Не Windows: `platform` = заглушка (`supported = false`), окна не ищутся, миниатюр и хоткеев нет.
 
@@ -130,6 +133,11 @@ struct Inner {
     layout: HashMap<String, Rect>,
     /// Персонажи миниатюр в порядке круга на прошлом проходе — чтобы заметить смену порядка.
     last_names: Option<Vec<String>>,
+    /// Авто-слоты миниатюр без сохранённого места (метка окна → номер слота `mb::default_rect`): миниатюра стоит в
+    /// своём слоте, пока не уйдёт, — появление других окон и вход персонажа её не двигают (`mb::place`).
+    slots: HashMap<String, usize>,
+    /// Где стоят миниатюры персонажей сейчас (имя в нижнем регистре → место) — для обмена мест при смене порядка.
+    last_rects: HashMap<String, Rect>,
     /// Персонажи логов (id, имя) — последний удачный опрос (движок бывает занят разбором логов).
     chars: Vec<(u64, String, Option<mb::CharCombat>)>,
     /// Последнее «настоящее» переднее окно (`eve`/`ours`/`other`) — пока активно системное (трей, меню, Alt+Tab).
@@ -138,6 +146,8 @@ struct Inner {
     last_fg_id: u64,
     last_fg_kind: &'static str,
     ticks: u64,
+    /// Персонаж окна EVE, которое было активно последним (сейчас или до перехода в другое окно).
+    last_eve_char: Option<u64>,
 }
 
 pub struct Multibox {
@@ -410,6 +420,10 @@ fn tick(app: &AppHandle) {
     }
     // окна в порядке круга (экран входа — в конце)
     windows.sort_by_key(|w| (w.order.unwrap_or(u32::MAX), w.id));
+    // чьё окно EVE активно — запомнить («Маршрут в игре»: кому ставить по умолчанию)
+    if let Some(id) = windows.iter().find(|w| w.active).and_then(|w| w.char_id) {
+        lock(&mbx.inner).last_eve_char = Some(id);
+    }
 
     // какие миниатюры нужны (в порядке круга) и видимы ли
     let want: Vec<(String, &EveWindow, bool)> = if supported && s.enabled {
@@ -444,23 +458,47 @@ fn tick(app: &AppHandle) {
     let mon = primary_rect(app);
     let (tw, th) = (s.width as i32, s.height as i32);
     let want_names: Vec<String> = want.iter().filter_map(|w| w.1.name.clone()).collect();
-    let layout = {
+    let (layout, prev_slots) = {
         let mut g = lock(&mbx.inner);
-        if let Some(prev) = g.last_names.as_ref() {
-            if let Some(next) = mb::reorder_layout(prev, &want_names, &g.layout, tw, th, mon) {
+        if let Some(prev) = g.last_names.clone() {
+            if let Some(next) = mb::reorder_layout(&prev, &want_names, &g.layout, &g.last_rects) {
                 g.layout = next;
                 let l = g.layout.clone();
                 mbx.save_layout(&l);
+            } else {
+                // никто не двигался вручную — меняются авто-слоты
+                let by_name: HashMap<String, usize> = want
+                    .iter()
+                    .filter_map(|w| Some((layout_key(w.1.name.as_deref()?), *g.slots.get(&w.0)?)))
+                    .collect();
+                if let Some(next) = mb::reorder_slots(&prev, &want_names, &by_name) {
+                    for w in &want {
+                        if let Some(sl) = w.1.name.as_deref().and_then(|n| next.get(&layout_key(n))) {
+                            g.slots.insert(w.0.clone(), *sl);
+                        }
+                    }
+                }
             }
         }
         if supported && s.enabled {
             g.last_names = Some(want_names);
         }
-        g.layout.clone()
+        (g.layout.clone(), g.slots.clone())
     };
-    // места: сохранённые (если монитор на месте) или авто-раскладка по порядку; от опций не зависят
+    // места: сохранённое место персонажа (если монитор на месте), иначе свой авто-слот (новая — первый свободный);
+    // от опций не зависят; окно экрана входа, получившее имя, переезжает только на сохранённое место персонажа
     let visible_layout: HashMap<String, Rect> = layout.into_iter().filter(|(_, r)| on_screen(app, *r)).collect();
-    let targets = mb::arrange(&want.iter().map(|w| w.1.name.clone()).collect::<Vec<_>>(), &visible_layout, tw, th, mon);
+    let items: Vec<(String, Option<String>)> = want.iter().map(|w| (w.0.clone(), w.1.name.clone())).collect();
+    let (targets, slots) = mb::place(&items, &visible_layout, &prev_slots, tw, th, mon);
+    {
+        let mut g = lock(&mbx.inner);
+        g.slots = slots;
+        g.last_rects = want
+            .iter()
+            .zip(targets.iter())
+            .filter_map(|(w, r)| Some((layout_key(w.1.name.as_deref()?), *r)))
+            .collect();
+    }
 
     // создать новые (без блокировки)
     let missing: Vec<(usize, String, u64, Option<String>)> = {
@@ -648,6 +686,11 @@ fn thumb_of(app: &AppHandle, label: &str) -> Result<u64, String> {
     g.thumbs.get(label).map(|t| t.src).ok_or_else(|| "not_thumb".into())
 }
 
+/// Персонаж (из логов) окна EVE, которое активно сейчас или было активно последним; `None` — не Windows / не было.
+pub fn last_eve_char(app: &AppHandle) -> Option<u64> {
+    lock(&app.state::<Multibox>().inner).last_eve_char
+}
+
 /// Состояние мультибокса (то же, что событие `mb_state`).
 #[tauri::command]
 pub fn mb_state(app: AppHandle) -> MbState {
@@ -677,6 +720,8 @@ pub fn mb_reset_layout(app: AppHandle) -> Result<(), String> {
     let mut g = lock(&mbx.inner);
     g.layout.clear();
     g.pending.clear();
+    // авто-слоты заново по порядку круга
+    g.slots.clear();
     drop(g);
     mbx.save_layout(&HashMap::new());
     Ok(())

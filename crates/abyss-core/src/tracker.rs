@@ -496,6 +496,11 @@ impl Tracker {
         out
     }
 
+    /// Когда клиент каждого персонажа последний раз писал логи (UTC) — «последний активный».
+    pub fn last_seen(&self) -> Vec<(u64, NaiveDateTime)> {
+        self.chars.iter().filter_map(|(id, ch)| Some((*id, ch.last_seen?))).collect()
+    }
+
     /// Имена своих персонажей (из шапок логов).
     fn own_names(&self) -> HashSet<String> {
         self.chars.values().filter_map(|c| c.name.clone()).collect()

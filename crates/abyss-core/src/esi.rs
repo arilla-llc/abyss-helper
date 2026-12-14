@@ -31,8 +31,43 @@ pub const SCOPES: &[&str] = &[SCOPE_ASSETS, SCOPE_WALLET, SCOPE_KILLMAILS, SCOPE
 /// Открыть окно в клиенте игры («Поддержать ISK» → информация о персонаже донатов). Опциональное: не входит
 /// в основной вход, запрашивается отдельным (инкрементальным) входом при первом нажатии «Открыть в игре».
 pub const SCOPE_UI_OPEN: &str = "esi-ui.open_window.v1";
+/// Поставить точку маршрута в клиенте игры («Системы» → «Маршрут в игре»). Единственное право «на запись», и
+/// оно умеет только это: ничего не двигает, не тратит и не читает. Опциональное: запрашивается отдельным
+/// (инкрементальным) входом при первом нажатии «Маршрут в игре».
+pub const SCOPE_UI_WAYPOINT: &str = "esi-ui.write_waypoint.v1";
 /// Опциональные права (запрашиваются только по действию пользователя).
-pub const OPTIONAL_SCOPES: &[&str] = &[SCOPE_UI_OPEN];
+pub const OPTIONAL_SCOPES: &[&str] = &[SCOPE_UI_OPEN, SCOPE_UI_WAYPOINT];
+
+/// Адрес запроса «проложить маршрут до системы»: прежние точки маршрута сбрасываются, новая — в конец.
+pub fn waypoint_url(base: &str, system_id: u32) -> String {
+    format!("{base}/ui/autopilot/waypoint/?destination_id={system_id}&clear_other_waypoints=true&add_to_beginning=false")
+}
+
+/// Проложить маршрут в клиенте EVE персонажа, чей `token` (право [`SCOPE_UI_WAYPOINT`]): ровно один запрос
+/// `POST /ui/autopilot/waypoint/`, без повторов. Ошибки (коды для интерфейса): `need_scope` — токен без права
+/// (401/403), `bad_system` — ESI не принял систему (400/404/422), `rate_limited` — лимит ESI (420/429),
+/// `not_in_game: HTTP N` — клиент игры не ответил (персонаж не в игре), `network: …` — нет связи.
+pub fn set_waypoint(http: &dyn Http, base: &str, token: &str, system_id: u32) -> Result<(), String> {
+    let r = http.post_json(&waypoint_url(base, system_id), "", Some(token)).map_err(|e| format!("network: {e}"))?;
+    match r.status {
+        200..=299 => Ok(()),
+        401 | 403 => Err("need_scope".into()),
+        400 | 404 | 422 => Err(format!("bad_system: HTTP {}", r.status)),
+        420 | 429 => Err("rate_limited".into()),
+        s => Err(format!("not_in_game: HTTP {s}")),
+    }
+}
+
+/// Кому ставить маршрут по умолчанию из подключённых персонажей `connected` (в порядке списка): запомненный
+/// выбор → персонаж активного (последнего активного) окна EVE → тот, чей клиент последним писал логи → первый.
+pub fn pick_route_char(connected: &[u64], saved: Option<u64>, active_window: Option<u64>, last_seen: &[(u64, chrono::NaiveDateTime)]) -> Option<u64> {
+    let ok = |id: &u64| connected.contains(id);
+    saved
+        .filter(ok)
+        .or(active_window.filter(ok))
+        .or_else(|| last_seen.iter().filter(|(id, _)| ok(id)).max_by_key(|(_, t)| *t).map(|(id, _)| *id))
+        .or(connected.first().copied())
+}
 
 /// Ответ HTTP. Имена заголовков — в нижнем регистре.
 #[derive(Debug, Clone, Default)]

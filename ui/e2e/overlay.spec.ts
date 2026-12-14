@@ -178,6 +178,8 @@ test.describe('оверлей', () => {
     const ask = page.locator('.ov-ask');
     await expect(ask).toContainText('Сколько человек делили лут');
     await expect(ask).toContainText('Other Pilot');
+    // в абисс входит максимум 3 корабля — вариантов «4» и «5» нет
+    await expect(ask.locator('.ov-ask-btn')).toHaveText(['1', '2', '3']);
     await ask.getByRole('button', { name: '3', exact: true }).click();
     await expect(ask).toBeHidden();
   });

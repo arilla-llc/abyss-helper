@@ -177,8 +177,10 @@ test.describe('«Забеги»', () => {
     // лут забега
     await expect(detail.locator('.rd-loot .loot-items .li-row').first()).toBeVisible();
 
-    // доля: делили на троих
+    // доля: в абисс входит максимум 3 корабля — варианты только 1, 2, 3; делили на троих
     const share = detail.locator('.rd-share');
+    await expect(share).toContainText('Делили лут');
+    await expect(share.locator('.seg-mini button')).toHaveText(['1', '2', '3']);
     await share.locator('.seg-mini button', { hasText: '3' }).click();
     await expect(share.locator('.share-tag')).toHaveText('ваша доля 1/3');
     await expect(row.locator('.share-mark')).toHaveText('1/3');

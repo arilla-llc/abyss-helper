@@ -375,14 +375,115 @@ pub fn snap_height(win_w: i32, win_h: i32, slot_w: i32, slot_h: i32, src_w: i32,
     ((sw as f64) * src_h as f64 / src_w as f64).round() as i32 + extra_h
 }
 
-/// Место новой миниатюры номер `i` (с 0): ряд сверху монитора, справа от оверлея (оверлей — у левого края),
-/// перенос на следующий ряд, если не помещается.
+/// Отступ авто-раскладки от края рабочей области и между миниатюрами, физ. px.
+pub const GAP: i32 = 8;
+/// Авто-раскладка начинается правее оверлея (он по умолчанию у левого края), физ. px.
+pub const OVERLAY_W: i32 = 420;
+/// Сдвиг следующего «слоя», когда сетка заполнена (миниатюр больше, чем помещается), физ. px.
+pub const CASCADE: i32 = 24;
+
+/// Сетка авто-раскладки в рабочей области монитора `mon` (без панели задач): левый край, колонок, строк.
+/// Колонки — правее оверлея; не помещается там ни одна — от левого края.
+fn grid(w: i32, h: i32, mon: Rect) -> (i32, i32, i32) {
+    let right = mon.x + mon.w - GAP;
+    let (left, avail) = if right - (mon.x + OVERLAY_W) >= w { (mon.x + OVERLAY_W, right - mon.x - OVERLAY_W) } else { (mon.x + GAP, mon.w - 2 * GAP) };
+    let cols = ((avail + GAP) / (w + GAP).max(1)).max(1);
+    let rows = (mon.h / (h + GAP).max(1)).max(1);
+    (left, cols, rows)
+}
+
+/// Сколько миниатюр помещается в авто-раскладку без наложения.
+pub fn grid_capacity(w: i32, h: i32, mon: Rect) -> usize {
+    let (_, c, r) = grid(w, h, mon);
+    (c * r) as usize
+}
+
+/// Место авто-слота номер `i` (с 0): ряды сверху рабочей области монитора, правее оверлея (оверлей — у левого
+/// края), слева направо, затем следующий ряд. Сетка заполнена — следующий «слой» той же сетки со сдвигом
+/// [`CASCADE`] (миниатюр может быть сколько угодно). Миниатюра никогда не выходит за рабочую область (если
+/// она сама не больше её — тогда прижата к левому верхнему углу).
 pub fn default_rect(i: usize, w: i32, h: i32, mon: Rect) -> Rect {
-    let gap = 8;
-    let left = mon.x + 420;
-    let per_row = (((mon.w - 420 - gap).max(w + gap)) / (w + gap)).max(1) as usize;
-    let (row, col) = (i / per_row, i % per_row);
-    Rect { x: left + col as i32 * (w + gap), y: mon.y + gap + row as i32 * (h + gap), w, h }
+    let (left, cols, rows) = grid(w, h, mon);
+    let cap = (cols * rows) as usize;
+    let (layer, j) = ((i / cap) as i32, i % cap);
+    let (row, col) = (j as i32 / cols, j as i32 % cols);
+    // сдвиг слоя — в пределах свободного места справа/снизу от сетки (по кругу), чтобы слои не уходили за экран
+    let room_x = mon.x + mon.w - (left + (cols - 1) * (w + GAP) + w);
+    let room_y = mon.y + mon.h - (mon.y + GAP + (rows - 1) * (h + GAP) + h);
+    let room = (room_x.min(room_y) + GAP).max(1);
+    let off = (layer * CASCADE) % room;
+    let x = left + col * (w + GAP) + off;
+    let y = mon.y + GAP + row * (h + GAP) + off;
+    let x = x.min(mon.x + mon.w - w).max(mon.x);
+    let y = y.min(mon.y + mon.h - h).max(mon.y);
+    Rect { x, y, w, h }
+}
+
+fn intersects(a: Rect, b: Rect) -> bool {
+    a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
+}
+
+/// Места миниатюр (0.5.1, без прыжков). `items` — (метка окна-миниатюры, персонаж; `None` — экран входа) в
+/// порядке круга; `prev` — авто-слоты, занятые миниатюрами на прошлом проходе (метка → номер слота).
+/// - У персонажа есть сохранённое место (двигали вручную) — оно; авто-слот освобождается.
+/// - Иначе миниатюра остаётся в своём авто-слоте (экран входа, получивший имя персонажа без сохранённого места,
+///   остаётся где был; появление/исчезновение других окон её не двигает).
+/// - Новая — в первый свободный слот по порядку: не занятый другой миниатюрой и не перекрытый сохранённым местом
+///   показанной миниатюры (если таких нет — первый не занятый).
+///
+/// Возвращает места в порядке `items` и новые авто-слоты (только для миниатюр без сохранённого места).
+pub fn place(
+    items: &[(String, Option<String>)],
+    saved: &HashMap<String, Rect>,
+    prev: &HashMap<String, usize>,
+    w: i32,
+    h: i32,
+    mon: Rect,
+) -> (Vec<Rect>, HashMap<String, usize>) {
+    let fixed: Vec<Option<Rect>> =
+        items.iter().map(|(_, n)| n.as_ref().and_then(|n| saved.get(&n.trim().to_lowercase()).copied())).collect();
+    let mut slots: HashMap<String, usize> = HashMap::new();
+    for (k, (label, _)) in items.iter().enumerate() {
+        if fixed[k].is_none() {
+            if let Some(&s) = prev.get(label) {
+                if !slots.values().any(|&x| x == s) {
+                    slots.insert(label.clone(), s);
+                }
+            }
+        }
+    }
+    let blockers: Vec<Rect> = fixed.iter().flatten().copied().collect();
+    let limit = grid_capacity(w, h, mon) * 2 + items.len();
+    for (k, (label, _)) in items.iter().enumerate() {
+        if fixed[k].is_some() || slots.contains_key(label) {
+            continue;
+        }
+        let used = |s: usize| slots.values().any(|&x| x == s);
+        let free = (0..limit).find(|&s| !used(s) && !blockers.iter().any(|b| intersects(*b, default_rect(s, w, h, mon))));
+        let s = free.unwrap_or_else(|| (0..).find(|&s| !used(s)).unwrap_or(0));
+        slots.insert(label.clone(), s);
+    }
+    let rects = items
+        .iter()
+        .enumerate()
+        .map(|(k, (label, _))| fixed[k].unwrap_or_else(|| default_rect(slots[label], w, h, mon)))
+        .collect();
+    (rects, slots)
+}
+
+/// Смена порядка круга без сохранённых мест: i-я по новому порядку занимает авто-слот i-й по старому (обмен двух
+/// окон — обмен миниатюр). `slot_of` — авто-слот по имени персонажа (в нижнем регистре). `None` — набор другой
+/// или порядок тот же.
+pub fn reorder_slots(old: &[String], new: &[String], slot_of: &HashMap<String, usize>) -> Option<HashMap<String, usize>> {
+    let key = |n: &String| n.trim().to_lowercase();
+    let (a, b): (Vec<String>, Vec<String>) = (old.iter().map(key).collect(), new.iter().map(key).collect());
+    let (mut sa, mut sb) = (a.clone(), b.clone());
+    sa.sort();
+    sb.sort();
+    if a == b || sa != sb || a.iter().any(|n| !slot_of.contains_key(n)) {
+        return None;
+    }
+    Some(b.iter().zip(a.iter()).map(|(n, o)| (n.clone(), slot_of[o])).collect())
 }
 
 /// Системные окна, которые на мгновение становятся активными и не означают «пользователь ушёл из EVE»: панель
@@ -420,26 +521,24 @@ pub fn thumb_visible(hide_inactive: bool, hide_active: bool, fg: &str, active: b
     !(hide_inactive && fg == "other") && !(hide_active && active)
 }
 
-/// Места миниатюр в порядке круга: сохранённое место персонажа (двигали вручную) или авто-раскладка — ряд по
-/// порядку (`default_rect(i)`). Опции (поверх, закрепить, подписи, прозрачность…) сюда не входят — от них место и
-/// размер не зависят. `names[i]` — персонаж i-й миниатюры (`None` — экран входа, его место не сохраняется).
+/// Места миниатюр в порядке круга при пустых авто-слотах: сохранённое место персонажа (двигали вручную) или первый
+/// свободный авто-слот по порядку (см. [`place`]). Опции (поверх, закрепить, подписи, прозрачность…) сюда не
+/// входят — от них место и размер не зависят. `names[i]` — персонаж i-й миниатюры (`None` — экран входа, его место
+/// не сохраняется).
 pub fn arrange(names: &[Option<String>], saved: &HashMap<String, Rect>, w: i32, h: i32, mon: Rect) -> Vec<Rect> {
-    names
-        .iter()
-        .enumerate()
-        .map(|(i, n)| n.as_ref().and_then(|n| saved.get(&n.trim().to_lowercase()).copied()).unwrap_or_else(|| default_rect(i, w, h, mon)))
-        .collect()
+    let items: Vec<(String, Option<String>)> = names.iter().enumerate().map(|(i, n)| (i.to_string(), n.clone())).collect();
+    place(&items, saved, &HashMap::new(), w, h, mon).0
 }
 
 /// Порядок миниатюр сменился (те же окна, другой порядок): места переходят к новому порядку — i-я по новому
 /// порядку встаёт на место, где стояла i-я по старому (при обмене двух окон их миниатюры меняются местами).
-/// Место по старому порядку — сохранённое или авто (`default_rect`). `None` — ни одна миниатюра не двигалась
-/// вручную (авто-раскладка и так идёт по порядку) или набор окон другой.
-pub fn reorder_layout(old: &[String], new: &[String], saved: &HashMap<String, Rect>, w: i32, h: i32, mon: Rect) -> Option<HashMap<String, Rect>> {
+/// `current` — где миниатюры стоят сейчас (имя в нижнем регистре → место; нет — сохранённое). `None` — ни одна
+/// миниатюра не двигалась вручную (тогда авто-слоты меняет [`reorder_slots`]) или набор окон другой.
+pub fn reorder_layout(old: &[String], new: &[String], saved: &HashMap<String, Rect>, current: &HashMap<String, Rect>) -> Option<HashMap<String, Rect>> {
     let key = |n: &String| n.trim().to_lowercase();
     let mut a: Vec<String> = old.iter().map(key).collect();
     let mut b: Vec<String> = new.iter().map(key).collect();
-    if old.iter().map(key).collect::<Vec<_>>() == b {
+    if a == b {
         return None;
     }
     a.sort();
@@ -447,7 +546,7 @@ pub fn reorder_layout(old: &[String], new: &[String], saved: &HashMap<String, Re
     if a != b || !old.iter().any(|n| saved.contains_key(&key(n))) {
         return None;
     }
-    let old_rects = arrange(&old.iter().cloned().map(Some).collect::<Vec<_>>(), saved, w, h, mon);
+    let old_rects: Vec<Rect> = old.iter().map(|n| current.get(&key(n)).or_else(|| saved.get(&key(n))).copied()).collect::<Option<Vec<_>>>()?;
     let mut out = saved.clone();
     for (i, n) in new.iter().enumerate() {
         out.insert(key(n), old_rects[i]);
@@ -668,26 +767,114 @@ mod tests {
         let n = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<String>>();
         let some = |v: &[&str]| v.iter().map(|x| Some(x.to_string())).collect::<Vec<Option<String>>>();
         let empty = HashMap::new();
-        // авто-раскладка: ряд в порядке круга; смена порядка — просто другой ряд (запоминать нечего)
+        // авто-раскладка: ряд в порядке круга
         let r = arrange(&some(&["A", "B", "C"]), &empty, 320, 210, m);
         assert_eq!(r, (0..3).map(|i| default_rect(i, 320, 210, m)).collect::<Vec<_>>());
         assert_eq!(arrange(&some(&["B", "A", "C"]), &empty, 320, 210, m)[0], r[0], "B встала первой");
-        assert_eq!(reorder_layout(&n(&["A", "B", "C"]), &n(&["B", "A", "C"]), &empty, 320, 210, m), None);
+        let cur = |v: &[(&str, Rect)]| v.iter().map(|(k, r)| (k.to_string(), *r)).collect::<HashMap<String, Rect>>();
+        assert_eq!(reorder_layout(&n(&["A", "B", "C"]), &n(&["B", "A", "C"]), &empty, &cur(&[])), None);
         // A и B двигали вручную, C — на авто-месте; обмен A↔B — их места меняются, C — на месте
         let ra = Rect { x: 100, y: 700, w: 400, h: 240 };
         let rb = Rect { x: 600, y: 700, w: 300, h: 180 };
         let saved: HashMap<String, Rect> = [("a".to_string(), ra), ("b".to_string(), rb)].into();
-        let out = reorder_layout(&n(&["A", "B", "C"]), &n(&["B", "A", "C"]), &saved, 320, 210, m).unwrap();
-        assert_eq!((out["b"], out["a"], out["c"]), (ra, rb, default_rect(2, 320, 210, m)));
-        assert_eq!(arrange(&some(&["B", "A", "C"]), &out, 320, 210, m), vec![ra, rb, default_rect(2, 320, 210, m)]);
-        // C ↔ A: C встаёт на место A, A — на авто-место C
-        let out = reorder_layout(&n(&["A", "B", "C"]), &n(&["C", "B", "A"]), &saved, 320, 210, m).unwrap();
-        assert_eq!((out["c"], out["b"], out["a"]), (ra, rb, default_rect(2, 320, 210, m)));
+        let rc = default_rect(0, 320, 210, m);
+        assert_eq!(arrange(&some(&["A", "B", "C"]), &saved, 320, 210, m), vec![ra, rb, rc], "C — в первом свободном слоте");
+        let now = cur(&[("a", ra), ("b", rb), ("c", rc)]);
+        let out = reorder_layout(&n(&["A", "B", "C"]), &n(&["B", "A", "C"]), &saved, &now).unwrap();
+        assert_eq!((out["b"], out["a"], out["c"]), (ra, rb, rc));
+        // C ↔ A: C встаёт на место A, A — на место C
+        let out = reorder_layout(&n(&["A", "B", "C"]), &n(&["C", "B", "A"]), &saved, &now).unwrap();
+        assert_eq!((out["c"], out["b"], out["a"]), (ra, rb, rc));
         // другой набор окон — не трогаем; тот же порядок — не трогаем
-        assert_eq!(reorder_layout(&n(&["A", "B"]), &n(&["B", "A", "C"]), &saved, 320, 210, m), None);
-        assert_eq!(reorder_layout(&n(&["A", "B"]), &n(&["a", "B"]), &saved, 320, 210, m), None);
-        // экран входа — по номеру, без сохранения
+        assert_eq!(reorder_layout(&n(&["A", "B"]), &n(&["B", "A", "C"]), &saved, &now), None);
+        assert_eq!(reorder_layout(&n(&["A", "B"]), &n(&["a", "B"]), &saved, &now), None);
+        // экран входа — авто-слот, без сохранения
         assert_eq!(arrange(&[None, Some("A".into())], &saved, 320, 210, m), vec![default_rect(0, 320, 210, m), ra]);
+        // без сохранённых мест обмен A↔B меняет их авто-слоты
+        let slots: HashMap<String, usize> = [("a".to_string(), 0), ("b".to_string(), 1), ("c".to_string(), 2)].into();
+        let out = reorder_slots(&n(&["A", "B", "C"]), &n(&["B", "A", "C"]), &slots).unwrap();
+        assert_eq!((out["b"], out["a"], out["c"]), (0, 1, 2));
+        assert_eq!(reorder_slots(&n(&["A", "B", "C"]), &n(&["A", "B", "C"]), &slots), None);
+        assert_eq!(reorder_slots(&n(&["A", "B"]), &n(&["B", "C"]), &slots), None);
+    }
+
+    /// 0.5.1: окно EVE грузит персонажа («EVE» → «EVE - Имя») — миниатюра не прыгает.
+    #[test]
+    fn login_window_gets_name_without_jump() {
+        let m = Rect { x: 0, y: 0, w: 1920, h: 1040 };
+        let (w, h) = (320, 210);
+        let ra = Rect { x: 200, y: 600, w: 400, h: 260 };
+        let saved: HashMap<String, Rect> = [("a".to_string(), ra)].into();
+        let it = |v: &[(&str, Option<&str>)]| v.iter().map(|(l, n)| (l.to_string(), n.map(str::to_string))).collect::<Vec<_>>();
+        // экран входа скрыт (по умолчанию): окно получило имя A — сразу на сохранённом месте A
+        let (r, slots) = place(&it(&[("w1", Some("A"))]), &saved, &HashMap::new(), w, h, m);
+        assert_eq!(r, vec![ra]);
+        assert!(slots.is_empty());
+        // B без сохранённого места — первый свободный слот; потом C — следующий; B не двигается
+        let (r1, s1) = place(&it(&[("w1", Some("A")), ("w2", Some("B"))]), &saved, &slots, w, h, m);
+        assert_eq!(r1[1], default_rect(0, w, h, m));
+        let (r2, s2) = place(&it(&[("w1", Some("A")), ("w3", Some("C")), ("w2", Some("B"))]), &saved, &s1, w, h, m);
+        assert_eq!((r2[2], r2[1]), (r1[1], default_rect(1, w, h, m)), "C встала в порядке круга перед B, но B не прыгнула");
+        // B ушла — её слот свободен, C на месте; новое окно D занимает освободившийся
+        let (r3, s3) = place(&it(&[("w1", Some("A")), ("w3", Some("C"))]), &saved, &s2, w, h, m);
+        assert_eq!(r3[1], r2[1]);
+        let (r4, _) = place(&it(&[("w1", Some("A")), ("w3", Some("C")), ("w4", Some("D"))]), &saved, &s3, w, h, m);
+        assert_eq!((r4[1], r4[2]), (r2[1], default_rect(0, w, h, m)));
+
+        // опция «Показывать окна экрана входа»: миниатюра экрана входа занимает слот
+        let (l0, ls) = place(&it(&[("w5", None), ("w6", None)]), &saved, &HashMap::new(), w, h, m);
+        assert_eq!(l0, vec![default_rect(0, w, h, m), default_rect(1, w, h, m)]);
+        // w5 вошёл персонажем A (место есть) — переезжает на него; w6 — персонажем E (места нет) — остаётся
+        let (l1, ls1) = place(&it(&[("w5", Some("A")), ("w6", Some("E"))]), &saved, &ls, w, h, m);
+        assert_eq!(l1, vec![ra, default_rect(1, w, h, m)]);
+        assert_eq!(ls1.get("w6"), Some(&1));
+        // слот 0 освободился — следующая новая миниатюра займёт его
+        let (l2, _) = place(&it(&[("w5", Some("A")), ("w6", Some("E")), ("w7", None)]), &saved, &ls1, w, h, m);
+        assert_eq!(l2[2], default_rect(0, w, h, m));
+        // авто-слот, перекрытый сохранённым местом показанной миниатюры, пропускается
+        let over: HashMap<String, Rect> = [("a".to_string(), default_rect(0, w, h, m))].into();
+        let (l3, _) = place(&it(&[("w1", Some("A")), ("w2", Some("B"))]), &over, &HashMap::new(), w, h, m);
+        assert_eq!(l3[1], default_rect(1, w, h, m));
+    }
+
+    /// Миниатюр сколько угодно: 5–10 окон переносятся на следующий ряд и не выходят за рабочую область монитора
+    /// (в т.ч. на маленьком мониторе, на втором мониторе слева, и когда сетка заполнена).
+    #[test]
+    fn many_thumbs_stay_on_screen() {
+        let inside = |r: Rect, m: Rect| r.x >= m.x && r.y >= m.y && r.x + r.w <= m.x + m.w && r.y + r.h <= m.y + m.h;
+        let monitors = [
+            Rect { x: 0, y: 0, w: 1920, h: 1040 },    // 1080p без панели задач
+            Rect { x: -1920, y: 0, w: 1920, h: 1040 }, // слева от основного
+            Rect { x: 0, y: 0, w: 1366, h: 728 },      // ноутбук
+            Rect { x: 0, y: 40, w: 2560, h: 1400 },    // панель задач сверху
+            Rect { x: 0, y: 0, w: 800, h: 600 },
+        ];
+        for m in monitors {
+            for (w, h) in [(320, 210), (480, 300), (200, 130), (700, 450)] {
+                let names: Vec<Option<String>> = (0..10).map(|i| Some(format!("P{i}"))).collect();
+                let r = arrange(&names, &HashMap::new(), w, h, m);
+                let cap = grid_capacity(w, h, m);
+                for (i, x) in r.iter().enumerate() {
+                    assert!(inside(*x, m), "{m:?} {w}x{h} #{i}: {x:?}");
+                    for (j, y) in r.iter().enumerate().take(i) {
+                        if i < cap {
+                            assert!(!intersects(*x, *y), "{m:?} {w}x{h}: #{j} и #{i} накладываются, пока сетка не заполнена");
+                        }
+                    }
+                }
+                // все места разные (кроме вырожденного случая: миниатюра почти во весь экран)
+                for i in (0..r.len()).filter(|_| w * 2 <= m.w) {
+                    for j in 0..i {
+                        assert_ne!(r[i], r[j], "{m:?} {w}x{h}: #{i} == #{j}");
+                    }
+                }
+            }
+        }
+        // 1080p, 320×210: 4 в ряд правее оверлея, пятая — во втором ряду под первой
+        let m = monitors[0];
+        let r = arrange(&(0..10).map(|i| Some(format!("P{i}"))).collect::<Vec<_>>(), &HashMap::new(), 320, 210, m);
+        assert_eq!((r[4].x, r[4].y), (r[0].x, r[0].y + 218));
+        assert!(r.iter().all(|x| x.x >= OVERLAY_W));
     }
 
     /// Регресс 0.4.0 («миниатюры улетают при смене опций»): место и размер зависят только от порядка и

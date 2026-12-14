@@ -8,7 +8,8 @@
 //!
 //! **Расход за забег** ([`consumption`]) — по паре копий трюма «до входа / после выхода» (та же пара,
 //! что и для лута, см. [`crate::cargo::pick_pair`]): убыль каждого расходника. Рост расходника —
-//! докуплено/переложено, не расход. Убыль всего остального (лут, филаменты, модули) — не расход.
+//! не расход: при свежей паре ([`crate::cargo::fresh_pair`], копия «до» ≤ 15 мин до входа) это лут, иначе
+//! докуплено/переложено. Убыль всего остального (лут, филаменты, модули) — не расход.
 //! Копия трюма не содержит заряженного в оружие; если во время забега сменили заряд, снятые
 //! заряды вернулись в трюм (рост одного вида), а столько же другого ушло в оружие и осталось там —
 //! это не расход: рост заряда, который по фиту забега был в оружии (не больше заряженного), вычитается
@@ -265,6 +266,11 @@ impl Store {
 
     /// Расход по паре копий забега: заряженное по фиту забега учитывается при смене заряда.
     /// `None` — копии прежних версий без расходников (расход неизвестен).
+    /// Заряжено в оружие по фиту забега (фит неизвестен — пусто).
+    pub(crate) fn loaded_of_run(&self, run: &RunSummary) -> HashMap<i32, i64> {
+        run.fit_hash.as_deref().and_then(|h| self.fit(h)).map(|f| loaded_of(&f)).unwrap_or_default()
+    }
+
     pub(crate) fn record_consumption(&self, char_id: u64, run: &RunSummary, before: &CargoCopy, after: &CargoCopy) -> Result<Option<Vec<Consumable>>, String> {
         if !before.consumables || !after.consumables {
             return Ok(None);
@@ -449,7 +455,7 @@ mod tests {
         assert_eq!(q("Navy Cap Booster 400"), None);
         assert_eq!(u.len(), 3);
         // лут по той же паре копий расходники не задевают
-        let l = crate::cargo::run_loot_of(&b, &a, &HashMap::new(), &Default::default(), Some(&u));
+        let l = crate::cargo::run_loot_of(&b, &a, &HashMap::new(), &Default::default(), Some(&u), None);
         assert!(l.items.is_empty() && l.burned.len() == 1, "{l:?}");
         assert_eq!(l.supplies.len(), 3, "расходники — отдельной строкой");
     }
@@ -633,5 +639,87 @@ mod tests {
         // другой тир — по нему данных нет: откат на «все забеги» с копиями
         let r = s.readiness(1, Some(&last), Some((4, "Electrical".into())));
         assert_eq!((r.supply_group.as_deref(), r.supply_group_label.as_deref(), r.supply_runs), (Some("any"), Some("все забеги"), 3));
+    }
+
+    fn mk_run(id: &str, start: &str, end: &str) -> RunSummary {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "char_id": 1, "char_name": "x", "started_at": start, "ended_at": end, "duration_s": crate::cargo::secs_pub(start, end),
+            "status": "completed", "weather": null, "weather_level": null, "rooms": [], "dmg_out": 0, "dmg_in": 0, "loot_isk": null
+        }))
+        .unwrap()
+    }
+
+    /// 0.5.1: копия «до» снята ≤ 15 мин до входа, «после» — ≤ 5 мин после выхода, между ними только этот
+    /// забег — перезарядиться было негде: рост зарядов/пасты/бустеров — лут (по Jita). Убыль — по-прежнему расход.
+    #[test]
+    fn fresh_copy_before_consumables_growth_is_loot() {
+        let s = Store::memory().unwrap();
+        let ty = types();
+        let r = mk_run("a", "2026-12-05T10:00:00", "2026-12-05T10:18:00");
+        s.upsert_run(&r, false).unwrap();
+        let price = |_: &[i32]| HashMap::from([(62290, 1_000.0), (28668, 30_000.0), (32014, 50_000.0), (48121, 100_000.0)]);
+        let b = CargoCopy::build("2026-12-05T09:50:00", &parse_inventory("BlastShot Condenser Pack M\t900\nNanite Repair Paste\t300\nNavy Cap Booster 400\t10").unwrap(), &ty);
+        s.process_cargo_copy(1, "x", b, false, &price).unwrap();
+        // выпало: 200 BlastShot, 20 Navy Cap Booster; паста потрачена (−40)
+        let a = CargoCopy::build("2026-12-05T10:21:00", &parse_inventory("BlastShot Condenser Pack M\t1100\nNanite Repair Paste\t260\nNavy Cap Booster 400\t30\nTriglavian Survey Database\t10").unwrap(), &ty);
+        let o = s.process_cargo_copy(1, "x", a, false, &price).unwrap();
+        assert_eq!((o.kind.as_str(), o.paired), ("run", true));
+        let mut v = s.all_runs(Some(1));
+        s.attach_loot(&mut v);
+        let l = v[0].loot.as_ref().unwrap();
+        assert!(l.fresh, "копия «до» за 10 мин до входа — свежая пара");
+        let q = |n: &str| l.items.iter().find(|i| i.name == n).map(|i| (i.qty, i.isk));
+        assert_eq!(q("BlastShot Condenser Pack M"), Some((200.0, Some(200_000.0))), "рост зарядов — лут по Jita");
+        assert_eq!(q("Navy Cap Booster 400"), Some((20.0, Some(1_000_000.0))));
+        assert_eq!(q("Triglavian Survey Database"), Some((10.0, Some(1_000_000.0))));
+        assert_eq!(q("Nanite Repair Paste"), None, "убыль — не лут");
+        assert_eq!(l.isk_loot, 2_200_000.0);
+        assert_eq!(l.supplies.iter().map(|x| (x.name.as_str(), x.qty)).collect::<Vec<_>>(), vec![("Nanite Repair Paste", 40)], "убыль — расходники −X");
+        assert_eq!(l.isk_supplies, 1_200_000.0);
+    }
+
+    /// Копия «до» старше 15 мин (но в пределах часа) — могли перезарядиться: рост расходников — не лут.
+    #[test]
+    fn stale_copy_before_consumables_growth_is_refill() {
+        let s = Store::memory().unwrap();
+        let ty = types();
+        let r = mk_run("a", "2026-12-05T10:00:00", "2026-12-05T10:18:00");
+        s.upsert_run(&r, false).unwrap();
+        let price = |_: &[i32]| HashMap::from([(62290, 1_000.0), (28668, 30_000.0), (48121, 100_000.0)]);
+        let b = CargoCopy::build("2026-12-05T09:40:00", &parse_inventory("BlastShot Condenser Pack M\t900\nNanite Repair Paste\t300").unwrap(), &ty);
+        s.process_cargo_copy(1, "x", b, false, &price).unwrap();
+        let a = CargoCopy::build("2026-12-05T10:21:00", &parse_inventory("BlastShot Condenser Pack M\t1100\nNanite Repair Paste\t260\nTriglavian Survey Database\t10").unwrap(), &ty);
+        let o = s.process_cargo_copy(1, "x", a, false, &price).unwrap();
+        assert_eq!((o.kind.as_str(), o.paired), ("run", true), "копия «до» ≤ 60 мин — пара есть");
+        let mut v = s.all_runs(Some(1));
+        s.attach_loot(&mut v);
+        let l = v[0].loot.as_ref().unwrap();
+        assert!(!l.fresh);
+        assert_eq!(l.items.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), vec!["Triglavian Survey Database"], "рост зарядов — перезарядка");
+        assert_eq!(l.isk_supplies, 1_200_000.0, "убыль пасты — расход, как раньше");
+    }
+
+    /// Граница 15 мин, сравнение с предыдущей копией, другой забег между копиями, смена заряда.
+    #[test]
+    fn fresh_pair_rules() {
+        let r1 = mk_run("a", "2026-12-05T10:00:00", "2026-12-05T10:18:00");
+        let r2 = mk_run("b", "2026-12-05T10:19:00", "2026-12-05T10:35:00");
+        let c = |at: &str| CargoCopy { at: at.into(), ..Default::default() };
+        let runs = vec![r1.clone()];
+        assert!(crate::cargo::fresh_pair(&c("2026-12-05T09:45:00"), &c("2026-12-05T10:23:00"), &runs, &r1, true), "ровно 15 мин — свежая");
+        assert!(!crate::cargo::fresh_pair(&c("2026-12-05T09:44:59"), &c("2026-12-05T10:23:00"), &runs, &r1, true), "старше 15 мин");
+        assert!(!crate::cargo::fresh_pair(&c("2026-12-05T09:50:00"), &c("2026-12-05T10:23:01"), &runs, &r1, true), "«после» позже 5 мин");
+        assert!(!crate::cargo::fresh_pair(&c("2026-12-05T09:50:00"), &c("2026-12-05T10:20:00"), &runs, &r1, false), "сравнение с предыдущей копией без «до»");
+        // между копиями начался другой забег
+        assert!(!crate::cargo::fresh_pair(&c("2026-12-05T09:50:00"), &c("2026-12-05T10:20:00"), &[r1.clone(), r2], &r1, true));
+        // смена заряда: 80 ElectroPunch вернулись из оружия — не лут, остальные 20 — лут
+        let ty = types();
+        let b = CargoCopy::build("2026-12-05T09:58:00", &parse_inventory("ElectroPunch Ultra M\t1000").unwrap(), &ty);
+        let a = CargoCopy::build("2026-12-05T10:20:00", &parse_inventory("ElectroPunch Ultra M\t1100").unwrap(), &ty);
+        let loaded = HashMap::from([(62291, 80i64)]);
+        let l = crate::cargo::run_loot_of(&b, &a, &HashMap::new(), &Default::default(), None, Some(&loaded));
+        assert_eq!(l.items.iter().map(|i| (i.name.as_str(), i.qty)).collect::<Vec<_>>(), vec![("ElectroPunch Ultra M", 20.0)]);
+        // без свежей пары — как раньше
+        assert!(crate::cargo::run_loot_of(&b, &a, &HashMap::new(), &Default::default(), None, None).items.is_empty());
     }
 }

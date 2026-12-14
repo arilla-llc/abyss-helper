@@ -2,7 +2,7 @@
 // Аргументы команд отправляются и в camelCase (по умолчанию Tauri 2), и в snake_case —
 // лишние ключи Tauri игнорирует, так что подойдут обе сигнатуры на стороне Rust.
 
-import type { SystemHit, SystemHours, SystemsQuery, SystemsView, CargoOutcome, CurrentFilament, CustomSound, EsiAppInfo, EsiCharacter, Fit, MbState, ProfitMode, ProfitReport, RunSummary, Settings, ShareAnswer, ShareInfo, SharingSettings, ShareStatus, Snapshot, Stats } from './types';
+import type { RouteDone, RouteInfo, ShareBlocks, ShareMode, SharePreview, SystemHit, SystemHours, SystemsQuery, SystemsView, CargoOutcome, CurrentFilament, CustomSound, EsiAppInfo, EsiCharacter, Fit, MbState, ProfitMode, ProfitReport, RunSummary, Settings, ShareAnswer, ShareInfo, SharingSettings, ShareStatus, Snapshot, Stats } from './types';
 import { MockBackend, mockMode } from './mock';
 
 export const isTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
@@ -317,10 +317,23 @@ export async function shareInfo(): Promise<ShareInfo> {
   return call('share_info');
 }
 
-/** «Включить обмен»: access-токен персонажа уходит на сервер один раз → свой API-ключ. */
-export async function shareConnect(charId: number): Promise<ShareInfo> {
-  if (!isTauri) return getMock().share.connect(charId);
-  return call('share_connect', { charId, char_id: charId });
+/** Подключение к серверу: access-токен персонажа уходит на сервер один раз → свой API-ключ.
+ *  mode — режим после подключения (выбранный в «Настройках»; `off` — подключение из ручной отправки). */
+export async function shareConnect(charId: number, mode?: ShareMode): Promise<ShareInfo> {
+  if (!isTauri) return getMock().share.connect(charId, mode);
+  return call('share_connect', { charId, char_id: charId, mode: mode ?? null });
+}
+
+/** Предпросмотр ручной отправки: пакет забега с выбранными блоками (без сети, подключение не нужно). */
+export async function sharePreview(runId: string, blocks: ShareBlocks): Promise<SharePreview> {
+  if (!isTauri) return getMock().share.preview(runId, blocks);
+  return call('share_preview', { runId, run_id: runId, blocks });
+}
+
+/** Ручная отправка забегов с блоками именно для них (настройки не меняются). */
+export async function shareSend(runIds: string[], blocks: ShareBlocks): Promise<void> {
+  if (!isTauri) return getMock().share.send(runIds, blocks);
+  await call('share_send', { runIds, run_ids: runIds, blocks });
 }
 
 export async function shareDisconnect(): Promise<void> {
@@ -472,6 +485,16 @@ export async function systemsView(query: SystemsQuery): Promise<SystemsView> {
 /** «Тихие часы» системы — по часам суток (UTC). */
 export async function systemHours(systemId: number): Promise<SystemHours | null> {
   return isTauri ? call('system_hours', { systemId, system_id: systemId }) : getMock().systemHours(systemId);
+}
+
+/** «Маршрут в игре»: кому можно поставить маршрут и кто выбран по умолчанию. */
+export async function systemsRouteInfo(): Promise<RouteInfo> {
+  return isTauri ? call('systems_route_info') : getMock().routeInfo();
+}
+
+/** «Маршрут в игре»: проложить маршрут до системы в клиенте EVE персонажа (один запрос ESI; без права — вход EVE). */
+export async function systemsRoute(systemId: number, charId: number): Promise<RouteDone> {
+  return isTauri ? call('systems_route', { systemId, system_id: systemId, charId, char_id: charId }) : getMock().route(systemId, charId);
 }
 
 /** Событие `systems_changed` — сохранён новый почасовой снимок. В браузере — ничего. */

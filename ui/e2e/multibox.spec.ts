@@ -44,6 +44,17 @@ test.describe('Мультибокс: раздел в главном окне', (
     await expect(third.getByTestId('mb-show')).not.toBeChecked();
     await expect(third).not.toContainText('миниатюра');
 
+    // 0.5.1: окно экрана входа по умолчанию без миниатюры; опция «Показывать окна экрана входа» включает
+    const login = rows.nth(3);
+    await expect(login.getByTestId('mb-login-nothumb')).toContainText('без миниатюры, пока персонаж не загрузится');
+    await expect(login.locator('.mb-chip.on')).toHaveCount(0);
+    await expect(page.getByTestId('mb-opt-show_login')).not.toBeChecked();
+    await page.getByTestId('mb-opt-show_login').locator('..').click();
+    await expect(login.getByTestId('mb-login-nothumb')).toHaveCount(0);
+    await expect(login.locator('.mb-chip.on')).toBeVisible();
+    await page.getByTestId('mb-opt-show_login').locator('..').click();
+    await expect(login.locator('.mb-chip.on')).toHaveCount(0);
+
     // «Перейти» — одно переключение на Alt
     await page.locator('[data-testid="mb-row"][data-name="Alt Pilot"]').getByTestId('mb-go').click();
     expect(await switches(page)).toEqual([0x1a2b02]);
@@ -139,7 +150,7 @@ test.describe('Мультибокс: раздел в главном окне', (
       await openThumb(page, label);
       await expect(page.getByTestId('mt-ord')).toHaveText(n);
     }
-    await openThumb(page, LOGIN);
+    await openThumb(page, LOGIN, 'mb=on&mblogin=1');
     await expect(page.getByTestId('mt-ord')).toHaveCount(0);
   });
 
@@ -185,7 +196,7 @@ test.describe('Мультибокс: подписи миниатюры', () => {
     await expect(page.getByTestId('mt-dps')).toHaveCount(0);
     await expect(page.getByTestId('mt-slot')).toContainText('свёрнуто');
 
-    await openThumb(page, LOGIN);
+    await openThumb(page, LOGIN, 'mb=on&mblogin=1');
     await expect(page.getByTestId('mt-name')).toHaveText('Экран входа');
   });
 

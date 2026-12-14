@@ -126,6 +126,14 @@ test.describe('английский интерфейс (?lang=en)', () => {
     await page.locator('[data-testid="sys-row"][data-name="Botane"]').click();
     await expect(page.getByTestId('sys-hours')).toContainText('Quiet hours');
     await noCyrillic(page, 'systems table');
+    // «Route in game»: вопрос про право, итог
+    await page.locator('[data-testid="sys-row"][data-name="Dodixie"]').getByTestId('sys-route').click();
+    await expect(page.getByTestId('sys-route-msg')).toContainText('This needs a separate EVE permission');
+    await noCyrillic(page, 'systems route ask');
+    await page.getByTestId('sys-route-allow').click();
+    await expect(page.getByTestId('sys-route-msg')).toContainText('Route to Dodixie sent to the EVE client of Main Pilot');
+    await expect(page.getByTestId('sys-route-detail')).toHaveText('Route in game');
+    await noCyrillic(page, 'systems route done');
     await openMain(page, 'systems', 'lang=en&sys=none');
     await page.getByTestId('sys-base-input').fill('Botane');
     await page.getByTestId('sys-hit').first().click();
@@ -154,6 +162,16 @@ test.describe('английский интерфейс (?lang=en)', () => {
     await page.locator('.run-row', { has: page.locator('[data-status="error"]') }).first().click();
     await expect(page.getByTestId('share-box')).toContainText('error');
     await noCyrillic(page, 'runs sharing');
+    await page.getByTestId('share-box').getByTestId('share-run').click();
+    await expect(page.getByTestId('share-dialog')).toContainText('What will be sent');
+    await noCyrillic(page, 'runs share dialog');
+    await page.getByTestId('share-cancel').click();
+    // подключение из настроек: текст «что произойдёт»
+    await page.evaluate(() => localStorage.clear());
+    await openMain(page, 'settings', 'lang=en');
+    await page.getByTestId('share-mode-ask').click();
+    await expect(page.getByTestId('share-connect-box')).toContainText('is sent to abyss-helper.example once');
+    await noCyrillic(page, 'settings share connect');
     await openMain(page, 'settings', 'lang=en&builtin=0&esi=expired');
     await expect(page.locator('.esi-err').first()).toContainText('login expired');
     await noCyrillic(page, 'settings expired');

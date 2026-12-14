@@ -11,7 +11,11 @@
 //! иначе — откат на ESI.
 //!
 //! **Правило лута** ([`run_loot_of`]): в абиссе предметы в трюм иначе не попадают, поэтому лут = **всё,
-//! что прибавилось** в трюме, кроме расходников (заряды/паста/бустеры — их рост = перезарядка/переложено).
+//! что прибавилось** в трюме. Расходники (заряды/паста/бустеры) — по свежести пары ([`fresh_pair`]):
+//! копия «до» снята не раньше [`FRESH_BEFORE_S`] до входа, «после» — в течение [`AFTER_MAX_S`] после выхода,
+//! и между ними только этот забег — перезарядиться было негде, их рост тоже лут (заряды — минус вернувшиеся
+//! из оружия при смене заряда, не больше заряженного по фиту). Иначе (копия «до» старше или сравнение с
+//! предыдущей копией) их рост — перезарядка/переложено, не лут.
 //! Филаменты: сожжён ровно один ([`crate::run_loot::pick_burn`]); для его вида выпало = прирост + 1 (сгорел
 //! один и выпал такой же — лут +1), рост других видов — лут. Мутированные модули, чертежи, книги,
 //! материалы — всё по цене Jita; без цены — «без цены» (в сумму 0, но в списке). Убыль (продано,
@@ -34,6 +38,9 @@ pub const BEFORE_MAX_S: i64 = 60 * 60;
 pub const AFTER_MAX_S: i64 = 5 * 60;
 /// Подсказка «перед заходом скопируй трюм», если последняя копия старше.
 pub const REMIND_BEFORE_S: i64 = 15 * 60;
+/// «Свежая» копия «до»: не раньше этого до входа. Тогда между копиями перезарядиться было негде —
+/// рост зарядов/пасты/бустеров тоже лут (см. [`fresh_pair`]).
+pub const FRESH_BEFORE_S: i64 = 15 * 60;
 
 pub(crate) fn init(db: &Connection) -> Result<(), String> {
     db.execute_batch(
@@ -229,6 +236,24 @@ pub fn pick_pair<'a>(copies: &'a [CargoCopy], runs: &[RunSummary], run: &RunSumm
     (!other).then_some((prev, after, false))
 }
 
+/// Пара копий «свежая»: настоящая копия «до» (`paired`) не раньше [`FRESH_BEFORE_S`] до входа, «после» — в
+/// течение [`AFTER_MAX_S`] после выхода, и между ними не начинался и не кончался другой забег. Тогда
+/// перезарядиться было негде — рост расходников за забег тоже лут.
+pub fn fresh_pair(before: &CargoCopy, after: &CargoCopy, runs: &[RunSummary], run: &RunSummary, paired: bool) -> bool {
+    let end = run_end(run);
+    if !paired || before.at.as_str() > run.started_at.as_str() || after.at.as_str() <= end.as_str() {
+        return false;
+    }
+    if secs(&before.at, &run.started_at) > FRESH_BEFORE_S || secs(&end, &after.at) > AFTER_MAX_S {
+        return false;
+    }
+    let (b, a) = (before.at.as_str(), after.at.as_str());
+    !runs.iter().filter(|r| r.id != run.id).any(|r| {
+        let e = run_end(r);
+        (r.started_at.as_str() > b && r.started_at.as_str() <= a) || (e.as_str() > b && e.as_str() <= a)
+    })
+}
+
 /// Все type_id пары копий (для цен): положительные (псевдо-id цены не имеют).
 pub fn price_ids(before: &CargoCopy, after: &CargoCopy) -> Vec<i32> {
     let mut v: Vec<i32> = before.items.iter().chain(after.items.iter()).map(|x| x.type_id).filter(|t| *t > 0).collect();
@@ -241,12 +266,16 @@ pub fn price_ids(before: &CargoCopy, after: &CargoCopy) -> Vec<i32> {
 /// покупка для филаментов); `used` — расход расходников за забег (`None` — копии без расходников).
 /// Сожжён ровно один филамент — выбранный по `hint` среди видов, что были в трюме до входа, иначе среди
 /// убывших (см. [`crate::run_loot::pick_burn`]); не определился — `burned` пуст, филамент возьмётся из окна ESI.
+/// `fresh` — пара свежая ([`fresh_pair`]): рост расходников тоже лут; значение — заряжено в оружие по фиту
+/// забега (рост такого заряда, не больше заряженного, — вернулся из оружия при смене заряда, не лут; так же
+/// его учитывает [`crate::supplies::consumption`]). `None` — рост расходников = перезарядка, не лут.
 pub fn run_loot_of(
     before: &CargoCopy,
     after: &CargoCopy,
     price: &HashMap<i32, f64>,
     hint: &crate::run_loot::BurnHint,
     used: Option<&[Consumable]>,
+    fresh: Option<&HashMap<i32, i64>>,
 ) -> RunLoot {
     let mut all: BTreeMap<i32, (String, String)> = BTreeMap::new();
     for x in before.items.iter().chain(after.items.iter()) {
@@ -270,7 +299,12 @@ pub fn run_loot_of(
     for (t, (name, class)) in &all {
         let mut d = after.qty(*t) - before.qty(*t);
         match class.as_str() {
-            c if crate::supplies::is_consumable_class(c) => continue,
+            c if crate::supplies::is_consumable_class(c) => match fresh {
+                None => continue,
+                // вернулось из оружия при смене заряда — не лут
+                Some(loaded) if c == "charge" && d > 0 => d -= d.min(loaded.get(t).copied().unwrap_or(0)),
+                Some(_) => {}
+            },
             "filament" if burn.is_some_and(|i| fils[i].0 == *t) => d += 1,
             "mutated" if d > 0 => l.mutated += d as u32,
             _ => {}
@@ -290,6 +324,7 @@ pub fn run_loot_of(
         .map(|c| RunSupply { type_id: c.type_id, name: c.name.clone(), kind: c.kind.clone(), qty: c.qty, isk: price.get(&c.type_id).map(|u| u * c.qty as f64) })
         .collect();
     l.partial = !(before.full && after.full);
+    l.fresh = fresh.is_some();
     l.copy_before = Some(before.at.clone());
     l.copy_after = Some(after.at.clone());
     // пока ESI не подтвердил — весь лут по копии входит в итог дня отдельно (см. `run_loot::attribute`)
@@ -381,7 +416,9 @@ impl Store {
         };
         // расход зарядов/расходников (с учётом заряженного по фиту) — в статистику и в итог забега
         let used = self.record_consumption(char_id, run, before, after)?;
-        let loot = run_loot_of(before, after, &price(&price_ids(before, after)), &crate::run_loot::BurnHint::of(run), used.as_deref());
+        // свежая пара (копия «до» ≤ 15 мин до входа, «после» ≤ 5 мин, только этот забег) — рост расходников тоже лут
+        let loaded = fresh_pair(before, after, &runs, run, paired).then(|| self.loaded_of_run(run));
+        let loot = run_loot_of(before, after, &price(&price_ids(before, after)), &crate::run_loot::BurnHint::of(run), used.as_deref(), loaded.as_ref());
         self.save_clipboard_loot(char_id, &run.id, &loot)?;
         self.recompute_run_loot(char_id)?;
         out.kind = "run".into();
@@ -486,7 +523,7 @@ Nanite Repair Paste\t1 250\tNanite Repair Paste\tCommodity\t\t\t12,50 m3\t28 000
         let after_txt = "Triglavian Survey Database\t1 540\tTriglavian Data\nChaotic Electrical Filament\t1\tAbyssal Filaments\nAbyssal Stasis Webifier\t\tStasis Web\nNanite Repair Paste\t900\tNanite Repair Paste";
         let after = CargoCopy::build("2026-12-05T10:25:00", &parse_inventory(after_txt).unwrap(), &ty);
         assert!(after.items.iter().any(|i| i.type_id == 28668 && i.class == "paste"), "расходники хранятся для статистики расхода");
-        let l = run_loot_of(&before, &after, &HashMap::from([(48121, 100_000.0), (56133, 25_000_000.0)]), &Default::default(), None);
+        let l = run_loot_of(&before, &after, &HashMap::from([(48121, 100_000.0), (56133, 25_000_000.0)]), &Default::default(), None, None);
         let it = |t: i32| l.items.iter().find(|i| i.type_id == t).map(|i| (i.qty, i.isk, i.mutated));
         assert_eq!(it(48121), Some((290.0, Some(29_000_000.0), false)));
         assert_eq!(it(47702), Some((1.0, None, true)), "мутированный — в списке, без цены");
@@ -600,17 +637,17 @@ Nanite Repair Paste\t1 250\tNanite Repair Paste\tCommodity\t\t\t12,50 m3\t28 000
         let after = build("2026-12-05T10:20:00", after_txt);
         let mut r2 = run("b", "2026-12-05T10:00:00", "2026-12-05T10:18:00");
         run_with(&mut r2, crate::tiers::SOURCE_OVERMIND, Some(5), None, Some("Electrical"));
-        let l = run_loot_of(&before, &after, &price(&[]), &crate::run_loot::BurnHint::of(&r2), None);
+        let l = run_loot_of(&before, &after, &price(&[]), &crate::run_loot::BurnHint::of(&r2), None, None);
         assert_eq!(l.burned.iter().map(|b| (b.name.as_str(), b.qty)).collect::<Vec<_>>(), vec![("Chaotic Electrical", 1.0)]);
 
         // 3) тир есть, погоды нет — все три T5: неизвестно, из копии не списываем (возьмётся из ESI)
         let mut r3 = run("c", "2026-12-05T10:00:00", "2026-12-05T10:18:00");
         run_with(&mut r3, crate::tiers::SOURCE_OVERMIND, Some(5), None, None);
-        assert!(run_loot_of(&before, &after, &price(&[]), &crate::run_loot::BurnHint::of(&r3), None).burned.is_empty());
+        assert!(run_loot_of(&before, &after, &price(&[]), &crate::run_loot::BurnHint::of(&r3), None, None).burned.is_empty());
 
         // 4) ничего не известно, но убыл ровно один вид (2 шт — второй переложен) — он, одна штука
         let after1 = build("2026-12-05T10:20:00", "Chaotic Dark Filament\t1\nChaotic Firestorm Filament\t1\nChaotic Electrical Filament\t1");
-        let l = run_loot_of(&before, &after1, &price(&[]), &Default::default(), None);
+        let l = run_loot_of(&before, &after1, &price(&[]), &Default::default(), None, None);
         assert_eq!(l.burned.iter().map(|b| (b.name.as_str(), b.qty, b.isk)).collect::<Vec<_>>(), vec![("Chaotic Electrical", 1.0, 25_000_000.0)]);
     }
 }

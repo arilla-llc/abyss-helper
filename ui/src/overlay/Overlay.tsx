@@ -321,7 +321,7 @@ function Asks({ asks }: { asks: Ask[] }) {
     <div className="ov-ask" data-nodrag>
       <div className="ov-ask-q">{rich('ov.ask_party', { seen })}</div>
       <div className="ov-ask-btns">
-        {[1, 2, 3, 4].map((n) => (
+        {[1, 2, 3].map((n) => (
           <button key={n} className={`ov-ask-btn num${n === 1 ? '' : ' main'}`} title={n === 1 ? t('ov.only_me') : t('ov.share_n', { s: `1/${n}` })}
             onClick={() => { close(); setRunShare(a.key, n).catch(console.error); }}>{n}</button>
         ))}

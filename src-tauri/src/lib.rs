@@ -32,7 +32,7 @@
 //! invoke<void>("esi_logout", { charId })
 //! invoke<EsiCharacter[]>("esi_sync_now")                  // не чаще, чем позволяет кэш ESI
 //! invoke<boolean>("set_group_split", { groupId, mode: "split" | "own" | null, remember: true }) // лут группы своих окон
-//! invoke<boolean>("set_run_share", { runId, size: 3 | null }) // сколько человек делили лут (доля 1/N)
+//! invoke<boolean>("set_run_share", { runId, size: 3 | null }) // сколько человек делили лут (доля 1/N), 1..3
 //! invoke<{ id, name } | null>("pick_sound_file")          // свой звук: диалог (WAV/MP3/OGG ≤ 2 МБ) → копия в app_data/sounds; null = отмена
 //!     // ошибки: "too_big" | "bad_type"; в настройки (sounds.custom) id добавляет интерфейс
 //! invoke<ArrayBuffer>("read_sound", { id })               // байты своего звука (сырой ответ IPC) → decodeAudioData
@@ -41,12 +41,15 @@
 //! // not_connected, name_taken, name_invalid: …, unauthorized: …, forbidden, rate_limited, unavailable,
 //! // network: …, server: …, esi: …, not_shareable)
 //! invoke<ShareInfo>("share_info")
-//! invoke<ShareInfo>("share_connect", { charId })           // access-токен персонажа уходит ОДИН раз → API-ключ
+//! invoke<ShareInfo>("share_connect", { charId, mode? })    // access-токен персонажа уходит ОДИН раз → API-ключ;
+//!                                                         // mode: "off" | "ask" | "always" — режим после подключения
 //! invoke<void>("share_disconnect")                        // DELETE /v1/auth/key, ключ удаляется
 //! invoke<ShareInfo>("share_set_name", { name: "Nick" | null }) // PATCH /v1/me (409 → name_taken)
 //! invoke<object>("share_me")                              // GET /v1/me — что хранится на сервере
 //! invoke<void>("share_delete_me")                         // DELETE /v1/me — удалить мои данные на сервере
 //! invoke<void>("share_answer", { runIds, answer: "all" | "noloot" | "no" | "always" }) // вопрос / «Поделиться»
+//! invoke<{ packet }>("share_preview", { runId, blocks })    // что уйдёт: пакет забега с этими блоками (без сети)
+//! invoke<void>("share_send", { runIds, blocks })            // ручная отправка с блоками ИМЕННО для этих забегов
 //! invoke<Record<string, { status, error, sent }>>("share_statuses")
 //! invoke<void>("share_open_site")                         // открыть сайт сервера в браузере
 //! // «Поддержать ISK»: имя персонажа донатов — константа сборки или /v1/site сервера; ссылки — только https
@@ -67,6 +70,8 @@
 //! invoke<SystemHit[]>("systems_search", { query: "Jit" })  // автодополнение базы
 //! invoke<SystemsView>("systems_view", { query: { base, radius, only_highsec, min_sec, only_station, highsec_route } })
 //! invoke<SystemHours | null>("system_hours", { systemId })  // тихие часы: по часам суток UTC за 30 дней
+//! invoke<RouteInfo>("systems_route_info")                   // кому ставить маршрут: персонажи ESI и выбор по умолчанию
+//! invoke<RouteDone>("systems_route", { systemId, charId })  // «Маршрут в игре»: 1 запрос ESI; без права — вход (logged)
 //! ```
 //!
 //! # События (`listen` из `@tauri-apps/api/event`)
@@ -298,10 +303,11 @@ fn set_group_split(
 }
 
 /// Сколько человек делили лут забега (вместе с пользователем): доля 1/N. `null` — сбросить.
+/// В абисс входит максимум 3 корабля: допустимо 1–3; большее значение ядро приводит к 3 (`MAX_PARTY`).
 #[tauri::command]
 fn set_run_share(state: State<'_, AppState>, run_id: String, size: Option<u32>) -> Result<bool, String> {
-    if size.is_some_and(|n| n == 0 || n > 50) {
-        return Err("size: 1–50".into());
+    if size == Some(0) {
+        return Err("size: 1–3".into());
     }
     lock(&state.engine).set_run_share(&run_id, size)
 }
@@ -560,7 +566,12 @@ fn share_info(app: AppHandle) -> ShareInfo {
 /// «Включить обмен»: access-токен выбранного персонажа (ESI, при необходимости обновляется) уходит один раз
 /// в `POST /v1/auth/eve`, в ответ — свой API-ключ сервера (хранится зашифрованным, как токены ESI).
 #[tauri::command]
-async fn share_connect(app: AppHandle, char_id: u64) -> Result<ShareInfo, String> {
+async fn share_connect(app: AppHandle, char_id: u64, mode: Option<String>) -> Result<ShareInfo, String> {
+    // режим после подключения: выбранный в «Настройках» или `off` при подключении из ручной отправки —
+    // чтобы подключение само по себе не включало ни вопрос, ни автоотправку
+    if mode.as_deref().is_some_and(|m| !share::MODES.contains(&m)) {
+        return Err("mode: off | ask | always".into());
+    }
     blocking(move || {
         let state = app.state::<AppState>();
         let svc = app.state::<Arc<ShareService>>().inner().clone();
@@ -586,6 +597,9 @@ async fn share_connect(app: AppHandle, char_id: u64) -> Result<ShareInfo, String
         update_settings(&state, |s| {
             s.sharing.enabled = true;
             s.sharing.display_name = out.display_name.clone();
+            if let Some(m) = &mode {
+                s.sharing.mode = m.clone();
+            }
         })?;
         svc.wake();
         app.emit("share_changed", ()).ok();
@@ -720,6 +734,40 @@ fn share_answer(app: AppHandle, run_ids: Vec<String>, answer: String) -> Result<
     Ok(())
 }
 
+/// Предпросмотр ручной отправки: пакет забега с выбранными блоками — ровно то, что уйдёт на сервер
+/// (с `client_version`). Сети не касается; подключение не нужно. `not_shareable` — забег идёт или его нет.
+#[tauri::command]
+fn share_preview(state: State<'_, AppState>, run_id: String, blocks: abyss_core::ShareBlocks) -> Result<serde_json::Value, String> {
+    let mut packet = lock(&state.engine).store().share_packet(&run_id, &blocks).ok_or("not_shareable")?;
+    packet["client_version"] = serde_json::json!(env!("CARGO_PKG_VERSION"));
+    Ok(serde_json::json!({ "packet": packet }))
+}
+
+/// Ручная отправка («Забеги» → «Поделиться…»): поставить забеги в очередь с блоками, выбранными именно для
+/// них (настройки не меняются). Работает в любом режиме; сервер не подключён — `not_connected`.
+/// Блоки запоминаются за забегом: при пересборке пакета (лут пришёл позже) уйдут те же.
+#[tauri::command]
+fn share_send(app: AppHandle, run_ids: Vec<String>, blocks: abyss_core::ShareBlocks) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let svc = app.state::<Arc<ShareService>>();
+    let sharing = lock(&state.settings).sharing.clone();
+    let url = share::effective_url(&sharing)?.ok_or("no_server")?;
+    if !sharing.enabled || svc.key_for(&url).is_none() {
+        return Err("not_connected".into());
+    }
+    let now = chrono::Utc::now().timestamp();
+    let ok = {
+        let engine = lock(&state.engine);
+        run_ids.iter().filter(|id| engine.store().share_enqueue(id, &blocks, now).is_ok()).count()
+    };
+    svc.wake();
+    app.emit("share_changed", ()).ok();
+    if ok == 0 && !run_ids.is_empty() {
+        return Err("not_shareable".into());
+    }
+    Ok(())
+}
+
 #[tauri::command]
 fn share_statuses(state: State<'_, AppState>) -> serde_json::Map<String, serde_json::Value> {
     share::statuses(lock(&state.engine).store())
@@ -807,6 +855,76 @@ fn systems_view(state: State<'_, AppState>, query: abyss_core::systems::SystemsQ
 fn system_hours(state: State<'_, AppState>, system_id: u32) -> Option<abyss_core::systems::SystemHours> {
     let now = chrono::Utc::now().naive_utc();
     abyss_core::systems::system_hours(lock(&state.engine).store(), system_id, now)
+}
+
+/// Персонаж, которому можно поставить маршрут.
+#[derive(Debug, Clone, serde::Serialize)]
+struct RouteChar {
+    char_id: u64,
+    name: String,
+    /// Право `esi-ui.write_waypoint.v1` уже выдано (иначе первое нажатие — вход EVE с этим правом).
+    granted: bool,
+}
+
+/// «Маршрут в игре»: подключённые персонажи (с действующим входом) и кому ставить по умолчанию.
+#[derive(Debug, Clone, serde::Serialize)]
+struct RouteInfo {
+    chars: Vec<RouteChar>,
+    default_id: Option<u64>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+struct RouteDone {
+    /// Понадобился вход EVE (право выдано сейчас).
+    logged: bool,
+    char_id: u64,
+    char_name: String,
+    system: String,
+}
+
+/// Кому ставить маршрут: запомненный выбор → активное (последнее активное) окно EVE → последний по логам.
+#[tauri::command]
+fn systems_route_info(app: AppHandle, esi: State<'_, Arc<EsiService>>) -> RouteInfo {
+    let chars: Vec<RouteChar> = esi
+        .characters()
+        .into_iter()
+        .filter(|c| c.error.is_none())
+        .map(|c| RouteChar { granted: c.scopes.iter().any(|s| s == abyss_core::esi::SCOPE_UI_WAYPOINT), char_id: c.char_id, name: c.name })
+        .collect();
+    let state = app.state::<AppState>();
+    let saved = lock(&state.settings).systems.route_char;
+    // движок бывает занят разбором логов — тогда без «последнего по логам»
+    let seen = state.engine.try_lock().map(|e| e.chars_last_seen()).unwrap_or_default();
+    let ids: Vec<u64> = chars.iter().map(|c| c.char_id).collect();
+    let default_id = abyss_core::esi::pick_route_char(&ids, saved, multibox::last_eve_char(&app), &seen);
+    RouteInfo { chars, default_id }
+}
+
+/// «Маршрут в игре»: проложить маршрут до системы в клиенте EVE персонажа `char_id` — один запрос ESI
+/// `POST /ui/autopilot/waypoint/` (прежние точки сбрасываются). Права `esi-ui.write_waypoint.v1` нет — сначала
+/// инкрементальный вход EVE SSO (текущие права + это), потом запрос. Система — только из вшитой карты.
+/// Выбор персонажа запоминается. Ошибки: `bad_system`, `need_scope`, `not_in_game: …`, `rate_limited`, `network: …`.
+#[tauri::command]
+async fn systems_route(app: AppHandle, esi: State<'_, Arc<EsiService>>, system_id: u32, char_id: u64) -> Result<RouteDone, String> {
+    let esi = esi.inner().clone();
+    blocking(move || {
+        let system = abyss_core::systems::map().get(system_id).ok_or("bad_system")?.name.clone();
+        let mut who = char_id;
+        let mut logged = false;
+        if !esi.has_waypoint_scope(char_id) {
+            let c = esi.grant_waypoint_scope(char_id, |url| {
+                app.opener().open_url(url, None::<&str>).map_err(|e| format!("не удалось открыть браузер: {e}"))
+            })?;
+            who = c.char_id;
+            logged = true;
+            app.emit("esi_status", esi.characters()).ok();
+        }
+        esi.set_waypoint(who, system_id)?;
+        let _ = update_settings(&app.state::<AppState>(), |s| s.systems.route_char = Some(who));
+        let char_name = esi.characters().into_iter().find(|c| c.char_id == who).map(|c| c.name).unwrap_or_default();
+        Ok(RouteDone { logged, char_id: who, char_name, system })
+    })
+    .await
 }
 
 /// Фоновый сбор активности систем (поток `systems-sync`, своё соединение SQLite): раз в минуту проверяет срок,
@@ -1486,6 +1604,8 @@ pub fn run() {
             share_me,
             share_delete_me,
             share_answer,
+            share_preview,
+            share_send,
             share_statuses,
             share_open_site,
             donate_info,
@@ -1501,6 +1621,8 @@ pub fn run() {
             systems_search,
             systems_view,
             system_hours,
+            systems_route_info,
+            systems_route,
         ])
         .run(tauri::generate_context!())
         .expect("ошибка запуска Abyss Helper");

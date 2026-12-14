@@ -181,6 +181,7 @@ impl Store {
     }
 
     /// «Сколько человек делили лут» (вместе с пользователем) — забегу и всей его группе; `None` — сбросить.
+    /// В абисс входит не больше [`MAX_PARTY`] кораблей — значение приводится к 1..=3.
     pub fn set_run_share(&self, run_id: &str, size: Option<u32>) -> Result<bool, String> {
         let Some(run) = self.run_by_id(run_id) else { return Ok(false) };
         let list = match &run.group_id {
@@ -189,7 +190,7 @@ impl Store {
         };
         for mut r in list {
             let p = r.party.get_or_insert_with(Party::default);
-            p.size = size.map(|n| n.clamp(1, 50));
+            p.size = size.map(clamp_party);
             self.update_run(&r)?;
         }
         Ok(true)
@@ -234,7 +235,7 @@ impl Store {
             group_net = g.isk_net;
             r.group = Some(g);
         }
-        let party_n = r.party.as_ref().and_then(|p| p.size).filter(|&n| n > k);
+        let party_n = r.party.as_ref().and_then(|p| p.size).map(clamp_party).filter(|&n| n > k);
         let Some(l) = r.loot.as_mut() else { return };
         if l.attribution == "pending" {
             return;
@@ -521,6 +522,31 @@ mod tests {
         let la = v.iter().find(|r| r.id == "a").unwrap().loot.clone().unwrap();
         assert!((la.isk_mine.unwrap() - 10_000_000.0).abs() < 1.0);
         assert!((s.day_stats(&day).isk_net.unwrap() - 20_000_000.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn party_size_is_capped_at_three() {
+        let s = Store::memory().unwrap();
+        let a = run("a", 1, "Main Pilot", "2026-12-06T10:00:00", "2026-12-06T10:15:00", Some("Otanuomi"));
+        s.upsert_run(&a, false).unwrap();
+        for (ask, want) in [(0, 1), (1, 1), (2, 2), (3, 3), (4, 3), (5, 3), (50, 3)] {
+            s.set_run_share("a", Some(ask)).unwrap();
+            assert_eq!(s.run_by_id("a").unwrap().party.unwrap().size, Some(want), "делили на {ask}");
+        }
+        s.set_run_share("a", None).unwrap();
+        assert_eq!(s.run_by_id("a").unwrap().party.unwrap().size, None);
+        // старые данные (0.5.x позволял 4 и 5) при чтении приводятся к 3
+        let old: Party = serde_json::from_str(r#"{"others":["Other Pilot"],"sources":["rep"],"size":5}"#).unwrap();
+        assert_eq!(old.size, Some(3));
+        let none: Party = serde_json::from_str(r#"{"others":[],"sources":[]}"#).unwrap();
+        assert_eq!(none.size, None);
+        // и доля считается от 3, даже если значение попало в память мимо разбора
+        let mut r = a.clone();
+        r.party = Some(Party { size: Some(5), ..Default::default() });
+        r.loot = Some(RunLoot { isk_net: 30_000_000.0, attribution: "exact".into(), ..Default::default() });
+        s.attach_share(&mut r);
+        let l = r.loot.unwrap();
+        assert_eq!((l.isk_mine, l.share_label.as_deref()), (Some(10_000_000.0), Some("1/3")));
     }
 
     #[test]

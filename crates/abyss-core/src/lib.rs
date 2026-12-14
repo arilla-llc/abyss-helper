@@ -152,6 +152,11 @@ impl Engine {
         self.tracker.combat_now(tracker::now_utc())
     }
 
+    /// Когда клиент каждого персонажа последний раз писал логи (UTC).
+    pub fn chars_last_seen(&self) -> Vec<(u64, chrono::NaiveDateTime)> {
+        self.tracker.last_seen()
+    }
+
     pub fn snapshot(&self) -> Snapshot {
         let mut s = self.tracker.snapshot(tracker::now_utc());
         s.today = self.today_stats();

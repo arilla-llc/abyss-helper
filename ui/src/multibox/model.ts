@@ -5,7 +5,7 @@ import type { MultiboxChar, MultiboxSettings } from '../types';
 
 export const DEFAULT_MULTIBOX: MultiboxSettings = {
   enabled: false, opacity: 0.9, always_on_top: true, locked: false,
-  hide_active: false, hide_inactive: true, keep_ratio: true, labels: true,
+  hide_active: false, hide_inactive: true, keep_ratio: true, show_login: false, labels: true,
   width: 320, height: 210, order: [], chars: [],
   hotkey_next: null, hotkey_prev: null, hotkey_hit: null,
 };

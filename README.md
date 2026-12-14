@@ -72,16 +72,21 @@ All screenshots are taken on demo data (`Main Pilot` / `Alt Pilot`); to retake t
 - **Startup**: the main window opens on “Now” at launch (first launch — with a short “getting started” block);
   “Start minimized to tray” in Settings keeps only the overlay and the tray icon.
 
-## Install (recommended): build in GitHub Actions
+## Install
 
-1. Push a tag like `v0.2.0` (`git tag v0.2.0 && git push origin v0.2.0`) **or** open
+Download `Abyss Helper_x.y.z_x64-setup.exe` (NSIS) or the `.msi` from
+[Releases](https://github.com/arilla-llc/abyss-helper/releases) on your gaming PC and install it. WebView2 is usually
+already present on Windows 10/11; if not, the installer will add it.
+
+The installer is not signed, so SmartScreen may warn you: “More info → Run anyway”.
+
+## Your own build in GitHub Actions (fork)
+
+1. In your fork push a tag like `v0.2.0` (`git tag v0.2.0 && git push origin v0.2.0`) **or** open
    **Actions → Build Windows → Run workflow**.
 2. A tag creates a draft release (**Releases**, draft) with the installers.
    On a manual run the installers are in the `abyss-helper-windows` artifact on the run page.
-3. Download `Abyss Helper_x.y.z_x64-setup.exe` (NSIS) or the `.msi` on your gaming PC and install it.
-   WebView2 is usually already present on Windows 10/11; if not, the installer will add it.
-
-The installer is not signed, so SmartScreen may warn you: “More info → Run anyway”.
+3. EVE application Client ID — see “Your own Client ID”: without one, users of your build set their own in Settings.
 
 ## Local build on Windows
 
@@ -128,7 +133,11 @@ played is recorded in `window.__abyssSounds`; 0.2.2: Abyss Rock by default, “T
 voice over the fragment ~1.2 s in, mute cuts it, load/decode failure → synthesis, settings migration; 0.2.1: presets and per-alert sounds, the voice list (stubbed
 `speechSynthesis`; headless has no voices — “Signal only”), custom sound with mocked `pick_sound_file`/`read_sound`), the “First launch” block; 0.3.0: sharing (enable, name taken,
 modes and blocks, “What is stored”, the after-run question and its answers incl. auto-hide after 2 min, badges and
-“Share” in Runs, deleting data with confirmation) against a mock server, and “Support with ISK”. Every test fails on any browser console error or HTTP ≥ 400.
+“Share” in Runs, deleting data with confirmation) against a mock server, and “Support with ISK”; 0.6.0: the three
+sharing modes as radio cards (`?share=on`, `?sharemode=off|always`), connecting with the “what happens” text, “what
+goes into a packet”, sending one run by hand with per-run blocks and a preview (summary + packet JSON), “Route in game”
+on Systems (`?route=fail|net|noscope`, `?esi=two` — the permission question on the first press, one request per press,
+choosing and remembering the character, clear errors), and “Loot shared between” limited to 1, 2, 3. Every test fails on any browser console error or HTTP ≥ 400.
 
 **What e2e does not cover.** The native part: Tauri windows (transparency, always-on-top, click-through, height
 fitting, dragging), tray, global hotkeys, reading the Windows clipboard, EVE SSO login (browser, port 8765, DPAPI),
@@ -170,6 +179,14 @@ The **Systems** tab of the main window lists quiet high-sec systems around your 
   `100 − jumps/h (24 h avg) ÷ 2 − 5 × ships destroyed in 24 h − 2 × pods in 24 h`, clamped to 0–100; NPC kills are not
   penalized. ★N — you entered the abyss from this system N times (entry system from your logs). Click a row for
   **quiet hours**: jumps and kills by hour of day (your local time) from the collected history.
+- **“Route in game”** (0.6.0) — a button in the table row and in the expanded system card: sets a route to the system
+  in your EVE client (previous waypoints are cleared). It is **one ESI request per press**
+  (`POST /ui/autopilot/waypoint/`) and needs a separate optional permission, `esi-ui.write_waypoint.v1`, which can
+  only set a route waypoint. It is not requested at the normal login: on the first press the app explains what is
+  needed and opens the EVE login (the permission is added to the ones already granted). With several characters
+  connected you choose who gets the route (“Set route for”): by default the one whose EVE window is active (or was
+  active last; otherwise the one whose client wrote logs last), and the choice is remembered. The character must be
+  in game: with no running client there is nowhere to set the route — the app says so when ESI reports it.
 - **Honest about the data.** Activity comes from public ESI routes, no login: `/universe/system_jumps/` (jumps in the
   last hour) and `/universe/system_kills/` (ships, pods, NPCs in the last hour) — all systems in one response. The app
   asks once an hour by `Expires` (**2 requests per hour** in total; the same `Last-Modified` is not stored twice) and
@@ -201,6 +218,14 @@ the **Multibox** tab of the main window.
 - Previews: click — switch to that window, drag — move, corner — resize (optionally keeping the EVE aspect ratio);
   position and size are remembered per character. Options: lock layout, opacity, always on top, hide the active
   client's preview, hide all previews when neither EVE nor Abyss Helper is in focus (default on), reset layout.
+- **Login and loading screen** (0.5.1): while a client is loading a character (window title “EVE”) there is no preview
+  by default — it appears once the window gets the character name, right at that character's saved place, or, if
+  there is none, at the next free spot of the auto layout in order, without jumping. The option “Show login and
+  loading screen windows” shows them too: such a preview takes a spot, and after login moves to the character's saved
+  place only if there is one (otherwise it stays where it was).
+- **Auto layout** — rows at the top of the primary monitor's work area (excluding the taskbar) to the right of the
+  overlay, wrapping to the next row; any number of previews — once the grid is full, the next ones are placed in the
+  same order with an offset and never go off screen. Windows opening or closing don't move previews already shown.
 - Captions (from logs only): name; frame for the active window; **red frame** when the character is being hit (last
   ~5 s), scrammed or neuted; current target and **seconds on that target in a row** (switching resets disintegrator
   spool-up); own DPS over 10 s; **“other target”** when two of the group shoot one target and this one another.
@@ -235,7 +260,8 @@ times of your tier; “Statistics” has a tier filter and a by-tier table.
 The “Now” tab is the screen between runs: a checklist per character — cargo copied since the last run, which
 filament you’re burning and how many are in cargo, EVE API connected, the current fit and whether you have enough
 charges. Charges, paste and boosters used are counted from cargo copies before and after the run and subtracted from
-the run total at Jita prices (“consumables −X”). After 3 such runs the app warns: “⚠ missiles: used up to 2,209 per
+the run total at Jita prices (“consumables −X”); their growth is loot only if the “before” copy was taken at most
+15 minutes before entry (see “Exact — from the cargo hold”). After 3 such runs the app warns: “⚠ missiles: used up to 2,209 per
 run, 1,840 in cargo (+80 loaded) — may run short” — in the checklist and as one line in the overlay. Stats are taken
 for the fit, otherwise the ship, otherwise any ship of this tier, otherwise all runs. What’s loaded in weapons isn’t
 visible in a cargo copy — it comes from the fit. “Statistics → Used per run” shows the average, maximum and p90.
@@ -276,9 +302,11 @@ The same list is shown in the app **before login** (first run, the “Connect a 
 | `esi-location.read_ship_type.v1` | type and name of the ship the character is sitting in | link a run to its ship and fit (“Now”, history, statistics by fit) |
 | `esi-fleets.read_fleet.v1` | whether the character is in a fleet and its role; for the commander — the member count | recognize a group run and offer to split the loot |
 | `esi-ui.open_window.v1` *(optional)* | open a window in the EVE client (character info) | only the “Support with ISK → Open in game” button; not part of the main login, EVE asks separately on the first press |
+| `esi-ui.write_waypoint.v1` *(optional)* | set a route waypoint in the EVE client (autopilot destination); the only write permission, and that is all it can do | only the “Route in game” button on the Systems tab; not part of the main login, EVE asks separately on the first press |
 
 - **Read-only:** the app changes nothing in the game — it doesn’t move items, spend ISK, sell or write anything (the
-  only exception is the optional “open a window”, and only when you press the button).
+  only exceptions are the two optional permissions — “open a window” and “set a route” — and only when you press the
+  button).
 - The app never sees your EVE **password** — you log in on the CCP website. **Tokens** are stored only on this PC,
   encrypted (Windows DPAPI), see “Privacy”.
 - Character data goes to **no third parties** — except “Sharing”, and only if you turn it on yourself (the login token
@@ -317,10 +345,14 @@ the breakdown: dropped / burned / history estimate / attributed to runs.
 **Exact — from the cargo hold (Ctrl+C).** Before entering and after leaving, select everything in the cargo hold and
 press Ctrl+C: the run loot is whatever was added to the cargo (✓ in “Runs”), and the total appears immediately.
 Filament — exactly one burned; if the same one dropped — +1 loot, a different kind — also loot. Mutated modules,
-blueprints, skillbooks are priced at Jita, no price — “no price” (0 in the total). Growth of charges/paste/boosters
-isn’t loot (reloading), their decrease is “consumables −X”. The “before” copy is at most 60 min before entry, the
-“after” copy within 5 min after exit; the overlay reminds you of both. Without a “before” copy the previous copy is
-used if exactly one run lies between them, otherwise ESI. Works with the English and Russian clients; only the
+blueprints, skillbooks are priced at Jita, no price — “no price” (0 in the total). The “before” copy is at most 60 min
+before entry, the “after” copy within 5 min after exit; the overlay reminds you of both. Without a “before” copy the
+previous copy is used if exactly one run lies between them, otherwise ESI.
+**Charges, paste, boosters** (0.5.1): if the “before” copy was taken at most **15 minutes** before entry, the “after”
+copy within 5 minutes after exit and only this run lies between them, there was nowhere to restock — their growth is
+loot too (Jita prices; a charge returned from the weapons when swapping ammo is not loot). Otherwise (“before” copy
+older than 15 minutes, or compared with the previous copy) their growth counts as a refill, not loot. Their decrease
+is always “consumables −X”. Works with the English and Russian clients; only the
 clipboard text is read and only while the app runs. Can be turned off in Settings.
 
 **Run fit.** On entering the abyss the app remembers the ship and its current fit — from the latest asset snapshot
@@ -331,21 +363,16 @@ time, ISK/hour, differences from the main fit of the same ship.
 
 ### Your own Client ID (optional)
 
-In “Settings → Advanced (your own Client ID)” you can set your own EVE application (empty — the built-in one):
+In “Settings → Advanced (your own Client ID)” you can set your own EVE application (empty — the one built into the build):
 [developers.eveonline.com](https://developers.eveonline.com) → **Create Application** → **Authentication & API Access**,
 Callback URL `http://localhost:8765/callback`, scopes `esi-assets.read_assets.v1`, `esi-wallet.read_character_wallet.v1`,
-`esi-killmails.read_killmails.v1`, `esi-location.read_ship_type.v1`, `esi-fleets.read_fleet.v1` and (for “Support with ISK”)
-`esi-ui.open_window.v1`. No secret key is needed (PKCE).
+`esi-killmails.read_killmails.v1`, `esi-location.read_ship_type.v1`, `esi-fleets.read_fleet.v1` and the optional
+`esi-ui.open_window.v1` (for “Support with ISK”) and `esi-ui.write_waypoint.v1` (for “Route in game”). No secret key is
+needed (PKCE).
 
-### For the build author: built-in Client ID and contact
-
-A PKCE Client ID is not a secret; it can live in the repository. At build time (`src-tauri/build.rs`) it is taken from:
-1. the `EVE_CLIENT_ID` environment variable (in GitHub Actions — repository variable
-   **Settings → Secrets and variables → Actions → Variables → `EVE_CLIENT_ID`**, the workflow passes `${{ vars.EVE_CLIENT_ID }}`);
-2. otherwise the first non-empty line (not `#`) of `src-tauri/esi_client_id.txt`;
-3. otherwise empty — then users must set their own Client ID in Settings.
-
-The User-Agent contact (`Abyss Helper/<version> (contact: …)`) works the same way: `EVE_CONTACT` or `src-tauri/esi_contact.txt`.
+**Building a fork.** To build in your own Client ID set the `EVE_CLIENT_ID` environment variable at build time (or
+the first non-empty line of `src-tauri/esi_client_id.txt`); the contact for the ESI `User-Agent` header is `EVE_CONTACT`
+(or `src-tauri/esi_contact.txt`). A PKCE Client ID is not a secret. If nothing is set, the Client ID is entered in Settings.
 
 ## Cargo-copy loot and group runs
 
@@ -355,32 +382,47 @@ The User-Agent contact (`Abyss Helper/<version> (contact: …)`) works the same 
   card in the overlay, one run in statistics. After leaving, the overlay asks whether to split the loot evenly
   (the choice is remembered).
 - If the log shows reps from other players, fleet chat, or ESI says you’re in a fleet, the overlay asks how many
-  people shared the loot; profit is counted with your share (changeable in “Runs”). For fleet detection via ESI add
+  people shared the loot — 1, 2 or 3 (at most three ships fit into one abyss: up to 3 frigates, up to 2 destroyers, or
+  one cruiser; values 4–5 saved by older versions are read as 3); profit is counted with your share (changeable in
+  “Runs” — “Loot shared between: 1 2 3”). For fleet detection via ESI add
   the `esi-fleets.read_fleet.v1` scope to your application at developers.eveonline.com and log in again.
 
 ## Sharing
 
-Optional, off by default: **Settings → Sharing → Enable sharing**. Pick one of your EVE-connected characters; its
-EVE login token is sent to the common-database server **once** to prove you are an EVE pilot, and the server returns
-its own API key (stored encrypted with DPAPI next to the ESI tokens, in `share_key.json`; it only works for the server
-that issued it). Publicly you appear as the server pseudonym (“Pilot-7F3A”) or a display name you set.
+Optional, off by default. **Settings → Sharing** has two independent choices: *when* to share and *what* goes into a
+packet.
 
-- **Modes:** “Ask after a run” (default — the overlay asks “Share this run? All / No loot / No / Always” for 2 minutes
-  after you leave the abyss, then hides itself = “No”), “Always”, “Only manually” (the “Share” button in Runs).
-- **Blocks:** combat (damage per room, threats, NPCs), fit (modules, drones, EFT without the fit name), loot (items,
-  ISK, filament and supplies). Each run shows a badge in Runs: shared / queued / error / not shared.
-- **Sent:** run start rounded to the hour, duration and rooms, tier and weather, ship type. **Never sent:** solar
-  systems, stations and regions, your or other players’ character names, corporations and alliances (player ships seen
-  in the combat log are cut out on the client, and again on the server).
+- **When to share** — three modes shown as cards:
+  - **“Don’t share”** (default) — nothing is sent on its own; you can still send a single run by hand;
+  - **“Ask after every run”** — the overlay asks “Share this run? All / No loot / No / Always” for 2 minutes after you
+    leave the abyss (then hides itself = “No”); only what you confirm is sent;
+  - **“Automatically”** — every finished run is sent on its own.
+- **What goes into a packet** (applies in every mode) — block checkboxes: **combat** (damage per room, threats, NPCs),
+  **fit** (modules, drones, EFT text without your fit name), **loot** (items, ISK, filament and supplies).
+  **Always sent:** run start rounded down to the hour, duration and rooms (spawn, time), tier and weather, ship type,
+  group size (a number). **Never sent:** systems (stations, regions), names — yours and other players’ —
+  corporations, fleet, exact time (player ships seen in the combat log are cut out on the client, and again on the
+  server).
+- **Connecting to the server** happens once — the first time you pick a mode other than “Don’t share”, or on your
+  first manual send. Before that the app shows exactly what will happen: the EVE login token of the chosen character
+  is sent to the common-database server **once** to prove you are an EVE pilot (the server does not store it), and the
+  server returns its own API key (stored encrypted with DPAPI next to the ESI tokens, in `share_key.json`; it only
+  works for the server that issued it). Publicly you appear as the server pseudonym (“Pilot-7F3A”) or a display name
+  you set. Connecting from a manual send does not change the mode — it stays “Don’t share”.
+- **Sending one run by hand:** Runs → a run → **“Share…”** opens a small window: blocks *for this run only* (defaults
+  come from Settings, which are not changed), a preview of what will be sent (a short summary per block and the
+  expandable packet JSON — exactly what the server receives), and “Send” / “Cancel”. It works in every mode; if the
+  server is not connected, the window offers to connect. Each run shows a badge: shared / queued / error / not shared.
+  A run that was already sent can be sent again with other blocks — the server replaces it entirely (blocks you turn
+  off are removed there). A single run cannot be withdrawn from the server (its API has no such request) — only
+  “Delete my data on the server” as a whole.
 - The queue lives in `abyss.db` (`share_queue`); a background thread sends every 30 s, retries 429/5xx/network errors
   with backoff, marks 422 as an error, and asks to reconnect on 401. If loot arrives later (ESI sync / cargo copy), the
   whole run is re-sent — the server replaces it.
-- **What is stored** shows the server’s `GET /v1/me`; **Disconnect** revokes the key; **Delete my data on the server**
+- **What is stored** shows the server’s `GET /v1/me`; **Disconnect from server** revokes the key (the mode is “Don’t share” again); **Delete my data on the server**
   (with confirmation) removes your account, runs, fits and keys there. “View common statistics” opens the site.
-- Build: the server address is built in from `SHARE_SERVER_URL` (or `src-tauri/share_server_url.txt`); otherwise set it
-  in “Advanced”. Only `https://` (plain `http://` only for `127.0.0.1`/`localhost`).
-- End-to-end check against a real local server: `src-tauri/tests/share-e2e.sh` (needs the closed server repository
-  next to this one; signs test JWTs with the server’s test RSA key).
+- The server address is built into the build and cannot be changed in the app (your access token goes only there); in your own build — `SHARE_SERVER_URL` at build time.
+  Only `https://` (plain `http://` only for `127.0.0.1`/`localhost`).
 
 ## Where data lives
 
@@ -417,10 +459,14 @@ Sharing results with the common-database server is opt-in (see “Sharing”).
 - `esi.evetech.net` without login — Systems: `/universe/system_jumps/` and `/universe/system_kills/` once an hour
   (2 requests per hour, nothing about you in the request; can be turned off on the Systems tab). The system map is
   built in and never requested;
-- only if you enable sharing — the common-database server: the EVE login token once (verification), then run packets
+- only if you connect sharing — the common-database server: the EVE login token once (verification), then run packets
   (see “Sharing” — no systems, names or corporations) with the server’s own key; `GET /v1/site` for the donation name;
 - only when you press “Support with ISK → Open in game” — ESI `/ui/openwindow/information/` with the optional
-  `esi-ui.open_window.v1` permission (asked for by a separate EVE login the first time, not part of the main login).
+  `esi-ui.open_window.v1` permission (asked for by a separate EVE login the first time, not part of the main login);
+- only when you press “Route in game” (Systems) — ESI `POST /ui/autopilot/waypoint/` (one request per press: the
+  system id and “clear other waypoints”) with the optional `esi-ui.write_waypoint.v1` permission (likewise asked for
+  by a separate login on the first press). It is the only request that changes anything in the game, and all it
+  changes is the autopilot route.
 
 All ESI requests carry `User-Agent: Abyss Helper/<version> (contact: …)`, as CCP asks.
 
@@ -435,9 +481,8 @@ Disconnect”; revoke access completely — at https://community.eveonline.com/s
 
 Abyss Helper is free. If it helps you, **Support with ISK** (a small link at the bottom of the main window sidebar,
 and at the bottom of Settings) shows the character to send ISK to in game (write `anon` in the reason to stay
-anonymous), “Open in game” and “Copy name”. No pop-ups or reminders. The donation character is built in
-(`DONATION_CHARACTER_NAME` / `src-tauri/donation_character.txt`) or taken from the sharing server; without it the link
-is hidden. `BOOSTY_URL` / `GITHUB_SPONSORS_URL` at build time add links.
+anonymous), “Open in game” and “Copy name”. No pop-ups or reminders. In a build without a donation character the
+link is not shown.
 
 ## License
 

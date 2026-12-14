@@ -135,12 +135,12 @@ fn burn_hint_and_unknown_hint() {
     // без выбора: в трюме был один вид — он и сгорел (выпал такой же: убыли нет, лут +1)
     let b = copy(t("2026-12-07T10:00:00"), "Chaotic Electrical Filament\t1");
     let a = copy(t("2026-12-07T10:20:00"), "Chaotic Electrical Filament\t1");
-    let l = abyss_core::cargo::run_loot_of(&b, &a, &prices(), &Default::default(), None);
+    let l = abyss_core::cargo::run_loot_of(&b, &a, &prices(), &Default::default(), None, None);
     assert_eq!((l.isk_loot, l.isk_burned, l.isk_net), (25_000_000.0, 25_000_000.0, 0.0));
     // в трюме два вида, выбор не сделан, тир/погода неизвестны, убыл один — он
     let b = copy(t("2026-12-07T10:00:00"), "Chaotic Electrical Filament\t2\nChaotic Dark Filament\t1");
     let a = copy(t("2026-12-07T10:20:00"), "Chaotic Electrical Filament\t1\nChaotic Dark Filament\t1");
-    let l = abyss_core::cargo::run_loot_of(&b, &a, &prices(), &Default::default(), None);
+    let l = abyss_core::cargo::run_loot_of(&b, &a, &prices(), &Default::default(), None, None);
     assert_eq!((l.burned[0].name.as_str(), l.items.len()), ("Chaotic Electrical", 0));
 }
 

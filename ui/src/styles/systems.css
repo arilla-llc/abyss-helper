@@ -70,3 +70,20 @@
 
 .sys-foot { font-size: 12px; color: var(--text-2); display: flex; flex-direction: column; gap: 4px; }
 .sys-foot p { margin: 0; }
+
+/* «Маршрут в игре» */
+.sys-table th.sys-act, .sys-table td.sys-act { width: 30px; padding-left: 2px; padding-right: 8px; }
+.sys-route-btn { display: inline-grid; place-items: center; width: 24px; height: 24px; padding: 0; border-radius: 7px; border: 1px solid transparent; background: none; color: var(--text-3); cursor: pointer; }
+.sys-tr:hover .sys-route-btn, .sys-tr.open .sys-route-btn { color: var(--accent); border-color: var(--border-strong); background: var(--surface-solid); }
+.sys-route-btn:hover:not(:disabled) { border-color: var(--accent); }
+.sys-route-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; color: var(--accent); }
+.sys-route-btn:disabled { opacity: .5; cursor: default; }
+.sys-detail-act { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; font-size: 12.5px; }
+.sys-detail-act .btn svg { margin-right: 5px; vertical-align: -2px; }
+.sys-route-who { font-size: 12.5px; }
+.sys-route-msg { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin: 0 0 12px; padding: 9px 12px; border-radius: var(--r); border: 1px solid var(--border-strong); background: var(--surface-2); font-size: 13px; line-height: 1.45; }
+.sys-route-msg > span:first-child { flex: 1; min-width: 240px; }
+.sys-route-msg.ok { border-color: var(--ok); }
+.sys-route-msg.bad { border-color: var(--danger); }
+.sys-route-msg b { font-weight: 650; }
+.sys-route-btns { display: inline-flex; gap: 8px; }

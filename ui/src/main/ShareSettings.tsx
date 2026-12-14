@@ -1,5 +1,6 @@
 // Настройки: «Обмен результатами» (Sharing). Все запросы к серверу — в Rust (команды share_*).
 import { useEffect, useState } from 'react';
+import type React from 'react';
 import type { EsiCharacter, Settings, ShareBlocks, ShareInfo, ShareMode } from '../types';
 import {
   esiCharacters, exportRuns, getSettings, patchSettings, shareConnect, shareDeleteMe, shareDisconnect, shareInfo, shareMe,
@@ -7,8 +8,7 @@ import {
 } from '../api';
 import { fmtNum } from '../format';
 import { rich, t } from '../i18n';
-import { IconChevron, IconDownload, IconGlobe, IconShare } from '../icons';
-import { Segmented } from './MainWindow';
+import { IconDownload, IconGlobe, IconShare } from '../icons';
 
 /** Код ошибки из Rust → текст; `raw` — исходная часть (сеть, ответ сервера), показывается как есть. */
 export function shareError(e: unknown): { text: string; raw: string | null } {
@@ -30,35 +30,116 @@ export function ShareErr({ e, testid }: { e: unknown; testid?: string }) {
   );
 }
 
-const MODES: ShareMode[] = ['ask', 'always', 'off'];
+/** Порядок карточек режима: по умолчанию — «Не делиться». */
+export const SHARE_MODES: ShareMode[] = ['off', 'ask', 'always'];
+export const SHARE_BLOCKS = ['combat', 'fit', 'loot'] as const;
+
+/** Имя сервера для текста («abysshelper.com»). */
+const hostOf = (url: string | null | undefined) => { try { return url ? new URL(url).host : ''; } catch { return ''; } };
+
+/** Галочки блоков пакета (бой / фит / лут) с пояснениями. `prefix` — префикс data-testid. */
+export function ShareBlocksPicker({ value, onChange, prefix = 'share-block', extra }: {
+  value: ShareBlocks; onChange: (b: ShareBlocks) => void; prefix?: string; extra?: (k: keyof ShareBlocks) => React.ReactNode;
+}) {
+  return (
+    <div className="toggles share-blocks">
+      {SHARE_BLOCKS.map((k) => (
+        <label className="toggle" key={k}>
+          <input type="checkbox" checked={value[k]} data-testid={`${prefix}-${k}`} onChange={(e) => onChange({ ...value, [k]: e.target.checked })} />
+          <span className="sw" />
+          <span><b>{t(`share.block.${k}`)}</b><span className="muted small"> — {extra ? extra(k) : t(`share.block_d.${k}`)}</span></span>
+        </label>
+      ))}
+    </div>
+  );
+}
+
+/** «Всегда уходит / никогда не уходит» — одинаково в настройках и в окне ручной отправки. */
+export function ShareAlwaysNever() {
+  return (
+    <div className="share-what" data-testid="share-what">
+      <div><b>{t('share.base_head')}</b> {t('share.base_list')}</div>
+      <div data-testid="share-never"><b>{t('share.never_head')}</b> {t('share.never_list')}</div>
+    </div>
+  );
+}
+
+/**
+ * Подключение к серверу: понятный текст, что именно произойдёт, выбор персонажа и кнопка.
+ * `mode` — режим, который будет действовать после подключения (`off` — подключение из ручной отправки).
+ */
+export function ShareConnectBox({ info, mode, label, onDone, onCancel }: {
+  info: ShareInfo | null; mode: ShareMode; label: string; onDone: (i: ShareInfo) => void | Promise<void>; onCancel?: () => void;
+}) {
+  const [chars, setChars] = useState<EsiCharacter[] | null>(null);
+  const [pick, setPick] = useState<number | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<unknown>(null);
+  useEffect(() => {
+    esiCharacters().then((l) => {
+      const ok = l.filter((c) => !c.error);
+      setChars(ok);
+      setPick((p) => p ?? ok[0]?.char_id ?? null);
+    }).catch(() => setChars([]));
+  }, []);
+  const noServer = info != null && !info.server_url;
+  const who = chars?.find((c) => c.char_id === pick);
+  const go = async () => {
+    if (pick == null) return;
+    setErr(null); setBusy(true);
+    try { await onDone(await shareConnect(pick, mode)); } catch (e) { setErr(e); } finally { setBusy(false); }
+  };
+  return (
+    <div className="share-connect" data-testid="share-connect-box">
+      <b>{t('share.connect_h')}</b>
+      {noServer ? (
+        <span className="hint bad" data-testid="share-no-server"><i />{t('share.no_server')}</span>
+      ) : chars && chars.length === 0 ? (
+        <span className="muted" data-testid="share-need-esi">{t('share.need_esi')}</span>
+      ) : (
+        <>
+          <ol className="share-steps" data-testid="share-connect-steps">
+            <li>{rich('share.connect_1', { name: who?.name ?? '…', server: hostOf(info?.server_url) })}</li>
+            <li>{t('share.connect_2')}</li>
+            <li>{t('share.connect_3')}</li>
+            <li data-testid="share-connect-after">{t(`share.connect_after.${mode}`)}</li>
+          </ol>
+          <div className="field-row wrap">
+            {chars && chars.length > 1 && (
+              <select className="input select" value={pick ?? ''} onChange={(e) => setPick(Number(e.target.value))} data-testid="share-char" title={t('share.connect_char')}>
+                {chars.map((c) => <option key={c.char_id} value={c.char_id}>{c.name}</option>)}
+              </select>
+            )}
+            <button className="btn primary" onClick={go} disabled={busy || pick == null} data-testid="share-connect">{busy ? t('share.connecting') : label}</button>
+            {onCancel && <button className="btn ghost" onClick={onCancel} disabled={busy} data-testid="share-connect-cancel">{t('share.cancel')}</button>}
+          </div>
+        </>
+      )}
+      {noServer && onCancel && <div className="field-row"><button className="btn ghost" onClick={onCancel} data-testid="share-connect-cancel">{t('share.cancel')}</button></div>}
+      {err != null && <ShareErr e={err} />}
+    </div>
+  );
+}
 
 export function ShareSection({ settings, onSaved, flash }: {
   settings: Settings | null; onSaved: (s: Settings) => void; flash: (msg: string) => void;
 }) {
   const [info, setInfo] = useState<ShareInfo | null>(null);
-  const [chars, setChars] = useState<EsiCharacter[]>([]);
-  const [pick, setPick] = useState<number | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [err, setErr] = useState<unknown>(null);
   const [name, setName] = useState('');
   const [nameErr, setNameErr] = useState<unknown>(null);
   const [me, setMe] = useState<Record<string, unknown> | null>(null);
   const [confirmDel, setConfirmDel] = useState(false);
-  const [adv, setAdv] = useState(false);
-  const [server, setServer] = useState('');
+  /** Режим, выбранный до подключения: показываем, что произойдёт, и ждём подтверждения. */
+  const [pending, setPending] = useState<ShareMode | null>(null);
   const sh = sharingOf(settings);
 
   const reload = () => shareInfo().then((i) => { setInfo(i); setName(i.display_name ?? ''); }).catch(() => {});
   useEffect(() => {
     reload();
-    esiCharacters().then((l) => {
-      const ok = l.filter((c) => !c.error);
-      setChars(ok);
-      setPick((p) => p ?? ok[0]?.char_id ?? null);
-    }).catch(() => {});
     return subscribeShare(reload);
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
-  useEffect(() => { setServer(sh.server_url); }, [sh.server_url]);
 
   const refreshSettings = async () => onSaved(await getSettings());
   const run = async (what: string, f: () => Promise<unknown>) => {
@@ -68,7 +149,22 @@ export function ShareSection({ settings, onSaved, flash }: {
   };
   const patch = async (p: Partial<typeof sh>) => onSaved(await patchSettings({ sharing: { ...sh, ...p } }));
 
-  const connect = () => pick != null && run('connect', async () => { const i = await shareConnect(pick); flash(t('share.connected', { name: i.public_name ?? '' })); });
+  const connected = !!info?.connected;
+  const noServer = info != null && !info.server_url;
+  /** Действующий режим: без подключения ничего не уходит — «Не делиться». */
+  const mode: ShareMode = connected ? sh.mode : 'off';
+  const pickMode = (m: ShareMode) => {
+    setErr(null);
+    if (connected) { setPending(null); if (m !== sh.mode) patch({ mode: m }).catch(setErr); return; }
+    // не подключено: «Не делиться» — как есть; иначе сначала объяснить подключение
+    setPending(m === 'off' ? null : m);
+  };
+  const onConnected = async (i: ShareInfo) => {
+    setPending(null);
+    setInfo(i); setName(i.display_name ?? '');
+    await refreshSettings();
+    flash(t('share.connected', { name: i.public_name ?? '' }));
+  };
   const disconnect = () => run('disconnect', async () => { await shareDisconnect(); setMe(null); flash(t('share.disconnected')); });
   const delMe = () => run('delete', async () => { await shareDeleteMe(); setMe(null); setConfirmDel(false); flash(t('share.deleted')); });
   const showMe = () => run('me', async () => setMe(me ? null : await shareMe()));
@@ -78,7 +174,6 @@ export function ShareSection({ settings, onSaved, flash }: {
     try { const i = await shareSetName(n); setInfo(i); setName(i.display_name ?? ''); await refreshSettings(); flash(t('share.name_saved')); }
     catch (e) { setNameErr(e); } finally { setBusy(null); }
   };
-  const saveServer = () => patch({ server_url: server.trim() }).then(reload);
   const doExport = async () => {
     const json = await exportRuns();
     const blob = new Blob([json], { type: 'application/json' });
@@ -90,17 +185,7 @@ export function ShareSection({ settings, onSaved, flash }: {
     flash(t('set.file_saved'));
   };
 
-  const connected = !!info?.connected;
-  const noServer = info != null && !info.server_url;
-  const advOpen = adv || noServer;
-  const blockToggle = (k: keyof ShareBlocks) => (
-    <label className="toggle" key={k}>
-      <input type="checkbox" checked={sh.blocks[k]} data-testid={`share-block-${k}`}
-        onChange={(e) => patch({ blocks: { ...sh.blocks, [k]: e.target.checked } })} />
-      <span className="sw" />{t(`share.block.${k}`)}<span className="muted small"> — {t(`share.block_d.${k}`)}</span>
-    </label>
-  );
-
+  const shown = pending ?? mode;
   return (
     <section className="card setting" data-testid="share-card">
       <div className="set-ico"><IconShare size={18} /></div>
@@ -108,40 +193,48 @@ export function ShareSection({ settings, onSaved, flash }: {
         <h3>{t('share.title')}</h3>
         <p>{t('share.desc')}</p>
 
-        <div className="share-what" data-testid="share-what">
-          <div><b>{t('share.sent_head')}</b> {t('share.sent_list')}</div>
-          <div><b>{t('share.never_head')}</b> {t('share.never_list')}</div>
+        <span className="share-h">{t('share.mode_h')}</span>
+        <div className="share-modes" role="radiogroup" aria-label={t('share.mode_h')} data-testid="share-modes" data-mode={mode}>
+          {SHARE_MODES.map((m) => (
+            <button key={m} type="button" role="radio" aria-checked={shown === m} className={`share-mode${shown === m ? ' on' : ''}${pending === m ? ' pending' : ''}`}
+              disabled={busy != null || (m !== 'off' && noServer && !connected)} onClick={() => pickMode(m)} data-testid={`share-mode-${m}`}>
+              <i className="radio" />
+              <span className="share-mode-t">{t(`share.mode.${m}`)}{m === 'off' && <small>{t('share.mode_default')}</small>}</span>
+              <span className="share-mode-d">{t(`share.mode_d.${m}`)}</span>
+            </button>
+          ))}
         </div>
-
-        {!connected && (
-          <div className="share-connect">
-            {info?.reconnect && <span className="hint bad" data-testid="share-reconnect"><i />{t('share.reconnect')}</span>}
-            {noServer && <span className="hint bad" data-testid="share-no-server"><i />{t('share.no_server')}</span>}
-            {chars.length === 0 ? (
-              <span className="muted" data-testid="share-need-esi">{t('share.need_esi')}</span>
-            ) : (
-              <div className="field-row">
-                {chars.length > 1 && (
-                  <select className="input select" value={pick ?? ''} onChange={(e) => setPick(Number(e.target.value))} data-testid="share-char">
-                    {chars.map((c) => <option key={c.char_id} value={c.char_id}>{c.name}</option>)}
-                  </select>
-                )}
-                <button className="btn primary" onClick={connect} disabled={busy != null || pick == null || noServer} data-testid="share-connect">
-                  {busy === 'connect' ? t('share.connecting') : chars.length === 1 ? t('share.enable_as', { name: chars[0].name }) : t('share.enable')}
-                </button>
-              </div>
-            )}
-            <span className="muted small">{t('share.token_note')}</span>
-          </div>
+        {noServer && <span className="hint bad" data-testid="share-no-server"><i />{t('share.no_server')}</span>}
+        {connected && mode === 'off' && <span className="muted small" data-testid="share-off-note">{t('share.mode_keep')}</span>}
+        {!connected && pending == null && !noServer && <span className="muted small" data-testid="share-not-connected">{t('share.not_connected_note')}</span>}
+        {pending != null && !connected && (
+          <ShareConnectBox info={info} mode={pending} label={t('share.connect_btn')} onDone={onConnected} onCancel={() => setPending(null)} />
         )}
+
+        <span className="share-h">{t('share.blocks_h')}</span>
+        <div className="share-include" data-testid="share-include">
+          <ShareBlocksPicker value={sh.blocks} onChange={(b) => { patch({ blocks: b }).catch(setErr); }} />
+          <ShareAlwaysNever />
+          <span className="muted small">{t('share.blocks_note')}</span>
+        </div>
 
         {connected && info && (
           <div className="share-on" data-testid="share-on">
+            <span className="share-h">{t('share.server_h')}</span>
             <div className="share-who" data-testid="share-who">
               {rich('share.you_are', { name: info.public_name ?? '' })}
               {info.char_name && <span className="muted"> · {t('share.via', { name: info.char_name })}</span>}
             </div>
             {info.forbidden && <span className="hint bad" data-testid="share-forbidden"><i />{t('share.err.forbidden')}</span>}
+            {info.reconnect && (
+              <div className="field-row wrap">
+                <span className="hint bad" data-testid="share-reconnect"><i />{t('share.reconnect')}</span>
+                <button className="btn sm" onClick={() => setPending(sh.mode)} data-testid="share-reconnect-btn">{t('share.reconnect_btn')}</button>
+              </div>
+            )}
+            {info.reconnect && pending != null && (
+              <ShareConnectBox info={info} mode={pending} label={t('share.reconnect_btn')} onDone={onConnected} onCancel={() => setPending(null)} />
+            )}
             <div className="share-grid">
               <span className="lbl">{t('share.display_name')}</span>
               <div className="field-col">
@@ -154,22 +247,12 @@ export function ShareSection({ settings, onSaved, flash }: {
                 <span className="muted small">{t('share.name_hint')}</span>
                 {nameErr != null && <ShareErr e={nameErr} testid="share-name-err" />}
               </div>
-
-              <span className="lbl">{t('share.mode')}</span>
-              <div className="field-col" data-testid="share-mode">
-                <Segmented value={sh.mode} onChange={(m) => patch({ mode: m })} options={MODES.map((m) => ({ v: m, label: t(`share.mode.${m}`) }))} />
-                <span className="muted small">{t(`share.mode_d.${sh.mode}`)}</span>
-              </div>
-
-              <span className="lbl">{t('share.blocks')}</span>
-              <div className="toggles share-blocks">{(['combat', 'fit', 'loot'] as const).map(blockToggle)}</div>
             </div>
 
             <div className="share-status muted small" data-testid="share-status">
               {t('share.counts', { sent: fmtNum(info.counts.sent), queued: fmtNum(info.counts.queued), error: fmtNum(info.counts.error) })}
               {info.last_error && <> · <span data-raw>{info.last_error}</span></>}
             </div>
-            {info.reconnect && <span className="hint bad" data-testid="share-reconnect"><i />{t('share.reconnect')}</span>}
 
             <div className="field-row wrap">
               <button className="btn" onClick={() => shareOpenSite().catch(setErr)} data-testid="share-site"><IconGlobe size={15} />{t('share.site')}</button>
@@ -193,21 +276,6 @@ export function ShareSection({ settings, onSaved, flash }: {
         )}
 
         {err != null && <ShareErr e={err} />}
-
-        <button className="link-btn" onClick={() => setAdv(!adv)} data-testid="share-adv">
-          <IconChevron size={13} className={advOpen ? 'rot' : ''} />{t('share.advanced')}
-        </button>
-        {advOpen && (
-          <div className="field-col share-adv">
-            <div className="field-row">
-              <input className="input mono" value={server} onChange={(e) => setServer(e.target.value)} spellCheck={false} data-testid="share-server"
-                placeholder={info?.builtin_server ? t('share.server_builtin', { url: info.builtin_server }) : 'https://…'} />
-              <button className="btn" onClick={saveServer} disabled={server.trim() === sh.server_url}>{t('common.save')}</button>
-            </div>
-            <span className="muted small">{t('share.server_hint')}</span>
-            {info?.server_error && <ShareErr e={info.server_error} testid="share-server-err" />}
-          </div>
-        )}
 
         <div className="field-row">
           <button className="btn" onClick={doExport}><IconDownload size={15} />{t('set.export')}</button>

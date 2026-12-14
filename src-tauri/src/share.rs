@@ -26,6 +26,9 @@ use std::time::Duration;
 
 /// Адрес сервера, встроенный при сборке (`SHARE_SERVER_URL` / `share_server_url.txt`, см. build.rs); пусто — нет.
 pub const BUILTIN_SERVER_URL: &str = env!("EMBED_SHARE_SERVER_URL");
+/// Режимы обмена (`SharingSettings.mode`): `off` — не делиться (только вручную), `ask` — спрашивать после
+/// каждого забега, `always` — автоматически.
+pub const MODES: [&str; 3] = ["off", "ask", "always"];
 /// Как часто поток очереди просыпается сам.
 pub const TICK: Duration = Duration::from_secs(30);
 /// Вопрос «Поделиться забегом?» — столько секунд после выхода (дальше — как «Нет»).
@@ -56,10 +59,12 @@ pub fn validate_url(s: &str) -> Result<String, String> {
     Ok(u.as_str().trim_end_matches('/').to_string())
 }
 
-/// Адрес из настроек (переопределение), иначе встроенный. `None` — не задан.
+/// Адрес сервера — только встроенный в сборку; `None` — не задан. Пользователь сменить его не может:
+/// серверу при подключении уходит токен входа EVE, поэтому адрес — только тот, что выбрал автор сборки.
+/// `server_url` из настроек учитывается лишь в отладочной сборке (локальный сервер в тестах).
 pub fn effective_url(s: &SharingSettings) -> Result<Option<String>, String> {
-    let v = s.server_url.trim();
-    let v = if v.is_empty() { BUILTIN_SERVER_URL.trim() } else { v };
+    let dev = if cfg!(debug_assertions) { s.server_url.trim() } else { "" };
+    let v = if dev.is_empty() { BUILTIN_SERVER_URL.trim() } else { dev };
     if v.is_empty() {
         return Ok(None);
     }

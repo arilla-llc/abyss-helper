@@ -20,7 +20,7 @@ export type ShareAsk = {
   ship_name: string | null; tier: number | null; weather: string | null;
 };
 export type ShareAnswer = 'all' | 'noloot' | 'no' | 'always';
-export type ShareMode = 'ask' | 'always' | 'off';
+export type ShareMode = 'ask' | 'always' | 'off'; // off — не делиться (только вручную), ask — спрашивать, always — автоматически
 export type ShareBlocks = { combat: boolean; fit: boolean; loot: boolean };
 /** Обмен результатами (Settings.sharing). enabled ставит/снимает Rust (подключение/отключение). */
 export type SharingSettings = {
@@ -38,6 +38,8 @@ export type ShareInfo = {
   char_id: number | null; char_name: string | null; connected_at: string | null;
   reconnect: boolean; forbidden: boolean; counts: ShareCounts; last_error: string | null; last_sent_at: string | null;
 };
+/** Команда share_preview: пакет забега (схема сервера RunPacket) с выбранными блоками — ровно то, что уйдёт. */
+export type SharePreview = { packet: Record<string, unknown> };
 /** Статус забега в очереди обмена; нет записи — «не отправлялся». */
 export type ShareStatus = { status: 'queued' | 'sent' | 'error' | 'declined'; error: string | null; sent: boolean };
 
@@ -136,6 +138,7 @@ export type MultiboxChar = { name: string; show: boolean; hotkey: string | null 
 export type MultiboxSettings = {
   enabled: boolean; opacity: number; always_on_top: boolean; locked: boolean;
   hide_active: boolean; hide_inactive: boolean; keep_ratio: boolean; labels: boolean;
+  show_login: boolean; // 0.5.1: миниатюры окон экрана входа/загрузки (по умолчанию нет)
   width: number; height: number;
   order: string[]; chars: MultiboxChar[];
   hotkey_next: string | null; hotkey_prev: string | null; hotkey_hit: string | null;
@@ -285,6 +288,7 @@ export type RunLoot = {
   copy_before?: string | null; // UTC ISO копии трюма «до входа»
   copy_after?: string | null; // … «после выхода»
   burn_esi?: boolean; // у забега по копиям филамент — по ESI
+  fresh?: boolean; // 0.5.1: копия «до» ≤ 15 мин до входа — рост зарядов/пасты/бустеров вошёл в лут
   unconfirmed?: { type_id: number; name: string; qty: number; isk: number | null }[]; // по копии, ESI ещё не подтвердил
   unconfirmed_burned?: { name: string; qty: number; isk: number }[];
   share?: number | null; // доля пользователя (группа с другими игроками)
@@ -395,7 +399,11 @@ export type SystemsQuery = {
   only_station: boolean;    // только с NPC-станцией
   highsec_route: boolean;   // расстояние — только через хайсек
 };
-export type SystemsSettings = SystemsQuery & { collect: boolean }; // collect — собирать активность (ESI)
+export type SystemsSettings = SystemsQuery & { collect: boolean; route_char?: number | null }; // collect — собирать активность (ESI); route_char — кому ставить маршрут
+/** «Маршрут в игре» (systems_route_info): подключённые персонажи и кому ставить по умолчанию. granted — право уже выдано. */
+export type RouteInfo = { chars: { char_id: number; name: string; granted: boolean }[]; default_id: number | null };
+/** Ответ systems_route: logged — понадобился вход EVE (право выдано сейчас). */
+export type RouteDone = { logged: boolean; char_id: number; char_name: string; system: string };
 export type SystemHit = { id: number; name: string; sec: number; region: string }; // sec — как в игре
 export type SysStats = {
   jumps_1h: number | null; jumps_avg_24h: number | null; jumps_avg_7d: number | null;

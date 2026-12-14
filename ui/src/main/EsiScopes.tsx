@@ -16,6 +16,7 @@ export const REQUIRED_SCOPES: [scope: string, key: string][] = [
 /** Опциональные — только по действию пользователя (`OPTIONAL_SCOPES`). */
 export const OPTIONAL_SCOPES: [scope: string, key: string][] = [
   ['esi-ui.open_window.v1', 'ui'], // «Поддержать ISK → Открыть в игре»
+  ['esi-ui.write_waypoint.v1', 'waypoint'], // «Системы → Маршрут в игре»: единственное право на запись — только поставить точку маршрута
 ];
 export const ALL_SCOPES = [...REQUIRED_SCOPES, ...OPTIONAL_SCOPES];
 

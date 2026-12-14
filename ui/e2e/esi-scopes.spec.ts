@@ -11,7 +11,7 @@ const REQUIRED = [
   'esi-location.read_ship_type.v1',
   'esi-fleets.read_fleet.v1',
 ];
-const OPTIONAL = ['esi-ui.open_window.v1'];
+const OPTIONAL = ['esi-ui.open_window.v1', 'esi-ui.write_waypoint.v1'];
 const NOT_REQUESTED = ['esi-fittings.read_fittings.v1', 'esi-location.read_location.v1'];
 
 /** Короткий список: по строке на каждое право, видно сразу. */
@@ -30,8 +30,17 @@ async function detailsComplete(box: Locator) {
   for (const s of NOT_REQUESTED) await expect(d).not.toContainText(s);
   await expect(d).toContainText('Поддержать ISK');
   await expect(d).toContainText('при первом нажатии');
+  // право ставить маршрут: единственное «на запись», только точка маршрута, запрашивается отдельно
+  const wp = d.locator('[data-scope="esi-ui.write_waypoint.v1"]');
+  await expect(wp).toContainText('ставить маршрут в игре');
+  await expect(wp).toContainText('единственное право на запись, и умеет оно только это');
+  await expect(wp).toContainText('«Маршрут в игре» на вкладке «Системы»');
+  await expect(wp).toContainText('EVE спросит его отдельно при первом нажатии');
+  // в коротком списке «при входе» его нет
+  await expect(box.getByTestId('esi-scopes-list').locator('[data-scope="esi-ui.write_waypoint.v1"]')).toHaveCount(0);
   const p = d.getByTestId('esi-scopes-privacy');
   await expect(p).toContainText('Только чтение');
+  await expect(p).toContainText('Исключения — только два необязательных права: «открыть окно» и «поставить маршрут»');
   await expect(p).toContainText('только на этом ПК');
   await expect(p).toContainText('DPAPI');
   await expect(p.getByTestId('esi-scopes-share')).toHaveText('обмена результатами');

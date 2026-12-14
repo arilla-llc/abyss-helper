@@ -160,7 +160,11 @@ fn multibox_defaults_and_partial() {
     let m = &s.multibox;
     assert!(m.enabled && m.always_on_top && m.keep_ratio);
     assert_eq!(m.char("a").unwrap().hotkey.as_deref(), Some("ctrl+Digit1"));
-    assert!(m.shows(Some("A")) && !m.shows(Some("b")) && m.shows(Some("Unknown")) && m.shows(None));
+    assert!(m.shows(Some("A")) && !m.shows(Some("b")) && m.shows(Some("Unknown")));
+    // 0.5.1: окна экрана входа по умолчанию без миниатюры, опция включает
+    assert!(!m.shows(None) && !m.show_login);
+    let on = abyss_core::MultiboxSettings { show_login: true, ..m.clone() };
+    assert!(on.shows(None));
 }
 
 /// 0.5.0: «Системы» — старые settings.json без раздела: база не задана, радиус 5, только хайсек, сбор включён;
@@ -177,4 +181,26 @@ fn systems_defaults_and_partial() {
     let back = serde_json::to_value(&s).unwrap();
     assert_eq!(back["systems"]["base"], 30000142);
     assert_eq!(back["systems"]["collect"], true);
+}
+
+#[test]
+fn settings_051_sharing_and_systems_read_unchanged() {
+    // settings.json 0.5.1: обмен включён в режиме «только вручную», «Системы» без выбора персонажа маршрута
+    let v051 = r#"{"sharing":{"enabled":true,"server_url":"","mode":"off","blocks":{"combat":true,"fit":false,"loot":true},"display_name":"Nick"},
+        "systems":{"collect":false,"base":30002659,"radius":7,"only_highsec":true,"min_sec":0.7,"only_station":true,"highsec_route":false}}"#;
+    let s: Settings = serde_json::from_str(v051).unwrap();
+    assert!(s.sharing.enabled);
+    assert_eq!((s.sharing.mode.as_str(), s.sharing.display_name.as_deref()), ("off", Some("Nick")));
+    assert!(s.sharing.blocks.combat && !s.sharing.blocks.fit && s.sharing.blocks.loot);
+    assert_eq!(s.systems.route_char, None);
+    assert!(!s.systems.collect);
+    assert_eq!((s.systems.query.base, s.systems.query.radius), (Some(30002659), 7));
+    // 0.6.0: запомненный персонаж для «Маршрут в игре» — рядом с фильтрами, остальное не трогает
+    let mut next = s.clone();
+    next.systems.route_char = Some(90000001);
+    let back = serde_json::to_value(&next).unwrap();
+    assert_eq!(back["systems"]["route_char"], 90000001);
+    assert_eq!(back["systems"]["radius"], 7);
+    let again: Settings = serde_json::from_value(back).unwrap();
+    assert_eq!(again.systems, next.systems);
 }

@@ -201,10 +201,12 @@ fn not_shared_while_active_or_without_loot_yet() {
     f.ship_type_id = 1;
     let p = build_packet(&r, Some(&f), &all()).unwrap();
     assert!(p["loot"].is_null() && p["fit"].is_null());
-    // группа: свои 2 окна + «делили на 4»
+    // группа: свои 2 окна + «делили на 3»; больше 3 кораблей в абисс не входит — старые 4/5 уходят как 3
     r.group_id = Some("g".into());
-    r.party.as_mut().unwrap().size = Some(4);
-    assert_eq!(build_packet(&r, None, &all()).unwrap()["group_size"], json!(4));
+    r.party.as_mut().unwrap().size = Some(3);
+    assert_eq!(build_packet(&r, None, &all()).unwrap()["group_size"], json!(3));
+    r.party.as_mut().unwrap().size = Some(5);
+    assert_eq!(build_packet(&r, None, &all()).unwrap()["group_size"], json!(3));
     assert_eq!(started_hour("2026-12-11T14:59:59").as_deref(), Some("2026-12-11T14:00:00Z"));
 }
 
@@ -269,4 +271,38 @@ fn late_loot_requeues_sent_run() {
     let row = s.share_row(ID).unwrap();
     let p: Value = serde_json::from_str(row.payload.as_deref().unwrap()).unwrap();
     assert_eq!((row.status.as_str(), p["loot"]["source"].as_str()), (Q_QUEUED, Some("clipboard")));
+}
+
+/// Ручная отправка («Поделиться…»): блоки выбираются для конкретного забега, предпросмотр — тот же пакет,
+/// что уйдёт, и выбор сохраняется при пересборке (настройки при этом не участвуют).
+#[test]
+fn manual_send_uses_per_run_blocks_and_preview_matches() {
+    let (s, _) = store_with_run();
+    let only_loot = ShareBlocks { combat: false, fit: false, loot: true };
+    let preview = s.share_packet(ID, &only_loot).unwrap();
+    assert!(preview["fit"].is_null(), "фит выключен для этого забега");
+    assert!(!preview["loot"].is_null(), "лут включён");
+    let rooms = preview["rooms"].as_array().unwrap();
+    assert_eq!(rooms.len(), 3, "комнаты (спавн и время) уходят всегда");
+    assert!(rooms.iter().all(|r| r.get("dmg_out").is_none_or(Value::is_null) && r.get("enemies").is_none_or(|e| e.as_array().is_none_or(|a| a.is_empty()))), "без боя: {rooms:?}");
+    // всё включено — другой пакет
+    let full = s.share_packet(ID, &all()).unwrap();
+    assert!(!full["fit"].is_null() && full != preview);
+    // в очередь уходит ровно то, что показал предпросмотр
+    s.share_enqueue(ID, &only_loot, 100).unwrap();
+    let row = s.share_row(ID).unwrap();
+    assert_eq!(serde_json::from_str::<Value>(row.payload.as_deref().unwrap()).unwrap(), preview);
+    assert_eq!(row.blocks, only_loot);
+    // пересборка (ответ «сколько делили») — блоки забега те же
+    s.share_mark_sent(ID, row.payload.as_deref().unwrap(), 101).unwrap();
+    s.set_run_share(ID, Some(2)).unwrap();
+    assert_eq!(s.share_refresh(0, 102).unwrap(), 1);
+    let p: Value = serde_json::from_str(s.share_row(ID).unwrap().payload.as_deref().unwrap()).unwrap();
+    assert!(p["fit"].is_null() && !p["loot"].is_null());
+    // повторная ручная отправка с другим набором заменяет выбор
+    s.share_enqueue(ID, &ShareBlocks { combat: true, fit: true, loot: false }, 103).unwrap();
+    let p: Value = serde_json::from_str(s.share_row(ID).unwrap().payload.as_deref().unwrap()).unwrap();
+    assert!(!p["fit"].is_null() && p["loot"].is_null());
+    // идущего / несуществующего забега в предпросмотре нет
+    assert!(s.share_packet("nope", &all()).is_none());
 }

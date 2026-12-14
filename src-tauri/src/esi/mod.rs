@@ -7,7 +7,7 @@ pub mod http;
 pub mod sso;
 pub mod tokens;
 
-use abyss_core::esi::{Esi, EsiError, ESI_BASE, SCOPES, SCOPE_FLEET, SCOPE_SHIP, SCOPE_UI_OPEN};
+use abyss_core::esi::{Esi, EsiError, ESI_BASE, OPTIONAL_SCOPES, SCOPES, SCOPE_FLEET, SCOPE_SHIP, SCOPE_UI_OPEN, SCOPE_UI_WAYPOINT};
 use abyss_core::price::JitaPrices;
 use abyss_core::{fit, profit};
 use abyss_core::store::Store;
@@ -201,19 +201,48 @@ impl EsiService {
         self.has_account_scope(char_id, SCOPE_UI_OPEN)
     }
 
+    /// Есть ли у персонажа опциональное право ставить точку маршрута в игре.
+    pub fn has_waypoint_scope(&self, char_id: u64) -> bool {
+        self.has_account_scope(char_id, SCOPE_UI_WAYPOINT)
+    }
+
     /// Инкрементальный вход: текущие права персонажа + основной набор + `esi-ui.open_window.v1`.
     pub fn grant_ui_scope(&self, char_id: u64, open_browser: impl FnOnce(&str) -> Result<(), String>) -> Result<EsiCharacter, String> {
+        self.grant_optional_scope(char_id, SCOPE_UI_OPEN, open_browser)
+    }
+
+    /// Инкрементальный вход: текущие права персонажа + основной набор + `esi-ui.write_waypoint.v1`.
+    pub fn grant_waypoint_scope(&self, char_id: u64, open_browser: impl FnOnce(&str) -> Result<(), String>) -> Result<EsiCharacter, String> {
+        self.grant_optional_scope(char_id, SCOPE_UI_WAYPOINT, open_browser)
+    }
+
+    /// Инкрементальный вход с одним опциональным правом (только из `OPTIONAL_SCOPES`): основной набор +
+    /// уже выданные права персонажа + это право. Вернётся тот персонаж, которым вошли в браузере.
+    fn grant_optional_scope(&self, char_id: u64, scope: &str, open_browser: impl FnOnce(&str) -> Result<(), String>) -> Result<EsiCharacter, String> {
+        if !OPTIONAL_SCOPES.contains(&scope) {
+            return Err("неизвестное право".into());
+        }
         let mut scopes: Vec<String> = SCOPES.iter().map(|s| s.to_string()).collect();
         if let Some(a) = lock(&self.accounts).accounts.iter().find(|a| a.char_id == char_id) {
             scopes.extend(a.scopes.iter().cloned());
         }
-        scopes.push(SCOPE_UI_OPEN.into());
+        scopes.push(scope.into());
         scopes.sort();
         scopes.dedup();
         let refs: Vec<&str> = scopes.iter().map(String::as_str).collect();
         let c = self.login_scopes(&refs, open_browser)?;
         // новый access-токен (с правом) уже в памяти — старый кэш не мешает
         Ok(c)
+    }
+
+    /// Проложить маршрут до системы в клиенте игры персонажа `char_id` (`POST /ui/autopilot/waypoint/`, один
+    /// запрос). Ошибки: `need_scope`, `not_in_game: …`, `bad_system: …`, `rate_limited`, `network: …`, `esi: …`.
+    pub fn set_waypoint(&self, char_id: u64, system_id: u32) -> Result<(), String> {
+        if !self.has_waypoint_scope(char_id) {
+            return Err("need_scope".into());
+        }
+        let token = self.access_token(char_id).map_err(|e| format!("esi: {e}"))?;
+        abyss_core::esi::set_waypoint(&*self.http(), ESI_BASE, &token, system_id)
     }
 
     /// ID персонажа по точному имени (`POST /universe/ids/`, кэш на время работы).

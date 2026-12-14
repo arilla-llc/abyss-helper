@@ -714,6 +714,41 @@ kbd { font-family: var(--font); font-size: 11.5px; padding: 1px 6px; border-radi
 .share-me-grid .lbl { color: var(--text-3); }
 .share-json { max-height: 260px; overflow: auto; font-size: 11.5px; margin: 6px 0 0; white-space: pre-wrap; word-break: break-all; }
 .share-adv { width: 100%; margin-bottom: 12px; }
+/* обмен: режим тремя радиокарточками, «что входит», подключение */
+.share-h { display: block; margin: 10px 0 6px; font-size: 11.5px; font-weight: 650; text-transform: uppercase; letter-spacing: .04em; color: var(--text-3); }
+.share-modes { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; width: 100%; margin-bottom: 8px; }
+.share-mode { position: relative; display: flex; flex-direction: column; gap: 4px; align-items: flex-start; text-align: left; padding: 11px 12px 12px 36px; border-radius: var(--r); border: 1px solid var(--border-strong); background: var(--surface-solid); color: var(--text); font: inherit; cursor: pointer; }
+.share-mode:hover:not(:disabled) { border-color: var(--accent); }
+.share-mode:disabled { opacity: .55; cursor: default; }
+.share-mode.on { border-color: var(--accent); background: var(--accent-soft); box-shadow: 0 0 0 1px var(--accent); }
+.share-mode.pending { border-style: dashed; }
+.share-mode .radio { position: absolute; left: 12px; top: 13px; width: 14px; height: 14px; border-radius: 50%; border: 2px solid var(--border-strong); background: var(--surface-solid); }
+.share-mode.on .radio { border-color: var(--accent); box-shadow: inset 0 0 0 3px var(--surface-solid); background: var(--accent); }
+.share-mode-t { font-size: 13.5px; font-weight: 650; display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px; }
+.share-mode-t small { font-size: 10.5px; font-weight: 600; padding: 0 6px; border-radius: 999px; background: var(--surface-2); color: var(--text-3); }
+.share-mode-d { font-size: 12.5px; color: var(--text-2); line-height: 1.4; }
+.share-include { display: flex; flex-direction: column; gap: 8px; width: 100%; margin-bottom: 12px; }
+.share-include .share-blocks, .share-include .share-what { margin-bottom: 0; }
+.share-blocks .toggle { align-items: flex-start; }
+.share-blocks .toggle .sw { margin-top: 1px; }
+.share-blocks .toggle b { font-weight: 600; }
+.share-connect { padding: 11px 13px; border-radius: var(--r); border: 1px solid var(--accent); background: var(--surface-2); font-size: 13px; width: 100%; box-sizing: border-box; }
+.share-steps { margin: 0; padding-left: 20px; display: flex; flex-direction: column; gap: 4px; color: var(--text-2); line-height: 1.45; }
+.share-steps b { color: var(--text); }
+/* небольшое модальное окно (ручная отправка забега) */
+.modal-back { position: fixed; inset: 0; z-index: 60; display: grid; place-items: center; padding: 24px; background: rgba(0, 0, 0, .45); cursor: default; }
+.modal { width: min(560px, 100%); max-height: calc(100vh - 48px); overflow: auto; display: flex; flex-direction: column; gap: 8px; padding: 16px 18px; border-radius: var(--r); background: var(--surface-solid); border: 1px solid var(--border-strong); box-shadow: var(--shadow-lg); font-size: 13px; color: var(--text); text-align: left; }
+.modal h4 { margin: 0; font-size: 15px; display: flex; align-items: center; }
+.modal h4 .spacer { flex: 1; }
+.modal .share-h { margin: 6px 0 2px; }
+.modal .share-blocks { margin-bottom: 0; }
+.modal-btns { justify-content: flex-end; margin-top: 4px; }
+.share-preview { display: flex; flex-direction: column; gap: 8px; }
+.share-preview .share-what { margin: 0; }
+.share-preview summary { cursor: pointer; color: var(--accent); font-size: 12.5px; }
+.share-dialog-connect { display: flex; flex-direction: column; gap: 8px; }
+.share-dialog-connect .hint { margin-top: 0; }
+@media (max-width: 900px) { .share-modes { grid-template-columns: 1fr; } }
 .share-st { display: inline-block; margin-left: 6px; font-size: 10.5px; font-weight: 650; padding: 0 5px; border-radius: 5px; vertical-align: 1px; }
 .share-st.s-sent { background: rgba(80, 200, 120, .16); color: var(--ok); }
 .share-st.s-queued { background: var(--accent-soft); color: var(--accent); }
