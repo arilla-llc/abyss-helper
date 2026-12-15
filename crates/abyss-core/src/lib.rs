@@ -297,6 +297,13 @@ impl Engine {
         Some((r.char_id, r.char_name, false))
     }
 
+    /// Трюм конкретного персонажа (копия сделана в его окне EVE): (char_id, имя, в абиссе).
+    /// `None` — такого персонажа в логах нет.
+    pub fn cargo_char_of(&self, char_id: u64) -> Option<(u64, String, bool)> {
+        let s = self.tracker.snapshot(tracker::now_utc());
+        s.chars.iter().find(|c| c.char_id == char_id).map(|c| (c.char_id, c.name.clone(), c.run.is_some()))
+    }
+
     /// Ручная поправка: персонаж перешёл в следующую комнату.
     pub fn next_room(&mut self, char_id: u64) {
         self.tracker.force_next_room(char_id, tracker::now_utc());

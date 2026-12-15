@@ -691,6 +691,22 @@ pub fn last_eve_char(app: &AppHandle) -> Option<u64> {
     lock(&app.state::<Multibox>().inner).last_eve_char
 }
 
+/// Персонаж окна EVE, которое активно прямо сейчас (свежий опрос окон, не кэш тика); `None` — активно не окно
+/// EVE, окно без имени персонажа (экран входа) или не Windows. Только чтение заголовков окон — никакого ввода.
+pub fn eve_char_now(app: &AppHandle) -> Option<u64> {
+    if !platform::supported() {
+        return None;
+    }
+    let fg = platform::foreground();
+    let raw = platform::eve_windows();
+    if fg == 0 || !raw.iter().any(|w| w.id == fg) {
+        return None;
+    }
+    let chars = lock(&app.state::<Multibox>().inner).chars.clone();
+    let ids: Vec<(u64, String)> = chars.iter().map(|c| (c.0, c.1.clone())).collect();
+    mb::link_windows(&raw, &ids, Some(fg)).into_iter().find(|w| w.active).and_then(|w| w.char_id)
+}
+
 /// Состояние мультибокса (то же, что событие `mb_state`).
 #[tauri::command]
 pub fn mb_state(app: AppHandle) -> MbState {

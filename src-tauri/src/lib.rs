@@ -1376,9 +1376,11 @@ fn esi_sync_info(app: &AppHandle) -> Option<abyss_core::EsiSyncInfo> {
     })
 }
 
-/// Раз в секунду проверяет буфер обмена (только номер изменения; текст читается, лишь когда он
-/// сменился). Копия инвентаря EVE → снимок трюма активного персонажа. Содержимое буфера никуда
-/// не пишется и не сохраняется — только разобранные предметы абисса.
+/// Пять раз в секунду проверяет буфер обмена (только номер изменения; текст читается, лишь когда он
+/// сменился). Копия инвентаря EVE → снимок трюма того персонажа, чьё окно EVE активно в момент копии
+/// (с несколькими окнами каждый Ctrl+C попадает своему персонажу); окно не опознано — персонаж в абиссе /
+/// с последним забегом. Частый опрос — чтобы успеть до переключения на следующее окно. Содержимое буфера
+/// никуда не пишется и не сохраняется — только разобранные предметы абисса.
 fn spawn_clipboard(app: AppHandle) {
     std::thread::Builder::new()
         .name("cargo-clipboard".into())
@@ -1386,12 +1388,14 @@ fn spawn_clipboard(app: AppHandle) {
             // то, что лежало в буфере до запуска, не считаем копией
             let mut last = clipboard::sequence();
             loop {
-                std::thread::sleep(Duration::from_secs(1));
+                std::thread::sleep(Duration::from_millis(200));
                 let seq = clipboard::sequence();
                 if seq == last {
                     continue;
                 }
                 last = seq;
+                // чьё окно активно — сразу, пока пользователь не переключился на следующее
+                let window_char = multibox::eve_char_now(&app);
                 let state = app.state::<AppState>();
                 if !lock(&state.settings).cargo_clipboard {
                     continue;
@@ -1403,7 +1407,11 @@ fn spawn_clipboard(app: AppHandle) {
                 let Some(lines) = clipboard::text().and_then(|t| abyss_core::cargo::parse_inventory(&t)) else {
                     continue;
                 };
-                let Some((char_id, name, in_run)) = lock(&state.engine).cargo_char() else {
+                let who = {
+                    let engine = lock(&state.engine);
+                    window_char.and_then(|id| engine.cargo_char_of(id)).or_else(|| engine.cargo_char())
+                };
+                let Some((char_id, name, in_run)) = who else {
                     continue;
                 };
                 let esi = app.state::<Arc<EsiService>>().inner().clone();
