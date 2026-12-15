@@ -39,6 +39,7 @@
 //! invoke<void>("delete_sound", { id })                    // удалить файл своего звука
 //! // обмен результатами (все запросы к серверу — из Rust; ошибки — коды: no_server, bad_server_url,
 //! // not_connected, name_taken, name_invalid: …, unauthorized: …, forbidden, rate_limited, unavailable,
+//! // quota_hour | quota_day | quota_total (квота забегов на сервере: забег не принят, повторов не будет),
 //! // network: …, server: …, esi: …, not_shareable)
 //! invoke<ShareInfo>("share_info")
 //! invoke<ShareInfo>("share_connect", { charId, mode? })    // access-токен персонажа уходит ОДИН раз → API-ключ;
@@ -1005,7 +1006,10 @@ fn donate_info_of(app: &AppHandle) -> DonateInfo {
         github_sponsors_url: nonempty(GITHUB_SPONSORS_URL),
     };
     if d.character_name.is_none() || d.boosty_url.is_none() || d.github_sponsors_url.is_none() {
-        let site = lock(&SITE_INFO).clone().or_else(|| {
+        // сначала отпустить замок: внутри замыкания SITE_INFO берётся снова (иначе взаимная блокировка — команда
+        // зависала навсегда, и кнопка «Поддержать ISK» не появлялась)
+        let cached = lock(&SITE_INFO).clone();
+        let site = cached.or_else(|| {
             let sharing = lock(&app.state::<AppState>().settings).sharing.clone();
             let url = share::effective_url(&sharing).ok().flatten()?;
             let v = match share::Client::new(&url).ok()?.site() {

@@ -402,7 +402,7 @@ pub struct RunSummary {
     /// Тир 0–6 (см. `tiers.rs`); `None` — неизвестен.
     #[serde(default)]
     pub tier: Option<u8>,
-    /// Источник тира: `manual` | `esi` | `overmind`.
+    /// Источник тира: `cargo` | `esi` | `overmind` | `manual` (по убыванию достоверности, см. `tiers.rs`).
     #[serde(default)]
     pub tier_source: Option<String>,
     /// Филамент без слова Filament: «Chaotic Electrical»; `None` — неизвестен (тир по Овермайнду).
@@ -505,6 +505,10 @@ pub struct RunLoot {
     /// По убыванию ISK.
     pub items: Vec<RunLootItem>,
     pub burned: Vec<RunBurn>,
+    /// Сожжённый филамент установлен по убыли в трюме (между копиями убыл ровно один вид), а не выбран по
+    /// подсказке «сейчас жгу» / тиру забега — по нему тир забега считается достоверным (`tier_source = cargo`).
+    #[serde(default)]
+    pub burn_exact: bool,
     /// `exact` — единственный забег в окне между снимками ассетов; `split` — окно поделено на
     /// `runs_in_window` забегов (лут — по длительности, филаменты — по одному на забег);
     /// `clipboard` — точно по копиям трюма (Ctrl+C); `pending` — забег после последнего снимка,
@@ -578,17 +582,21 @@ impl RunSummary {
     pub fn apply_tier(&mut self, tier: Option<u8>, source: Option<&str>, weather: Option<&str>) {
         self.tier = tier;
         self.tier_source = tier.and(source).map(str::to_string);
-        let from_filament = matches!(self.tier_source.as_deref(), Some(crate::tiers::SOURCE_MANUAL | crate::tiers::SOURCE_ESI));
+        // филамент известен: трюм / ESI / ручной выбор, либо тир подтверждён журналом (Овермайнд), а погода — из выбора
+        let from_filament = tier.is_some()
+            && (matches!(self.tier_source.as_deref(), Some(crate::tiers::SOURCE_CARGO | crate::tiers::SOURCE_MANUAL | crate::tiers::SOURCE_ESI)) || weather.is_some());
         self.filament = match (tier, from_filament) {
             (Some(t), true) => Some(crate::tiers::filament_label(t, weather)),
             _ => None,
         };
+        let (was, was_level) = (self.weather.clone(), self.weather_level);
         self.weather = self.log_weather.clone();
         self.weather_level = self.log_weather_level;
         if let (true, Some(w)) = (from_filament, weather) {
             if self.weather.as_deref() != Some(w) {
                 self.weather = Some(w.to_string());
-                self.weather_level = None;
+                // тип не изменился (забег без погоды из логов) — сила остаётся
+                self.weather_level = was_level.filter(|_| was.as_deref() == Some(w));
             }
         }
     }

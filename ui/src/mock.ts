@@ -243,11 +243,21 @@ function buildHistory(): RunSummary[] {
 export const HISTORY = buildHistory();
 const ESI_FROM_TIERS = '2026-11-28';
 
+/** type_id филамента — как `tiers::FILAMENT_TYPE_IDS` в ядре (строка — тир, столбец — погода). */
+const FILAMENT_TYPE_IDS = [
+  [56131, 56132, 56133, 56134, 56136], [47765, 47762, 47761, 47763, 47764], [47904, 47892, 47888, 47896, 47900], [47905, 47893, 47889, 47897, 47901],
+  [47906, 47894, 47890, 47898, 47902], [47907, 47895, 47891, 47899, 47903], [56139, 56140, 56141, 56142, 56143],
+];
+function mockFilamentTypeId(tier: number, weather: string): number | null {
+  const w = ['Electrical', 'Dark', 'Exotic', 'Firestorm', 'Gamma'].indexOf(weather);
+  return w < 0 ? null : FILAMENT_TYPE_IDS[tier]?.[w] ?? null;
+}
+
 // ── тиры: 26–28.11 — T3, 29.11–01.12 — T4, со 2.12 — T5 Electrical ──────
 function setTier(r: RunSummary, tier: number | null, src: TierSource | null) {
   r.tier = tier;
   r.tier_source = tier == null ? null : src;
-  r.filament = tier != null && (src === 'manual' || src === 'esi') ? filamentLabel(tier, r.weather) : null;
+  r.filament = tier != null && (src === 'manual' || src === 'esi' || src === 'cargo') ? filamentLabel(tier, r.weather) : null;
 }
 [...HISTORY].reverse().forEach((r, i) => {
   const d = r.started_at.slice(0, 10);
@@ -1239,6 +1249,8 @@ export class MockBackend {
   setRunTier(runId: string, tier: number | null, weather: string | null) {
     const r = HISTORY.find((x) => x.id === runId);
     if (!r) return;
+    // как в ядре: тир по сожжённому филаменту (трюм / ESI) вручную не правится
+    if (r.tier_source === 'cargo' || r.tier_source === 'esi') return;
     r.filament_candidates = [];
     if (tier == null) { setTier(r, r.rooms.some((x) => x.spawn.includes('Tessella')) ? 5 : null, 'overmind'); return; }
     if (weather) r.weather = weather;
@@ -1558,6 +1570,7 @@ type MockShareState = {
 export class MockShare {
   st: MockShareState;
   siteOpened = false;
+  private group_uuids = new Map<string, string>();
   private subs = new Set<() => void>();
   constructor(private b: MockBackend) {
     const saved = localStorage.getItem('mock-share');
@@ -1572,6 +1585,8 @@ export class MockShare {
       if (ids[6]) this.st.statuses[ids[6]] = { status: 'queued', error: 'network: connection refused', sent: false };
       if (ids[7]) this.st.statuses[ids[7]] = { status: 'error', error: 'server: HTTP 422 invalid payload (rooms[0].duration_s: must be 0..1500)', sent: false };
       if (ids[8]) this.st.statuses[ids[8]] = { status: 'declined', error: null, sent: false };
+      // ?sharequota=1 — сервер отказал по квоте забегов (429 quota_hour): ошибка без повторов
+      if (ids[7] && new URLSearchParams(location.search).get('sharequota')) this.st.statuses[ids[7]] = { status: 'error', error: 'quota_hour', sent: false };
       this.st.server_runs = ids.slice(1, 6);
       const m = new URLSearchParams(location.search).get('sharemode');
       this.setSharing({ enabled: true, ...(m === 'off' || m === 'always' || m === 'ask' ? { mode: m } : {}) });
@@ -1672,7 +1687,10 @@ export class MockShare {
     const own = r.group?.run_ids.length ?? 1;
     const packet: Record<string, unknown> = {
       run_uuid: r.id, started_hour: r.started_at.slice(0, 13) + ':00:00Z', duration_s: Math.min(1500, r.duration_s), status: r.status,
-      tier: r.tier ?? null, weather: r.weather, weather_level: r.weather_level ?? null, ship_type_id: r.ship_type_id ?? null, ship_name: r.ship_name ?? null,
+      tier: r.tier ?? null, weather: r.weather, weather_level: r.weather_level ?? null,
+      tier_source: r.tier == null ? null : r.tier_source === 'overmind' ? 'log' : r.tier_source,
+      filament_type_id: r.tier != null && r.filament && r.weather ? mockFilamentTypeId(r.tier, r.weather) : null,
+      ship_type_id: r.ship_type_id ?? null, ship_name: r.ship_name ?? null,
       rooms: r.rooms.map((room) => ({
         idx: room.idx, spawn: room.spawn, duration_s: room.duration_s,
         ...(blocks.combat ? {
@@ -1691,8 +1709,16 @@ export class MockShare {
       } : null,
       group_size: Math.max(own, Math.min(3, r.party?.size ?? own)),
       share: l?.share ?? null,
-      client_version: '0.6.0',
+      client_version: '0.6.1',
     };
+    // групповой забег (2–3 корабля): общий случайный идентификатор и число своих окон — как в Rust (`build_packet`)
+    const size = packet.group_size as number;
+    if (size >= 2 && size <= 3) {
+      const gkey = r.group_id ?? r.id;
+      if (!this.group_uuids.has(gkey)) this.group_uuids.set(gkey, crypto.randomUUID());
+      packet.group_uuid = this.group_uuids.get(gkey);
+      packet.group_known = own;
+    }
     return { packet };
   }
   /** Ручная отправка с блоками для этих забегов: выбор запоминается (`sent_blocks`) — как `share_queue.blocks`. */

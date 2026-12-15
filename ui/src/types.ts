@@ -235,7 +235,8 @@ export type LiveRun = {
   party?: Party | null; // признаки группы с другими игроками
 };
 
-export type TierSource = 'manual' | 'esi' | 'overmind' | 'recent';
+/** Источник тира по убыванию достоверности: трюм (убыл филамент) > ESI > Овермайнд в журнале > вручную > «как в прошлый раз». */
+export type TierSource = 'cargo' | 'esi' | 'overmind' | 'manual' | 'recent';
 export type FilamentChoice = { tier: number; weather: string; label: string; current: boolean };
 export type CurrentFilament = { tier: number; weather: string; since?: string | null };
 
@@ -256,7 +257,7 @@ export type RunSummary = {
   ship_type_id: number | null; // корабль на входе (ESI); null — ESI не подключён
   ship_name: string | null;
   tier: number | null; // 0–6; null — неизвестен
-  tier_source: TierSource | null; // manual | esi | overmind
+  tier_source: TierSource | null; // cargo | esi | overmind | manual
   filament: string | null; // «Chaotic Electrical»
   filament_candidates: string[]; // ESI: несколько видов за окно — варианты для выбора
   ship_item_id?: number | null; // item_id корабля (ESI)

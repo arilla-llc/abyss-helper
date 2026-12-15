@@ -2,7 +2,8 @@
 # Сквозная проверка «Обмена результатами» против настоящего сервера общей базы (закрытый репозиторий
 # abyss-helper-server; по умолчанию — рядом с этим репозиторием, иначе SERVER_DIR=…).
 # Сервер запускается с временной базой и тестовым JWKS (тестовый RSA-ключ из его tests/fixtures), клиент —
-# интеграционный тест src-tauri/tests/share_server.rs (вход по JWT, очередь, пересборка, имя, удаление).
+# интеграционный тест src-tauri/tests/share_server.rs (вход по JWT, очередь, пересборка, группа, имя, удаление).
+# STATS_MIN_PILOTS=1 — чтобы публичная статистика сервера была видна с одним тестовым аккаунтом.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../.." && pwd)
@@ -20,7 +21,7 @@ cp "$FIX/jwks.json" "$tmp/jwks"
 python3 -m http.server "$JWKS_PORT" --bind 127.0.0.1 --directory "$tmp" >/dev/null 2>&1 &
 JPID=$!
 DATABASE_PATH="$DB" BIND="127.0.0.1:$PORT" EVE_JWKS_URL="http://127.0.0.1:$JWKS_PORT/jwks" ESI_AFFILIATION=false \
-  TRUST_PROXY=false WEB_DIR="$tmp" RUST_LOG=warn "$SERVER_DIR/target/debug/abyss-server" serve &
+  TRUST_PROXY=false WEB_DIR="$tmp" STATS_MIN_PILOTS=1 RUST_LOG=warn "$SERVER_DIR/target/debug/abyss-server" serve &
 SPID=$!
 trap 'kill $SPID $JPID 2>/dev/null || true; rm -rf "$tmp"' EXIT
 for _ in $(seq 1 50); do curl -fs "http://127.0.0.1:$PORT/healthz" >/dev/null && break; sleep 0.2; done

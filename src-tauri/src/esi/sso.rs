@@ -127,13 +127,28 @@ fn respond(mut s: TcpStream, status: &str, body: &str) {
     let _ = s.flush();
 }
 
+/// Сколько всего ждём запрос от одного подключения.
+const CONN_BUDGET: Duration = Duration::from_secs(5);
+
 /// `None` — посторонний запрос (favicon и т.п.), ждём дальше.
-fn handle_conn(mut s: TcpStream, state: &str) -> Option<Result<String, String>> {
+fn handle_conn(s: TcpStream, state: &str) -> Option<Result<String, String>> {
+    handle_conn_within(s, state, CONN_BUDGET)
+}
+
+/// Запрос читается не дольше `budget` в сумме. Таймаут только на отдельное чтение не годится: подключение,
+/// присылающее по байту раз в несколько секунд, держало бы единственный поток ожидания часами — вход
+/// не завершался бы и не истекал (срок 5 минут проверяется между подключениями).
+fn handle_conn_within(mut s: TcpStream, state: &str, budget: Duration) -> Option<Result<String, String>> {
     let _ = s.set_nonblocking(false);
-    let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+    let deadline = Instant::now() + budget;
     let mut buf = [0u8; 8192];
     let mut req = Vec::new();
     while !req.windows(4).any(|w| w == b"\r\n\r\n") && req.len() < buf.len() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        let _ = s.set_read_timeout(Some(left));
         match s.read(&mut buf) {
             Ok(0) | Err(_) => break,
             Ok(n) => req.extend_from_slice(&buf[..n]),
@@ -393,6 +408,27 @@ mod tests {
         let (r, resp) = callback("/callback?state=S&error=x&error_description=%3Cscript%3E", "S");
         assert!(matches!(r, Some(Err(_))));
         assert!(!resp.contains("<script>") && resp.contains("&lt;script&gt;"));
+    }
+
+    /// Медленное подключение (по байту) не держит ожидание входа дольше отведённого времени.
+    #[test]
+    fn slow_connection_does_not_stall_login() {
+        let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (srv, _) = l.accept().unwrap();
+        let feeder = std::thread::spawn(move || {
+            for b in b"GET /callback?code=C&state=S HTTP/1.1" {
+                if c.write_all(&[*b]).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(150));
+            }
+        });
+        let t = Instant::now();
+        let r = handle_conn_within(srv, "S", Duration::from_millis(400));
+        assert!(t.elapsed() < Duration::from_millis(1500), "{:?}", t.elapsed());
+        assert!(r.is_none(), "недочитанный запрос — не callback");
+        let _ = feeder.join();
     }
 
     #[test]

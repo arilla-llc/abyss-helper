@@ -9,7 +9,8 @@
 //! Очередь — таблица `share_queue` (ядро, `abyss_core::share`), фоновый поток `share-sync` раз в 30 с:
 //! «всегда» — ставит новые забеги, пересобирает пакеты недавних (лут пришёл позже → переотправка целиком),
 //! отправляет `POST /v1/runs`: 429/5xx/сеть — повтор с бэкоффом, 422 — ошибка без повтора, 401 — «нужно
-//! переподключить обмен», 403 — бан.
+//! переподключить обмен», 403 — бан. 429 с кодом `quota_*` (квота забегов аккаунта на сервере: в час / в сутки /
+//! всего) — не «подождите», а отказ этому забегу: без повторов, ошибка «превышен лимит забегов», очередь идёт дальше.
 
 use crate::esi::tokens::{protect, unprotect};
 use abyss_core::share::{QueueCounts, Q_SENT};
@@ -152,20 +153,31 @@ pub struct AuthOut {
 pub enum Res {
     /// 2xx; тело (204 — `null`).
     Ok(Value),
-    /// Ошибка API: статус, код (`invalid`, …), сообщение и детали, `Retry-After`.
-    Api { status: u16, message: String, details: Vec<String>, retry_after: Option<i64> },
+    /// Ошибка API: статус, код (`invalid`, `rate_limited`, `quota_hour`, …), сообщение и детали, `Retry-After`.
+    Api { status: u16, code: String, message: String, details: Vec<String>, retry_after: Option<i64> },
     /// Сеть / TLS / таймаут.
     Net(String),
 }
 
 impl Res {
-    /// Код ошибки для интерфейса: `unauthorized`, `forbidden`, `rate_limited`, `unavailable`, `network: …`, `server: …`.
+    /// Квота забегов аккаунта на сервере исчерпана (429 `quota_hour` | `quota_day` | `quota_total`): этот забег не
+    /// примут и позже — повторять отправку нельзя (в отличие от 429 `rate_limited` с `Retry-After`).
+    pub fn quota(&self) -> Option<&str> {
+        match self {
+            Res::Api { status: 429, code, .. } if is_quota_code(code) => Some(code.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Код ошибки для интерфейса: `unauthorized`, `forbidden`, `rate_limited`, `quota_hour` | `quota_day` | `quota_total`,
+    /// `unavailable`, `network: …`, `server: …`.
     pub fn err_code(&self) -> String {
         match self {
             Res::Ok(_) => "ok".into(),
             Res::Net(e) => format!("network: {e}"),
             Res::Api { status: 401, message, .. } => format!("unauthorized: {message}"),
             Res::Api { status: 403, .. } => "forbidden".into(),
+            Res::Api { status: 429, code, .. } if is_quota_code(code) => code.clone(),
             Res::Api { status: 429, .. } => "rate_limited".into(),
             Res::Api { status: 503, .. } => "unavailable".into(),
             Res::Api { status, message, details, .. } => {
@@ -176,6 +188,11 @@ impl Res {
             }
         }
     }
+}
+
+/// Код квоты сервера: `quota_hour`, `quota_day`, `quota_total` (только такие — код уходит в интерфейс как есть).
+pub fn is_quota_code(code: &str) -> bool {
+    matches!(code, "quota_hour" | "quota_day" | "quota_total")
 }
 
 pub struct Client {
@@ -228,7 +245,8 @@ impl Client {
         }
         let message = v.get("message").and_then(Value::as_str).or_else(|| v.get("error").and_then(Value::as_str)).unwrap_or("").chars().take(200).collect();
         let details = v.get("details").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).take(10).map(String::from).collect()).unwrap_or_default();
-        Res::Api { status, message, details, retry_after }
+        let code = v.get("error").and_then(Value::as_str).unwrap_or("").chars().take(40).collect();
+        Res::Api { status, code, message, details, retry_after }
     }
 
     /// Вход: access-токен EVE (один раз) → свой API-ключ сервера.
@@ -284,6 +302,7 @@ pub fn backoff_s(attempts: u32) -> i64 {
 }
 
 /// Отправить, что подошло по сроку. Сетевая ошибка, 429 и 5xx прерывают проход (сервер недоступен/занят).
+/// 429 с кодом квоты (`quota_*`) — отказ одному забегу: он помечается ошибкой без повторов, проход продолжается.
 pub fn process_queue(store: &Store, client: &Client, key: &str, client_version: &str, now: i64) -> TickOutcome {
     let mut out = TickOutcome::default();
     for row in store.share_due(now, BATCH) {
@@ -310,6 +329,11 @@ pub fn process_queue(store: &Store, client: &Client, key: &str, client_version: 
                 out.forbidden = true;
                 out.last_error = Some(r.err_code());
                 break;
+            }
+            // квота забегов аккаунта: ждать бесполезно — без повтора (и без остановки очереди)
+            Res::Api { status: 429, .. } if r.quota().is_some() => {
+                let _ = store.share_mark_error(&row.run_uuid, &r.err_code(), now);
+                out.last_error = Some(r.err_code());
             }
             Res::Api { status: 429, retry_after, .. } => {
                 let wait = retry_after.unwrap_or(60).clamp(1, 3600);
@@ -529,6 +553,104 @@ pub fn statuses(store: &Store) -> serde_json::Map<String, Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader, Write};
+
+    /// Маленький HTTP-сервер для теста очереди: на каждый `POST /v1/runs` отвечает следующим ответом из списка
+    /// (статус, заголовки, тело) и считает запросы.
+    fn fake_server(replies: Vec<(u16, &'static str, &'static str)>) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let h = hits.clone();
+        std::thread::spawn(move || {
+            for stream in l.incoming() {
+                let Ok(mut s) = stream else { break };
+                let mut rd = BufReader::new(s.try_clone().unwrap());
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if rd.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; len];
+                let _ = std::io::Read::read_exact(&mut rd, &mut body);
+                let n = h.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let (status, headers, text) = replies[n.min(replies.len() - 1)];
+                let _ = write!(s, "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len());
+            }
+        });
+        (url, hits)
+    }
+
+    /// База клиента с `n` завершёнными забегами в очереди отправки (`run-0` поставлен первым).
+    fn queue_store(n: u32) -> Store {
+        let s = Store::memory().unwrap();
+        for i in 0..n {
+            let run: abyss_core::RunSummary = serde_json::from_value(json!({
+                "id": format!("run-{i}"), "char_id": 1, "char_name": "Main", "started_at": format!("2026-12-01T1{i}:00:00"), "ended_at": format!("2026-12-01T1{i}:15:00"),
+                "duration_s": 900, "status": "completed", "rooms": [], "dmg_out": 0, "dmg_in": 0, "loot_isk": null,
+                "ship_type_id": 17715, "ship_name": "Gila", "tier": 5,
+            }))
+            .unwrap();
+            s.upsert_run(&run, false).unwrap();
+            s.share_enqueue(&run.id, &ShareBlocks::default(), i as i64).unwrap();
+        }
+        s
+    }
+
+    /// Квота забегов на сервере (429 `quota_*`): забег помечается ошибкой «превышен лимит» без повторов, очередь
+    /// не останавливается и не ждёт — следующие забеги уходят в том же проходе.
+    #[test]
+    fn quota_429_is_an_error_without_retry_and_does_not_block_the_queue() {
+        const QUOTA: &str = r#"{"error":"quota_hour","code":"quota_hour","retry":false,"message":"run quota exceeded: at most 15 runs per start hour (started_hour) per account — do not retry"}"#;
+        let (url, hits) = fake_server(vec![(429, "", QUOTA), (200, "", r#"{"ok":true}"#)]);
+        let store = queue_store(3);
+        let client = Client::new(&url).unwrap();
+        let o = process_queue(&store, &client, "ahk_x", "0.6.1", 100);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 3, "после отказа по квоте проход продолжается");
+        assert_eq!(o.sent, 2);
+        assert_eq!(o.last_error.as_deref(), Some("quota_hour"));
+        let row = store.share_row("run-0").unwrap();
+        assert_eq!((row.status.as_str(), row.last_error.as_deref()), ("error", Some("quota_hour")));
+        assert_eq!(store.share_row("run-1").unwrap().status, "sent");
+        assert_eq!(store.share_row("run-2").unwrap().status, "sent");
+        // отказанный забег больше не отправляется: ни сразу, ни через час
+        assert!(store.share_due(100, 20).is_empty() && store.share_due(100 + 7200, 20).is_empty());
+        let o = process_queue(&store, &client, "ahk_x", "0.6.1", 100 + 7200);
+        assert_eq!((o.sent, hits.load(std::sync::atomic::Ordering::SeqCst)), (0, 3));
+    }
+
+    /// Обычный 429 (`rate_limited`) — как раньше: ждём `Retry-After`, проход прерывается, забег остаётся в очереди.
+    #[test]
+    fn plain_429_still_waits_for_retry_after() {
+        let (url, hits) = fake_server(vec![(429, "Retry-After: 30\r\n", r#"{"error":"rate_limited","message":"too many requests"}"#)]);
+        let store = queue_store(2);
+        let client = Client::new(&url).unwrap();
+        let o = process_queue(&store, &client, "ahk_x", "0.6.1", 100);
+        assert_eq!((o.sent, hits.load(std::sync::atomic::Ordering::SeqCst)), (0, 1));
+        assert_eq!(o.last_error.as_deref(), Some("rate_limited"));
+        let row = store.share_row("run-0").unwrap();
+        assert_eq!((row.status.as_str(), row.attempts), ("queued", 1));
+        assert!(store.share_due(100 + 29, 20).iter().all(|r| r.run_uuid != "run-0"));
+        assert!(store.share_due(100 + 30, 20).iter().any(|r| r.run_uuid == "run-0"));
+    }
+
+    #[test]
+    fn quota_codes() {
+        let api = |status: u16, code: &str| Res::Api { status, code: code.into(), message: String::new(), details: vec![], retry_after: None };
+        for c in ["quota_hour", "quota_day", "quota_total"] {
+            assert_eq!(api(429, c).quota(), Some(c));
+            assert_eq!(api(429, c).err_code(), c);
+        }
+        assert_eq!(api(429, "rate_limited").quota(), None);
+        assert_eq!(api(429, "rate_limited").err_code(), "rate_limited");
+        assert_eq!(api(429, "quota_<script>").err_code(), "rate_limited", "в интерфейс уходят только известные коды");
+        assert_eq!(api(422, "quota_hour").quota(), None);
+    }
 
     #[test]
     fn urls() {

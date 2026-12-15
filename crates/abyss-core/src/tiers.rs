@@ -1,9 +1,13 @@
 //! Справочник тиров абисса: филаменты и Овермайнды. Правится здесь, одной таблицей.
 //!
-//! Тир забега (0–6) берётся из трёх источников, по приоритету:
-//! 1. `manual` — пользователь выбрал «сейчас жгу: T5 Electrical» или поправил забег вручную;
+//! Тир забега (0–6) берётся из четырёх источников, по приоритету (достоверный перекрывает ручной выбор):
+//! 1. `cargo` — по копиям трюма до/после забега убыл филамент ровно одного вида (его и сожгли);
 //! 2. `esi` — за окно между снимками ассетов сожжены филаменты одного вида;
-//! 3. `overmind` — в комнате был Овермайнд (своя версия на каждом тире).
+//! 3. `overmind` — в комнате был Овермайнд (своя версия на каждом тире) — факт из журнала боя;
+//! 4. `manual` — пользователь выбрал «сейчас жгу: T5 Electrical» или поправил забег вручную.
+//!
+//! «Подтверждённые» источники ([`is_verified`]) — первые три: программа определила тир сама. В пакете обмена
+//! источник уходит как `cargo` | `esi` | `log` | `manual` ([`share_source`]) вместе с type_id филамента.
 //!
 //! Число в имени объекта погоды (`electric_storm_weather_3`) — сила погоды, а не тир.
 
@@ -32,6 +36,8 @@ pub const OVERMINDS: &[(&str, u8, Option<i32>)] = &[
     ("Endobenthic", 6, None),
 ];
 
+/// По копиям трюма: убыл филамент ровно одного вида.
+pub const SOURCE_CARGO: &str = "cargo";
 pub const SOURCE_MANUAL: &str = "manual";
 pub const SOURCE_ESI: &str = "esi";
 pub const SOURCE_OVERMIND: &str = "overmind";
@@ -41,11 +47,52 @@ pub const SOURCE_RECENT: &str = "recent";
 /// Приоритет источника: больше — важнее.
 pub fn source_rank(s: Option<&str>) -> u8 {
     match s {
-        Some(SOURCE_MANUAL) => 3,
-        Some(SOURCE_ESI) => 2,
-        Some(SOURCE_OVERMIND) => 1,
+        Some(SOURCE_CARGO) => 5,
+        Some(SOURCE_ESI) => 4,
+        Some(SOURCE_OVERMIND) => 3,
+        Some(SOURCE_MANUAL) => 2,
         _ => 0,
     }
+}
+
+/// Тир определён программой (сожжённый филамент или Овермайнд в журнале), а не выбран пользователем.
+pub fn is_verified(s: Option<&str>) -> bool {
+    matches!(s, Some(SOURCE_CARGO | SOURCE_ESI | SOURCE_OVERMIND))
+}
+
+/// Тир известен по сожжённому филаменту (трюм / ESI): ручная правка такого забега недоступна.
+pub fn by_filament(s: Option<&str>) -> bool {
+    matches!(s, Some(SOURCE_CARGO | SOURCE_ESI))
+}
+
+/// Источник тира для пакета обмена: `cargo` | `esi` | `log` (Овермайнд в журнале) | `manual` | `recent`.
+pub fn share_source(s: Option<&str>) -> Option<&'static str> {
+    match s? {
+        SOURCE_CARGO => Some("cargo"),
+        SOURCE_ESI => Some("esi"),
+        SOURCE_OVERMIND => Some("log"),
+        SOURCE_MANUAL => Some("manual"),
+        SOURCE_RECENT => Some("recent"),
+        _ => None,
+    }
+}
+
+/// type_id филаментов абисса: строка — тир 0..6, столбец — погода в порядке [`WEATHERS`]
+/// (Electrical, Dark, Exotic, Firestorm, Gamma). Та же таблица — на сервере общей базы.
+pub const FILAMENT_TYPE_IDS: [[i32; 5]; 7] = [
+    [56131, 56132, 56133, 56134, 56136], // Tranquil
+    [47765, 47762, 47761, 47763, 47764], // Calm
+    [47904, 47892, 47888, 47896, 47900], // Agitated
+    [47905, 47893, 47889, 47897, 47901], // Fierce
+    [47906, 47894, 47890, 47898, 47902], // Raging
+    [47907, 47895, 47891, 47899, 47903], // Chaotic
+    [56139, 56140, 56141, 56142, 56143], // Cataclysmic
+];
+
+/// type_id филамента по тиру и типу погоды: (5, «Electrical») → 47907.
+pub fn filament_type_id(tier: u8, weather: &str) -> Option<i32> {
+    let w = WEATHERS.iter().position(|x| x.eq_ignore_ascii_case(weather.trim()))?;
+    FILAMENT_TYPE_IDS.get(tier as usize).map(|row| row[w])
 }
 
 /// Филамент, разобранный из названия предмета.
@@ -144,8 +191,29 @@ mod tests {
 
     #[test]
     fn ranks() {
-        assert!(source_rank(Some(SOURCE_MANUAL)) > source_rank(Some(SOURCE_ESI)));
+        // достоверное главнее ручного: трюм > ESI > журнал > вручную > «как в прошлый раз»
+        assert!(source_rank(Some(SOURCE_CARGO)) > source_rank(Some(SOURCE_ESI)));
         assert!(source_rank(Some(SOURCE_ESI)) > source_rank(Some(SOURCE_OVERMIND)));
+        assert!(source_rank(Some(SOURCE_OVERMIND)) > source_rank(Some(SOURCE_MANUAL)));
+        assert!(source_rank(Some(SOURCE_MANUAL)) > source_rank(Some(SOURCE_RECENT)));
         assert_eq!(source_rank(Some(SOURCE_RECENT)), 0);
+        assert!(is_verified(Some(SOURCE_CARGO)) && is_verified(Some(SOURCE_ESI)) && is_verified(Some(SOURCE_OVERMIND)));
+        assert!(!is_verified(Some(SOURCE_MANUAL)) && !is_verified(Some(SOURCE_RECENT)) && !is_verified(None));
+        assert_eq!(share_source(Some(SOURCE_OVERMIND)), Some("log"));
+        assert_eq!(share_source(Some("что-то")), None);
+    }
+
+    #[test]
+    fn filament_type_ids() {
+        assert_eq!(filament_type_id(5, "Electrical"), Some(47907));
+        assert_eq!(filament_type_id(1, "exotic"), Some(47761));
+        assert_eq!(filament_type_id(0, "Gamma"), Some(56136));
+        assert_eq!(filament_type_id(6, "Dark"), Some(56140));
+        assert_eq!((filament_type_id(7, "Dark"), filament_type_id(3, "Rainy")), (None, None));
+        // без повторов
+        let mut all: Vec<i32> = FILAMENT_TYPE_IDS.iter().flatten().copied().collect();
+        all.sort_unstable();
+        all.dedup();
+        assert_eq!(all.len(), 35);
     }
 }

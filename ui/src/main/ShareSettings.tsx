@@ -11,8 +11,12 @@ import { rich, t } from '../i18n';
 import { IconDownload, IconGlobe, IconShare } from '../icons';
 
 /** Код ошибки из Rust → текст; `raw` — исходная часть (сеть, ответ сервера), показывается как есть. */
+/** Сервер не принял забег: квота забегов аккаунта (в час / в сутки / всего) исчерпана — повторов не будет. */
+export const isShareQuota = (e: string | null | undefined) => e != null && /^quota_(hour|day|total)$/.test(e);
+
 export function shareError(e: unknown): { text: string; raw: string | null } {
   const s = typeof e === 'string' ? e : e instanceof Error ? e.message : String(e);
+  if (isShareQuota(s)) return { text: t('share.err.quota'), raw: null };
   const [code, ...rest] = s.split(': ');
   const raw = rest.length ? rest.join(': ') : null;
   const known = ['no_server', 'bad_server_url', 'not_connected', 'name_taken', 'name_invalid', 'unauthorized', 'forbidden',
@@ -251,7 +255,9 @@ export function ShareSection({ settings, onSaved, flash }: {
 
             <div className="share-status muted small" data-testid="share-status">
               {t('share.counts', { sent: fmtNum(info.counts.sent), queued: fmtNum(info.counts.queued), error: fmtNum(info.counts.error) })}
-              {info.last_error && <> · <span data-raw>{info.last_error}</span></>}
+              {info.last_error && (isShareQuota(info.last_error)
+                ? <> · <span data-testid="share-last-quota">{t('share.err.quota')}</span></>
+                : <> · <span data-raw>{info.last_error}</span></>)}
             </div>
 
             <div className="field-row wrap">

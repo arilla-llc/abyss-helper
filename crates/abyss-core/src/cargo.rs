@@ -293,7 +293,10 @@ pub fn run_loot_of(
         let r: Vec<&str> = ix.iter().map(|&i| fils[i].1.as_str()).collect();
         crate::run_loot::pick_burn(&r, hint).map(|k| ix[k])
     };
-    let burn = pick(&cands).or_else(|| pick(&dec));
+    // убыл ровно один вид — сожгли его, что бы ни было выбрано в «сейчас жгу» / тире забега (верим убыли);
+    // иначе — по подсказке среди бывших в трюме, затем среди убывших
+    let exact = dec.len() == 1;
+    let burn = if exact { Some(dec[0]) } else { pick(&cands).or_else(|| pick(&dec)) };
 
     let mut l = RunLoot { attribution: "clipboard".into(), runs_in_window: 1, ..Default::default() };
     for (t, (name, class)) in &all {
@@ -317,6 +320,7 @@ pub fn run_loot_of(
     if let Some(i) = burn {
         let (t, label) = (fils[i].0, fils[i].1.clone());
         l.burned = vec![crate::model::RunBurn { name: label, qty: 1.0, isk: price.get(&t).copied().unwrap_or(0.0) }];
+        l.burn_exact = exact;
     }
     l.supplies = used
         .unwrap_or(&[])
@@ -420,6 +424,10 @@ impl Store {
         let loaded = fresh_pair(before, after, &runs, run, paired).then(|| self.loaded_of_run(run));
         let loot = run_loot_of(before, after, &price(&price_ids(before, after)), &crate::run_loot::BurnHint::of(run), used.as_deref(), loaded.as_ref());
         self.save_clipboard_loot(char_id, &run.id, &loot)?;
+        // тир и погода — по сожжённому филаменту (убыль в трюме): достовернее ручного выбора и ESI
+        if let (true, Some(b)) = (loot.burn_exact, loot.burned.first()) {
+            self.apply_cargo_tier(&run.id, &b.name)?;
+        }
         self.recompute_run_loot(char_id)?;
         out.kind = "run".into();
         out.run_id = Some(run.id.clone());

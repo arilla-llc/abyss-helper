@@ -20,8 +20,11 @@ export function parseFilament(label: string): { tier: number; weather: string | 
 }
 
 /** Источник тира, которому можно верить без пометки «?». */
-export const tierSure = (src: string | null | undefined) => src === 'manual' || src === 'esi';
+export const tierSure = (src: string | null | undefined) => src === 'manual' || src === 'esi' || src === 'cargo';
+
+/** Тир определён по сожжённому филаменту (трюм / ESI) — ручная правка такого забега недоступна. */
+export const tierByFilament = (src: string | null | undefined) => src === 'cargo' || src === 'esi';
 
 /** Откуда тир: «выбран вручную», «по Овермайнду — проверьте»… */
 export const tierSourceLabel = (src: string | null | undefined) =>
-  src && ['manual', 'esi', 'overmind', 'recent'].includes(src) ? t(`tier.src.${src}`) : '';
+  src && ['cargo', 'manual', 'esi', 'overmind', 'recent'].includes(src) ? t(`tier.src.${src}`) : '';

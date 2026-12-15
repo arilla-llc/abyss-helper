@@ -2,14 +2,15 @@ import { Fragment, useEffect, useMemo, useState } from 'react';
 import type { Enemy, EsiSyncInfo, RoomSummary, RunSummary, ShareStatus } from '../types';
 import { getRuns, getSnapshot, setGroupSplit, setRunShare, setRunTier, shareInfo, shareStatuses, subscribeShare } from '../api';
 import { ShareRunDialog } from './ShareRun';
+import { isShareQuota } from './ShareSettings';
 import { FilamentGrid, StatusChip, TierChip, WeatherChip } from '../common';
-import { parseFilament } from '../tiers';
+import { parseFilament, tierByFilament } from '../tiers';
 import { fmtDate, fmtIsk, fmtIskSigned, fmtNum, fmtShort, fmtTime, fmtWeekday, localDay } from '../format';
 import { t } from '../i18n';
 import { shareLabel } from '../rust';
 import { MobAbilities } from '../threats';
 import { CopiesNote, LootItems, LootSummary, lootSource, mineNet } from '../loot';
-import { IconChevron } from '../icons';
+import { IconChevron, IconShare } from '../icons';
 import { PageHead, Segmented } from './MainWindow';
 import { FitPanel, shipFitLabel } from './FitView';
 
@@ -155,7 +156,9 @@ function RunShareBox({ r, st, connected, onDone }: { r: RunSummary; st: ShareSta
     <div className="rd-sharebox" data-testid="share-box">
       <span className="lbl">{t('share.title_short')}</span>
       {connected && <span className={`share-st s-${k}`}>{t(`share.st.${k}`)}</span>}
-      {k === 'error' && st?.error && <span className="muted small" data-raw>{st.error}</span>}
+      {k === 'error' && st?.error && (isShareQuota(st.error)
+        ? <span className="muted small" data-testid="share-quota">{t('share.err.quota')}</span>
+        : <span className="muted small" data-raw>{st.error}</span>)}
       <button className={k === 'sent' || k === 'queued' ? 'link-btn' : 'btn sm'} onClick={() => setOpen(true)} data-testid="share-run">
         {k === 'error' ? t('share.retry') : k === 'sent' || k === 'queued' ? t('share.run.again') : t('share.run.btn')}
       </button>
@@ -178,6 +181,7 @@ export default function RunsTab() {
   useEffect(() => { reload(); }, []);
   // обмен результатами: значки — только когда обмен подключён
   const [shareOn, setShareOn] = useState(false);
+  const [shareDlg, setShareDlg] = useState<RunSummary | null>(null);
   const [shares, setShares] = useState<Record<string, ShareStatus>>({});
   const reloadShare = () => {
     shareInfo().then((i) => setShareOn(i.connected)).catch(() => {});
@@ -247,6 +251,14 @@ export default function RunsTab() {
                     <RoomStrip run={r} />
                     <span className="dur num">{fmtShort(r.duration_s)}</span>
                     <NetCell r={r} />
+                    {/* «Поделиться» прямо в строке — не раскрывая забег */}
+                    {r.status !== 'active' ? (
+                      <button className={`share-row s-${shareKind(shares[r.id])}`} data-testid="share-row"
+                        title={t(shareOn ? `share.st.${shareKind(shares[r.id])}` : 'share.run.btn') + ' — ' + t('share.run.btn')}
+                        onClick={(e) => { e.stopPropagation(); setShareDlg(r); }} onKeyDown={(e) => e.stopPropagation()}>
+                        <IconShare size={14} />
+                      </button>
+                    ) : <span />}
                   </div>
                   {r.filament_candidates.length > 0 && edit !== r.id && (
                     <div className="run-cands">
@@ -263,11 +275,15 @@ export default function RunsTab() {
                     <div className="run-tier-edit">
                       <div className="rte-head">
                         <b>{t('runs.fil_head')}</b>
-                        <span className="muted">{t(`runs.fil_src.${r.tier_source === 'manual' || r.tier_source === 'esi' || r.tier_source === 'overmind' ? r.tier_source : 'none'}`)}</span>
+                        <span className="muted">{t(`runs.fil_src.${r.tier_source === 'cargo' || r.tier_source === 'manual' || r.tier_source === 'esi' || r.tier_source === 'overmind' ? r.tier_source : 'none'}`)}</span>
                         <span className="spacer" />
                         <button className="btn ghost sm" onClick={() => setEdit(null)}>{t('common.close')}</button>
                       </div>
-                      {r.filament_candidates.length > 0 && (
+                      {/* достоверный тир ручной выбор не перекрывает: по сожжённому филаменту — не правится вовсе,
+                          по Овермайнду из журнала — можно уточнить только погоду того же тира */}
+                      {tierByFilament(r.tier_source) && <p className="muted rte-locked" data-testid="tier-locked">{t('runs.fil_locked')}</p>}
+                      {r.tier_source === 'overmind' && r.tier != null && <p className="muted rte-locked" data-testid="tier-log-lock">{t('runs.fil_log_lock', { n: r.tier })}</p>}
+                      {r.filament_candidates.length > 0 && !tierByFilament(r.tier_source) && (
                         <div className="run-cands inline">
                           <span className="muted">{t('runs.cands_esi')}</span>
                           {r.filament_candidates.map((c) => {
@@ -276,10 +292,12 @@ export default function RunsTab() {
                           })}
                         </div>
                       )}
-                      <FilamentGrid value={r.tier != null && r.tier_source === 'manual' ? { tier: r.tier, weather: r.weather } : null}
-                        onPick={(t, w) => saveTier(r.id, t, w)}
-                        onReset={r.tier_source === 'manual' ? () => saveTier(r.id, null, null) : undefined}
-                        resetLabel={t('runs.tier_reset')} />
+                      {!tierByFilament(r.tier_source) && (
+                        <FilamentGrid value={r.tier != null && (r.tier_source === 'manual' || (r.tier_source === 'overmind' && r.filament)) ? { tier: r.tier, weather: r.weather } : null}
+                          onPick={(t, w) => saveTier(r.id, t, w)}
+                          onReset={r.tier_source === 'manual' || (r.tier_source === 'overmind' && r.filament) ? () => saveTier(r.id, null, null) : undefined}
+                          resetLabel={t('runs.tier_reset')} />
+                      )}
                     </div>
                   )}
                   {open === r.id && (
@@ -332,6 +350,7 @@ export default function RunsTab() {
           </section>
         );
       })}
+      {shareDlg && <ShareRunDialog run={shareDlg} status={shares[shareDlg.id]} onClose={() => setShareDlg(null)} onSent={reloadShare} />}
     </div>
   );
 }

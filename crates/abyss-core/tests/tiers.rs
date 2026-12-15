@@ -49,9 +49,18 @@ fn overmind_manual_and_recent() {
     let done = tr.feed(vec![leave("10:30:00")]);
     assert_eq!(done[0].run.tier_source.as_deref(), Some("manual"));
 
-    // следующий забег начат после выбора — тоже T4 Dark вручную, даже с Овермайндом другого тира
-    let done = tr.feed(vec![enter("10:40:00"), hit("10:41:00", "Twilit Abyssal Overmind"), leave("10:50:00")]);
-    assert_eq!((done[0].run.tier, done[0].run.tier_source.as_deref()), (Some(4), Some("manual")));
+    // следующий забег начат после выбора T4 Dark, но в комнате Овермайнд T2: журнал достовернее ручного выбора
+    // (0.6.1) — тир по Овермайнду, филамент из выбора не берётся
+    tr.feed(vec![enter("10:40:00"), hit("10:41:00", "Twilit Abyssal Overmind")]);
+    let live = tr.snapshot(t("10:42:00")).chars[0].run.clone().unwrap();
+    assert_eq!((live.tier, live.tier_source.as_deref(), live.filament.as_deref()), (Some(2), Some("overmind"), None));
+    let done = tr.feed(vec![leave("10:50:00")]);
+    assert_eq!((done[0].run.tier, done[0].run.tier_source.as_deref(), done[0].run.filament.as_deref()), (Some(2), Some("overmind"), None));
+    // выбор совпал с Овермайндом (T2 Dark): источник — журнал, погода и филамент — из выбора
+    tr.set_current_filament(Some(&CurrentFilament { tier: 2, weather: "Dark".into(), since: Some("2026-12-05T10:51:00".into()) }));
+    let done = tr.feed(vec![enter("10:52:00"), hit("10:53:00", "Twilit Abyssal Overmind"), leave("10:58:00")]);
+    let r = &done[0].run;
+    assert_eq!((r.tier, r.tier_source.as_deref(), r.filament.as_deref(), r.weather.as_deref()), (Some(2), Some("overmind"), Some("Agitated Dark"), Some("Dark")));
 
     // сброс: следующий — снова по Овермайнду
     tr.set_current_filament(None);

@@ -27,9 +27,12 @@ export function summarize(p: Packet) {
     duration_s: num(p.duration_s),
     ship: typeof p.ship_name === 'string' ? p.ship_name : null,
     tier: typeof p.tier === 'number' ? p.tier : null,
+    // откуда тир: cargo | esi | log — определила программа; manual / recent / нет — не подтверждён
+    tierSource: typeof p.tier_source === 'string' && ['cargo', 'esi', 'log'].includes(p.tier_source) ? p.tier_source : 'manual',
     weather: typeof p.weather === 'string' ? p.weather : null,
     rooms: rooms.length,
     group: num(p.group_size),
+    known: num(p.group_known),
     share: typeof p.share === 'number' ? p.share : null,
     combat: fight.length ? { rooms: fight.length, mobs: fight.reduce((a, r) => a + arr(r.enemies).length, 0) } : null,
     fit: fit ? { ship: typeof fit.ship_name === 'string' ? fit.ship_name : '', modules: (['high', 'med', 'low', 'rig', 'subsystem'] as const).reduce((a, k) => a + arr(fit[k]).length, 0), drones: arr(fit.drones).length } : null,
@@ -98,8 +101,8 @@ export function ShareRunDialog({ run, status, onClose, onSent }: {
             <div data-testid="share-preview-base">
               {t('share.run.p_base', { hour: s.hour, dur: fmtShort(s.duration_s), n: s.rooms })}
               {s.ship && <> · <span data-raw>{s.ship}</span></>}
-              {s.tier != null && <> · T{s.tier}{s.weather ? ` ${t(`weather.${s.weather}`)}` : ''}</>}
-              {s.group > 1 && <> · {t('share.run.p_group', { n: s.group })}</>}
+              {s.tier != null && <> · T{s.tier}{s.weather ? ` ${t(`weather.${s.weather}`)}` : ''} <span className="muted" data-testid="share-preview-tier-src" data-src={s.tierSource}>({t(`share.run.p_tier_${s.tierSource}`)})</span></>}
+              {s.group > 1 && <> · <span data-testid="share-preview-group">{s.known > 0 ? t('share.run.p_group_known', { n: s.group, k: s.known }) : t('share.run.p_group', { n: s.group })}</span></>}
             </div>
           )}
           {!s && err == null && <span className="muted">{t('common.loading')}</span>}

@@ -320,7 +320,7 @@ impl Tracker {
             if end >= e.0 {
                 *e = (end, t, r.filament.clone());
             }
-            let known = matches!(r.tier_source.as_deref(), Some(tiers::SOURCE_MANUAL | tiers::SOURCE_ESI));
+            let known = r.filament.is_some() && tiers::source_rank(r.tier_source.as_deref()) > 0;
             if let (true, Some(w)) = (known, r.weather.as_ref()) {
                 self.hist.used.entry(r.char_id).or_default().push((end, t, w.clone()));
             }
@@ -600,12 +600,14 @@ impl Tracker {
         let room_elapsed = (now - room.start).num_seconds().max(0);
         let spawn = room.spawn();
 
-        // тир: вручную → по Овермайнду → как у последнего забега персонажа за 2 часа («вероятно»)
+        // тир: по Овермайнду (факт журнала; ручной выбор того же тира даёт погоду) → вручную → как у последнего
+        // забега персонажа за 2 часа («вероятно»)
         let manual = manual_for(&self.current, r);
-        let (tier, tier_source, filament) = if let Some((t, w)) = &manual {
+        let (tier, tier_source, filament) = if let Some(t) = r.overmind_tier {
+            let f = manual.as_ref().filter(|(mt, _)| *mt == t).map(|(_, w)| tiers::filament_label(t, Some(w)));
+            (Some(t), Some(tiers::SOURCE_OVERMIND), f)
+        } else if let Some((t, w)) = &manual {
             (Some(*t), Some(tiers::SOURCE_MANUAL), Some(tiers::filament_label(*t, Some(w))))
-        } else if let Some(t) = r.overmind_tier {
-            (Some(t), Some(tiers::SOURCE_OVERMIND), None)
         } else {
             match self.hist.last_tier.get(&r.char_id) {
                 Some((end, t, f)) if (r.start - *end).num_seconds() <= RECENT_TIER_S && *end <= r.start + chrono::Duration::seconds(60) => {
@@ -927,12 +929,13 @@ fn finish(char_id: u64, name: Option<String>, mut run: ActiveRun, end: Option<Na
         consumables: None,
         group: None,
     };
-    match manual_tier {
-        Some((t, w)) => run_s.apply_tier(Some(t), Some(tiers::SOURCE_MANUAL), Some(&w)),
-        None => {
-            let t = run.overmind_tier.or_else(|| tiers::overmind_tier_of_run(&run_s));
-            run_s.apply_tier(t, Some(tiers::SOURCE_OVERMIND), None);
-        }
+    // Овермайнд в журнале достовернее ручного выбора: тир — его; погода из выбора остаётся, только если тир совпал
+    let overmind = run.overmind_tier.or_else(|| tiers::overmind_tier_of_run(&run_s));
+    match (overmind, manual_tier) {
+        (Some(o), Some((t, w))) if o == t => run_s.apply_tier(Some(o), Some(tiers::SOURCE_OVERMIND), Some(&w)),
+        (Some(o), _) => run_s.apply_tier(Some(o), Some(tiers::SOURCE_OVERMIND), None),
+        (None, Some((t, w))) => run_s.apply_tier(Some(t), Some(tiers::SOURCE_MANUAL), Some(&w)),
+        (None, None) => run_s.apply_tier(None, None, None),
     }
     Finished { run: run_s, manual: run.manual }
 }

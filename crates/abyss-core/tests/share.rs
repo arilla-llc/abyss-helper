@@ -138,7 +138,7 @@ fn packet_of_real_run_has_no_places_or_names() {
     let keys: Vec<&str> = o.keys().map(|k| k.as_str()).collect();
     for k in &keys {
         assert!(
-            ["run_uuid", "started_hour", "duration_s", "status", "tier", "weather", "weather_level", "ship_type_id", "ship_name", "rooms", "fit", "loot", "group_size", "share"].contains(k),
+            ["run_uuid", "started_hour", "duration_s", "status", "tier", "weather", "weather_level", "ship_type_id", "ship_name", "rooms", "fit", "loot", "group_size", "share", "tier_source", "filament_type_id"].contains(k),
             "лишнее поле {k}"
         );
     }
@@ -193,20 +193,20 @@ fn not_shared_while_active_or_without_loot_yet() {
     let mut r = real_run(ID, st);
     r.status = "active".into();
     r.ended_at = None;
-    assert!(build_packet(&r, None, &all()).is_none(), "идущий забег не отправляется");
+    assert!(build_packet(&r, None, &all(), None).is_none(), "идущий забег не отправляется");
     // лут «ждём синхронизацию» — блока лута нет; фит другого корабля — тоже нет
     let mut r = real_run(ID, st);
     r.loot = Some(abyss_core::RunLoot { attribution: "pending".into(), ..Default::default() });
     let mut f = gila();
     f.ship_type_id = 1;
-    let p = build_packet(&r, Some(&f), &all()).unwrap();
+    let p = build_packet(&r, Some(&f), &all(), None).unwrap();
     assert!(p["loot"].is_null() && p["fit"].is_null());
     // группа: свои 2 окна + «делили на 3»; больше 3 кораблей в абисс не входит — старые 4/5 уходят как 3
     r.group_id = Some("g".into());
     r.party.as_mut().unwrap().size = Some(3);
-    assert_eq!(build_packet(&r, None, &all()).unwrap()["group_size"], json!(3));
+    assert_eq!(build_packet(&r, None, &all(), None).unwrap()["group_size"], json!(3));
     r.party.as_mut().unwrap().size = Some(5);
-    assert_eq!(build_packet(&r, None, &all()).unwrap()["group_size"], json!(3));
+    assert_eq!(build_packet(&r, None, &all(), None).unwrap()["group_size"], json!(3));
     assert_eq!(started_hour("2026-12-11T14:59:59").as_deref(), Some("2026-12-11T14:00:00Z"));
 }
 
@@ -305,4 +305,140 @@ fn manual_send_uses_per_run_blocks_and_preview_matches() {
     assert!(!p["fit"].is_null() && p["loot"].is_null());
     // идущего / несуществующего забега в предпросмотре нет
     assert!(s.share_packet("nope", &all()).is_none());
+}
+
+/// Групповой забег: у всех своих окон одного забега — один случайный `group_uuid` (UUID v4, не выводится из
+/// id забегов/персонажей), `group_known` = свои окна, `group_size` = вся группа; лут у каждого окна свой
+/// (его копия трюма) — в сумме не задваивается; при пересборке пакета идентификатор тот же. У соло полей нет.
+#[test]
+fn group_runs_share_one_random_uuid() {
+    let s = Store::memory().unwrap();
+    let st = start();
+    let ids = ["11111111-1111-5111-8111-111111111111", "22222222-2222-5222-8222-222222222222", "33333333-3333-5333-8333-333333333333"];
+    let price = |_: &[i32]| HashMap::from([(48121, 100_000.0), (56133, 25_000_000.0)]);
+    for (i, id) in ids.iter().enumerate() {
+        let mut r = real_run(id, st + Duration::seconds(i as i64 * 20));
+        r.char_id = CHAR + i as u64;
+        r.char_name = format!("Box {i}");
+        r.party = None;
+        s.upsert_run(&r, false).unwrap();
+        s.regroup(&r).unwrap();
+    }
+    // лут: филамент сжёг первый, базы данных подобрали первый (100 шт.) и третий (50 шт.); второй — без копий
+    s.process_cargo_copy(CHAR, "Box 0", copy(st - Duration::minutes(5), "Chaotic Electrical Filament\t2"), false, &price).unwrap();
+    s.process_cargo_copy(CHAR, "Box 0", copy(st + Duration::minutes(21), "Chaotic Electrical Filament\t1\nTriglavian Survey Database\t100"), false, &price).unwrap();
+    s.process_cargo_copy(CHAR + 2, "Box 2", copy(st - Duration::minutes(4), "Triglavian Survey Database\t5"), false, &price).unwrap();
+    s.process_cargo_copy(CHAR + 2, "Box 2", copy(st + Duration::minutes(22), "Triglavian Survey Database\t55"), false, &price).unwrap();
+    s.set_group_split(ids[0], Some("split"), false).unwrap();
+
+    let p: Vec<Value> = ids.iter().map(|id| s.share_packet(id, &all()).unwrap()).collect();
+    let g = p[0]["group_uuid"].as_str().expect("group_uuid").to_string();
+    let u = uuid::Uuid::parse_str(&g).unwrap();
+    assert_eq!(u.get_version_num(), 4, "случайный UUID");
+    assert!(!ids.contains(&g.as_str()), "не id забега");
+    for x in &p {
+        assert_eq!((x["group_uuid"].as_str(), x["group_known"].as_u64(), x["group_size"].as_u64()), (Some(g.as_str()), Some(3), Some(3)), "{x}");
+        assert!(x["share"].is_null(), "вся группа — свои окна: доли нет");
+        let t = x.to_string();
+        assert!(!t.contains("Box ") && !t.contains("1DQ1-A"), "{t}");
+    }
+    // лут — у каждого окна свой, даже при «делить поровну» (делёж — только в «моём итоге» программы)
+    assert_eq!((p[0]["loot"]["isk_loot"].as_f64(), p[0]["loot"]["isk_burned"].as_f64()), (Some(10_000_000.0), Some(25_000_000.0)));
+    assert!(p[1]["loot"].is_null(), "без копий трюма лута окна нет");
+    assert_eq!((p[2]["loot"]["isk_loot"].as_f64(), p[2]["loot"]["isk_burned"].as_f64()), (Some(5_000_000.0), Some(0.0)));
+    // пересборка — тот же пакет; повторный разбор логов и перегруппировка идентификатор не меняют
+    let again = real_run(ids[1], st + Duration::seconds(20));
+    let mut again = again;
+    again.char_id = CHAR + 1;
+    again.char_name = "Box 1".into();
+    again.party = None;
+    s.upsert_run(&again, false).unwrap();
+    s.regroup(&again).unwrap();
+    let q = s.share_packet(ids[1], &all()).unwrap();
+    assert_eq!((&q["group_uuid"], &q["group_known"], &q["group_size"]), (&p[1]["group_uuid"], &p[1]["group_known"], &p[1]["group_size"]));
+    assert_eq!(s.share_packet(ids[0], &all()).unwrap(), p[0], "пересборка без изменений — тот же пакет");
+
+    // в группе был ещё игрок? нет: 3 своих окна — это уже вся группа. А вот 2 окна + чужой игрок:
+    let s2 = Store::memory().unwrap();
+    for (i, id) in ids.iter().take(2).enumerate() {
+        let mut r = real_run(id, st + Duration::seconds(i as i64 * 20));
+        r.char_id = CHAR + i as u64;
+        r.char_name = format!("Box {i}");
+        s2.upsert_run(&r, false).unwrap();
+        s2.regroup(&r).unwrap();
+    }
+    s2.process_cargo_copy(CHAR, "Box 0", copy(st - Duration::minutes(5), "Chaotic Electrical Filament\t2"), false, &price).unwrap();
+    s2.process_cargo_copy(CHAR, "Box 0", copy(st + Duration::minutes(21), "Chaotic Electrical Filament\t1\nTriglavian Survey Database\t100"), false, &price).unwrap();
+    s2.set_run_share(ids[0], Some(3)).unwrap();
+    let a = s2.share_packet(ids[0], &all()).unwrap();
+    let b = s2.share_packet(ids[1], &all()).unwrap();
+    assert_eq!(a["group_uuid"], b["group_uuid"]);
+    assert_ne!(a["group_uuid"].as_str(), Some(g.as_str()), "в другой базе — другой случайный идентификатор");
+    assert_eq!((a["group_known"].as_u64(), a["group_size"].as_u64(), a["share"].as_f64()), (Some(2), Some(3), Some(0.667)));
+    assert_eq!(a["loot"]["isk_loot"].as_f64(), Some(10_000_000.0), "лут — как в трюме, без деления на долю");
+
+    // один свой персонаж в чужой группе: идентификатор появляется с ответом «делили на 2» и дальше не меняется
+    let s3 = Store::memory().unwrap();
+    s3.upsert_run(&real_run(ID, st), false).unwrap();
+    let solo = s3.share_packet(ID, &all()).unwrap();
+    assert!(solo.get("group_uuid").is_none() && solo.get("group_known").is_none(), "соло — без полей группы: {solo}");
+    s3.set_run_share(ID, Some(2)).unwrap();
+    let one = s3.share_packet(ID, &all()).unwrap();
+    let g1 = one["group_uuid"].as_str().unwrap().to_string();
+    assert_eq!((one["group_known"].as_u64(), one["group_size"].as_u64()), (Some(1), Some(2)));
+    assert_ne!(g1, ID);
+    s3.set_run_share(ID, Some(3)).unwrap();
+    let one = s3.share_packet(ID, &all()).unwrap();
+    assert_eq!((one["group_uuid"].as_str(), one["group_size"].as_u64()), (Some(g1.as_str()), Some(3)));
+    // ответ «1» — снова соло
+    s3.set_run_share(ID, Some(1)).unwrap();
+    assert!(s3.share_packet(ID, &all()).unwrap().get("group_uuid").is_none());
+}
+
+/// Комнаты в пакете: номер, спавн, длительность, урон, мобы и угрозы. Журнал EVE пишет только скрам, нейт и
+/// урон — сетки/дампы/пейнтеры/ремонт добавляются по справочнику способностей NPC (`source = ref`), в истории
+/// забега их нет. Имена игроков в угрозы не попадают; без блока «бой» угроз и мобов в пакете нет.
+#[test]
+fn rooms_carry_threats_from_log_and_npc_reference() {
+    let r = real_run(ID, start());
+    let p = build_packet(&r, None, &all(), None).unwrap();
+    let rooms = p["rooms"].as_array().unwrap();
+    assert_eq!(rooms.iter().map(|x| (x["idx"].as_u64().unwrap(), x["spawn"].as_str().unwrap(), x["duration_s"].as_i64().unwrap())).collect::<Vec<_>>(),
+               vec![(1, "Ephialtes", 278), (2, "Leshak+Tessella", 340), (3, "Lucid", 466)]);
+    let kinds = |i: usize| -> Vec<(String, String, Vec<String>)> {
+        rooms[i]["threats"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| {
+                let mobs = t["mobs"].as_array().unwrap().iter().map(|m| m["name"].as_str().unwrap().to_string()).collect();
+                (t["kind"].as_str().unwrap().to_string(), t["source"].as_str().unwrap().to_string(), mobs)
+            })
+            .collect()
+    };
+    let s = |a: &str, b: &str, m: &[&str]| (a.to_string(), b.to_string(), m.iter().map(|x| x.to_string()).collect::<Vec<_>>());
+    // комната 1: скрам — факт журнала (игрок вычищен), сетка — как записана; неизвестный вид отброшен
+    assert_eq!(kinds(0), vec![s("scram", "log", &["Ephialtes Spearfisher"]), s("web", "ref", &["Ephialtes Entangler"])]);
+    assert_eq!(rooms[0]["threats"][0]["mobs"][0]["amount"], json!(4.0));
+    // комната 2: нейт из журнала + по справочнику Blinding Leshak — дамп и ремонт своих
+    assert_eq!(kinds(1), vec![s("neut", "log", &["Tessella"]), s("damp", "ref", &["Blinding Leshak"]), s("rep", "ref", &["Blinding Leshak"])]);
+    assert_eq!(rooms[1]["threats"][1]["mobs"][0], json!({ "name": "Blinding Leshak", "count": null, "amount": null }));
+    // комната 3: в журнале угроз не было, по справочнику Lucid Deepwatcher — пейнтер
+    assert_eq!(kinds(2), vec![s("paint", "ref", &["Lucid Deepwatcher"])]);
+    // скрамблер, который не успел сработать (в журнале его скрама нет), — по справочнику; сработавший — только из журнала
+    let mut r2 = r.clone();
+    r2.rooms[2].enemy_stats.push(serde_json::from_value(json!({ "name": "Ephialtes Spearfisher", "family": "Ephialtes", "hits_out": 1, "hits_in": 0, "dmg_out": 10, "dmg_in": 0, "neut_gj": 0, "scrams": 0 })).unwrap());
+    r2.rooms[2].enemies = vec!["Lucid Warden".into(), "Other Pilot".into(), "Lucid Deepwatcher".into()];
+    let p2 = build_packet(&r2, None, &all(), None).unwrap();
+    let t: Vec<(String, String)> = p2["rooms"][2]["threats"].as_array().unwrap().iter().map(|t| (t["kind"].as_str().unwrap().into(), t["mobs"][0]["name"].as_str().unwrap().into())).collect();
+    assert_eq!(t, vec![("scram".to_string(), "Ephialtes Spearfisher".to_string()), ("web".into(), "Lucid Warden".into()), ("paint".into(), "Lucid Deepwatcher".into())]);
+    assert!(!p2.to_string().contains("Other Pilot"));
+    // пересборка пакета стабильна (иначе забег переотправлялся бы бесконечно)
+    assert_eq!(p, build_packet(&r, None, &all(), None).unwrap());
+    // без блока «бой» — только номер, спавн и длительность
+    let off = build_packet(&r, None, &ShareBlocks { combat: false, ..all() }, None).unwrap();
+    for x in off["rooms"].as_array().unwrap() {
+        assert!(x.get("threats").is_none() && x.get("enemies").is_none() && x.get("dmg_out").is_none(), "{x}");
+        assert!(x["idx"].is_u64() && x["spawn"].is_string() && x["duration_s"].is_i64());
+    }
 }

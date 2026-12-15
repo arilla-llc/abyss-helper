@@ -17,7 +17,7 @@
 ## Что считается уязвимостью
 
 - утечка refresh/access-токенов EVE SSO (в логи, интерфейс, файлы, сеть кроме login.eveonline.com/ESI);
-- отправка данных куда-либо, кроме `login.eveonline.com`, `esi.evetech.net` и `market.fuzzwork.co.uk`;
+- отправка данных куда-либо, кроме `login.eveonline.com`, `esi.evetech.net`, `market.fuzzwork.co.uk` и сервера обмена результатами `abysshelper.com` (только если обмен включён);
 - чтение или запись файлов вне папки данных приложения и выбранной папки логов EVE;
 - выполнение кода через логи EVE, буфер обмена, ответы ESI/Fuzzwork или страницу входа на `localhost:8765`;
 - обход проверки `state`/PKCE при входе.

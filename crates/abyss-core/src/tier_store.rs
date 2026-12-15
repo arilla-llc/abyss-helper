@@ -3,7 +3,7 @@
 
 use crate::model::RunSummary;
 use crate::store::Store;
-use crate::tiers::{self, SOURCE_ESI, SOURCE_MANUAL, SOURCE_OVERMIND};
+use crate::tiers::{self, SOURCE_CARGO, SOURCE_ESI, SOURCE_MANUAL, SOURCE_OVERMIND};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
@@ -49,6 +49,8 @@ impl BurnKind {
 /// Что известно о забеге без ESI.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RunFeat {
+    /// Заявленный филамент забега: ручной выбор или убыль в трюме (`cargo`). Есть такой вид в окне — забег
+    /// забирает его (ESI подтвердил); нет — выбор расходится с ESI, и забег распределяется как все.
     pub manual: Option<(u8, Option<String>)>,
     pub overmind: Option<u8>,
     /// Тип погоды из логов (виден только тем, кто бьёт объект погоды, — вортонами).
@@ -57,7 +59,8 @@ pub struct RunFeat {
 
 impl RunFeat {
     pub fn of(r: &RunSummary) -> Self {
-        let manual = (r.tier_source.as_deref() == Some(SOURCE_MANUAL)).then_some(()).and(r.tier).map(|t| (t, r.weather.clone()));
+        let declared = matches!(r.tier_source.as_deref(), Some(SOURCE_MANUAL | SOURCE_CARGO)) || (r.tier_source.as_deref() == Some(SOURCE_OVERMIND) && r.filament.is_some());
+        let manual = declared.then_some(()).and(r.tier).map(|t| (t, r.weather.clone()));
         Self { manual, overmind: tiers::overmind_tier_of_run(r), weather: r.log_weather.clone() }
     }
 }
@@ -84,9 +87,10 @@ fn compatible(k: &BurnKind, f: &RunFeat) -> bool {
     tier_ok && weather_ok
 }
 
-/// Распределить сожжённые филаменты по забегам методом исключения: ручные забирают свои,
-/// затем забег с единственным подходящим видом (по Овермайнду, погоде из логов, остатку) получает его,
-/// и так пока что-то меняется. Остальным — список вариантов.
+/// Распределить сожжённые филаменты по забегам методом исключения: забеги с заявленным филаментом (ручной
+/// выбор / трюм) забирают свой вид, если он есть в окне (`Fixed` — ESI подтвердил); затем забег с единственным
+/// подходящим видом (по Овермайнду, погоде из логов, остатку) получает его — в том числе забег, чей ручной
+/// выбор с окном разошёлся (ESI главнее), — и так пока что-то меняется. Остальным — список вариантов.
 pub fn assign(pool: &[BurnKind], runs: &[RunFeat]) -> Vec<Assign> {
     let mut left: Vec<i64> = pool.iter().map(|k| k.qty).collect();
     let mut out: Vec<Option<Assign>> = vec![None; runs.len()];
@@ -97,10 +101,13 @@ pub fn assign(pool: &[BurnKind], runs: &[RunFeat]) -> Vec<Assign> {
             });
             if let Some(j) = hit {
                 left[j] -= 1;
+                out[i] = Some(Assign::Fixed(j));
             }
-            out[i] = Some(Assign::Keep);
         }
     }
+    // заявленный вид в окне не нашёлся: дальше забег распределяется без него (иначе он сам с собой несовместим)
+    let runs: Vec<RunFeat> = runs.iter().enumerate().map(|(i, f)| if out[i].is_none() { RunFeat { manual: None, ..f.clone() } } else { f.clone() }).collect();
+    let runs = &runs[..];
     loop {
         let mut progress = false;
         for (i, f) in runs.iter().enumerate() {
@@ -133,6 +140,11 @@ pub fn assign(pool: &[BurnKind], runs: &[RunFeat]) -> Vec<Assign> {
         .collect()
 }
 
+/// Погода филамента забега (если филамент известен) — для переноса тира между забегами.
+fn filament_weather(r: &RunSummary) -> Option<String> {
+    r.filament.is_some().then(|| r.weather.clone()).flatten()
+}
+
 /// Вернуть забегу автоматический тир (по Овермайнду).
 fn reset_auto(r: &mut RunSummary) {
     r.filament_candidates.clear();
@@ -151,7 +163,7 @@ impl Store {
                 r.log_weather = r.weather.clone();
                 r.log_weather_level = r.weather_level;
             }
-            if tiers::source_rank(r.tier_source.as_deref()) >= 2 {
+            if matches!(r.tier_source.as_deref(), Some(SOURCE_MANUAL | SOURCE_ESI | SOURCE_CARGO)) {
                 self.update_run(&r)?;
                 continue;
             }
@@ -184,10 +196,16 @@ impl Store {
         let res = assign(pool, &feats);
         for (r, a) in runs.iter_mut().zip(res) {
             let before = serde_json::to_string(&*r).unwrap_or_default();
+            let src = r.tier_source.clone();
+            // по трюму достовернее ESI; ручной выбор держится, пока ESI не сказал однозначно другое
+            let keep = src.as_deref() == Some(SOURCE_CARGO) || (src.as_deref() == Some(SOURCE_MANUAL) && !matches!(a, Assign::Fixed(_)));
+            if keep {
+                continue;
+            }
             match a {
-                Assign::Keep if r.tier_source.as_deref() == Some(SOURCE_MANUAL) => continue,
                 Assign::Keep => {
-                    if r.tier_source.as_deref() == Some(SOURCE_ESI) || !r.filament_candidates.is_empty() {
+                    // филамент сжёг не этот персонаж: тир группы от другого своего окна не сбрасываем
+                    if (src.as_deref() == Some(SOURCE_ESI) && !self.group_confirms(r)) || !r.filament_candidates.is_empty() {
                         reset_auto(r);
                     }
                 }
@@ -197,7 +215,7 @@ impl Store {
                     r.apply_tier(k.tier, Some(SOURCE_ESI), k.weather.as_deref());
                 }
                 Assign::Candidates(c) => {
-                    if r.tier_source.as_deref() == Some(SOURCE_ESI) {
+                    if src.as_deref() == Some(SOURCE_ESI) && !self.group_confirms(r) {
                         reset_auto(r);
                     }
                     r.filament_candidates = c;
@@ -205,9 +223,54 @@ impl Store {
             }
             if serde_json::to_string(&*r).unwrap_or_default() != before {
                 self.update_run(r)?;
+                self.propagate_group_tier(r)?;
             }
         }
         Ok(())
+    }
+
+    /// Тир по сожжённому филаменту из копий трюма (`label` — «Chaotic Electrical»): достовернее ручного выбора,
+    /// ESI и Овермайнда. Спец-филамент (без тира) тир не задаёт.
+    pub(crate) fn apply_cargo_tier(&self, run_id: &str, label: &str) -> Result<bool, String> {
+        let Some(k) = BurnKind::from_name(&format!("{label} Filament"), 1) else { return Ok(false) };
+        let (Some(t), Some(mut r)) = (k.tier, self.run_by_id(run_id)) else { return Ok(false) };
+        r.filament_candidates.clear();
+        r.apply_tier(Some(t), Some(SOURCE_CARGO), k.weather.as_deref());
+        self.update_run(&r)?;
+        self.propagate_group_tier(&r)?;
+        Ok(true)
+    }
+
+    /// В группе своих окон у другого окна тот же тир по сожжённому филаменту (трюм / ESI).
+    fn group_confirms(&self, r: &RunSummary) -> bool {
+        let Some(g) = &r.group_id else { return false };
+        self.group_members(g).iter().any(|m| m.id != r.id && m.char_id != r.char_id && tiers::by_filament(m.tier_source.as_deref()) && m.tier == r.tier)
+    }
+
+    /// Группа своих окон: филамент сжёг один из персонажей — его тир и погода (трюм / ESI) переходят на все окна
+    /// группы, у которых источник слабее (ручной выбор, Овермайнд, неизвестно).
+    pub(crate) fn propagate_group_tier(&self, r: &RunSummary) -> Result<(), String> {
+        let (Some(g), true) = (&r.group_id, tiers::by_filament(r.tier_source.as_deref())) else { return Ok(()) };
+        let w = filament_weather(r);
+        for mut m in self.group_members(g) {
+            if m.id == r.id || tiers::source_rank(m.tier_source.as_deref()) >= tiers::source_rank(r.tier_source.as_deref()) {
+                continue;
+            }
+            m.filament_candidates.clear();
+            m.apply_tier(r.tier, r.tier_source.as_deref(), w.as_deref());
+            self.update_run(&m)?;
+        }
+        Ok(())
+    }
+
+    /// После объединения забегов в группу: тир по сожжённому филаменту самого достоверного окна — на всю группу.
+    pub(crate) fn sync_group_tier(&self, gid: &str) -> Result<(), String> {
+        let members = self.group_members(gid);
+        let best = members.iter().filter(|m| tiers::by_filament(m.tier_source.as_deref())).max_by_key(|m| tiers::source_rank(m.tier_source.as_deref()));
+        match best {
+            Some(b) => self.propagate_group_tier(b),
+            None => Ok(()),
+        }
     }
 
     /// Пересчитать окно, в которое попадает начало забега (после записи или правки забега).
@@ -227,14 +290,22 @@ impl Store {
     }
 
     /// Ручной тир прошлого забега. `tier = None` — вернуть автоматический (Овермайнд / ESI).
+    /// Достоверный тир ручная правка не перекрывает (`Ok(false)`): по сожжённому филаменту (трюм / ESI) — не
+    /// меняется вовсе; по Овермайнду из журнала — можно только уточнить погоду того же тира.
     pub fn set_run_tier(&self, run_id: &str, tier: Option<u8>, weather: Option<&str>) -> Result<bool, String> {
         let Some(mut r) = self.run_by_id(run_id) else { return Ok(false) };
+        if tiers::by_filament(r.tier_source.as_deref()) {
+            return Ok(false);
+        }
+        let overmind = (r.tier_source.as_deref() == Some(SOURCE_OVERMIND)).then_some(r.tier).flatten();
         match tier {
+            Some(t) if overmind.is_some_and(|o| o != t) => return Ok(false),
             Some(t) => {
                 r.filament_candidates.clear();
                 let w = weather.and_then(tiers::norm_weather);
                 let w = w.or_else(|| r.weather.clone());
-                r.apply_tier(Some(t), Some(SOURCE_MANUAL), w.as_deref());
+                let src = if overmind.is_some() { SOURCE_OVERMIND } else { SOURCE_MANUAL };
+                r.apply_tier(Some(t), Some(src), w.as_deref());
             }
             None => reset_auto(&mut r),
         }
@@ -318,7 +389,21 @@ mod tests {
         let mut m = f(None, None);
         m.manual = Some((3, Some("Exotic".into())));
         let r = assign(&pool, &[m, f(None, None)]);
-        assert_eq!(r, vec![Assign::Keep, Assign::Fixed(0)]);
+        assert_eq!(r, vec![Assign::Fixed(1), Assign::Fixed(0)], "ручной выбор есть в окне — ESI его подтвердил");
+    }
+
+    /// Ручной выбор, которого в окне ESI нет: сожжён один вид — он и есть тир забега (ESI главнее ручного);
+    /// видов несколько — ручной выбор остаётся (варианты), окно ничего не доказывает.
+    #[test]
+    fn manual_contradicting_esi_is_overridden_only_when_unambiguous() {
+        let mut m = f(None, None);
+        m.manual = Some((5, Some("Electrical".into())));
+        assert_eq!(assign(&[k(Some(4), "Dark", 1)], &[m.clone()]), vec![Assign::Fixed(0)]);
+        let two = [k(Some(4), "Dark", 1), k(Some(3), "Exotic", 1)];
+        assert_eq!(assign(&two, &[m.clone()]), vec![Assign::Candidates(vec!["Raging Dark".into(), "Fierce Exotic".into()])]);
+        // Овермайнд T5 в логе, а сожжён только T4 — не назначается
+        m.overmind = Some(5);
+        assert_eq!(assign(&[k(Some(4), "Dark", 1)], &[m]), vec![Assign::Keep]);
     }
 
     #[test]

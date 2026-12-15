@@ -24,7 +24,10 @@ use std::collections::{BTreeMap, HashMap};
 pub(crate) fn init(db: &Connection) -> Result<(), String> {
     db.execute_batch(
         "-- выбор «делить лут группы поровну / у каждого свой» для связки своих персонажей
-         CREATE TABLE IF NOT EXISTS group_prefs (chars TEXT PRIMARY KEY, mode TEXT NOT NULL);",
+         CREATE TABLE IF NOT EXISTS group_prefs (chars TEXT PRIMARY KEY, mode TEXT NOT NULL);
+         -- обмен результатами: случайный идентификатор группового забега (key — group_id группы своих окон или
+         -- id забега одиночного участника чужой группы). Ни из персонажей, ни из времени не выводится.
+         CREATE TABLE IF NOT EXISTS group_uuids (key TEXT PRIMARY KEY, uuid TEXT NOT NULL);",
     )
     .map_err(|e| e.to_string())
 }
@@ -140,6 +143,14 @@ impl Store {
         chars.sort();
         chars.dedup();
         let gid = if chars.len() >= 2 { gid } else { None };
+        // идентификатор группы для обмена: один на все окна; состав группы изменился (окно с более ранним входом
+        // записано позже → другой group_id) — идентификатор переезжает, уже отправленные окна остаются в группе
+        if let Some(g) = &gid {
+            if self.group_uuid_peek(g).is_none() {
+                let old = members.iter().filter_map(|m| m.group_id.as_deref()).chain(members.iter().map(|m| m.id.as_str())).find_map(|k| self.group_uuid_peek(k));
+                self.set_group_uuid(g, &old.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()))?;
+            }
+        }
         let pref = gid.as_ref().and_then(|_| self.group_pref(&chars_key(&chars)));
         let split = members.iter().find_map(|r| r.group_split.clone()).or(pref);
         for m in members {
@@ -151,7 +162,30 @@ impl Store {
                 self.update_run(&r)?;
             }
         }
+        // филамент сжёг один из своих персонажей — тир по нему на все окна группы
+        if let Some(g) = &gid {
+            self.sync_group_tier(g)?;
+        }
         Ok(())
+    }
+
+    fn group_uuid_peek(&self, key: &str) -> Option<String> {
+        self.db.query_row("SELECT uuid FROM group_uuids WHERE key=?1", [key], |r| r.get(0)).ok()
+    }
+
+    fn set_group_uuid(&self, key: &str, uuid: &str) -> Result<(), String> {
+        self.db.execute("INSERT OR IGNORE INTO group_uuids(key, uuid) VALUES(?1, ?2)", params![key, uuid]).map(|_| ()).map_err(|e| e.to_string())
+    }
+
+    /// Случайный идентификатор группового забега (UUID v4) для обмена результатами: `key` — `group_id` группы
+    /// своих окон (один на все окна) или id забега (один участник чужой группы). Заводится при объединении
+    /// забегов в группу ([`Store::regroup`]) или при первом обращении и хранится — пакет при пересборке не меняется.
+    pub fn group_uuid(&self, key: &str) -> Option<String> {
+        if let Some(u) = self.group_uuid_peek(key) {
+            return Some(u);
+        }
+        self.set_group_uuid(key, &uuid::Uuid::new_v4().to_string()).ok()?;
+        self.group_uuid_peek(key)
     }
 
     pub fn group_pref(&self, key: &str) -> Option<String> {

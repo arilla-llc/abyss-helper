@@ -289,9 +289,17 @@ impl Store {
                 r.fit_stale = prev.fit_stale;
             }
             let (pr, nr) = (crate::tiers::source_rank(prev.tier_source.as_deref()), crate::tiers::source_rank(r.tier_source.as_deref()));
-            if pr == 3 || pr > nr {
+            // сохранённый тир повторный разбор логов не затирает, если он достовернее (трюм > ESI > Овермайнд >
+            // вручную) или так же достоверен, но с известным филаментом (ручная правка, уточнённая погода)
+            let manual = crate::tiers::source_rank(Some(crate::tiers::SOURCE_MANUAL));
+            let same_keep = pr == nr && (pr == manual || (prev.tier == r.tier && prev.filament.is_some() && r.filament.is_none()));
+            if pr > nr || same_keep {
                 let w = prev.filament.is_some().then_some(prev.weather).flatten();
                 r.apply_tier(prev.tier, prev.tier_source.as_deref(), w.as_deref());
+            } else if pr == manual && r.tier_source.as_deref() == Some(crate::tiers::SOURCE_OVERMIND) && prev.tier == r.tier && prev.filament.is_some() {
+                // Овермайнд подтвердил ручной тир — погода из выбора остаётся
+                let w = prev.weather.clone();
+                r.apply_tier(r.tier, Some(crate::tiers::SOURCE_OVERMIND), w.as_deref());
             }
             if r.tier_source.as_deref() != Some(crate::tiers::SOURCE_MANUAL) {
                 r.filament_candidates = prev.filament_candidates;

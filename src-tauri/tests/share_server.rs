@@ -170,7 +170,11 @@ fn share_against_real_server() {
     add_loot(&s, st2);
     let o = share::tick(&s, &c, &key, &sharing, "0.3.0", now + 2);
     assert_eq!(o.sent, 1, "переотправка после лута: {o:?}");
-    assert_eq!(r2(&ok(c.me(&key)))["loot"], json!(true));
+    let after = r2(&ok(c.me(&key)));
+    assert_eq!(after["loot"], json!(true));
+    // достоверность тира: до копий трюма — ручной выбор (manual), после — по убыли филамента в трюме (cargo)
+    assert_eq!((r2(&me)["tier_source"].as_str(), r2(&me)["tier_verified"].as_bool()), (Some("manual"), Some(false)), "{}", r2(&me));
+    assert_eq!((after["tier_source"].as_str(), after["tier_verified"].as_bool(), after["filament_type_id"].as_i64()), (Some("cargo"), Some(true), Some(47907)), "{after}");
     let o = share::tick(&s, &c, &key, &sharing, "0.3.0", now + 3);
     assert_eq!(o.sent, 0, "без изменений не переотправляем");
     eprintln!("✓ лут пришёл позже → пакет пересобран и отправлен заново; без изменений — тишина");
@@ -196,6 +200,59 @@ fn share_against_real_server() {
     assert!(row.last_error.as_deref().unwrap_or("").contains("422"), "{:?}", row.last_error);
     assert!(s.share_due(now + 100_000, 10).is_empty(), "422 не повторяется");
     eprintln!("✓ 422 → ошибка без повтора: {}", row.last_error.unwrap());
+
+    // группа: два своих окна + другой игрок («делили на троих») — обе записи уходят с одним случайным group_uuid,
+    // сервер склеивает их в один групповой забег; в соло-статистику он не попадает
+    let (g1, g2) = ("b16e9273-40d2-5e85-b2a7-6dc081de5f76", "c27fa384-51e3-5f96-83b8-7ed192ef6a87");
+    let stg = st + Duration::minutes(80);
+    let mut w1 = run(g1, stg);
+    let mut w2 = run(g2, stg + Duration::seconds(20));
+    (w2.char_id, w2.char_name) = (CHAR + 7, "E2E Alt".into());
+    w2.rooms.pop();
+    for w in [&mut w1, &mut w2] {
+        (w.ship_type_id, w.ship_name, w.fit_hash) = (Some(17930), Some("Worm".into()), None);
+        s.upsert_run(w, false).unwrap();
+        s.regroup(w).unwrap();
+    }
+    assert_eq!(s.run_by_id(g2).unwrap().group_id.as_deref(), Some(g1), "свои окна объединены");
+    s.set_run_share(g1, Some(3)).unwrap();
+    let packets: Vec<Value> = [g1, g2].iter().map(|id| s.share_packet(id, &ShareBlocks::default()).unwrap()).collect();
+    let guuid = packets[0]["group_uuid"].as_str().expect("group_uuid в пакете").to_string();
+    for p in &packets {
+        assert_eq!((p["group_uuid"].as_str(), p["group_known"].as_u64(), p["group_size"].as_u64()), (Some(guuid.as_str()), Some(2), Some(3)), "{p}");
+    }
+    for id in [g1, g2] {
+        s.share_enqueue(id, &ShareBlocks::default(), now).unwrap();
+    }
+    let o = share::tick(&s, &c, &key, &sharing, env!("CARGO_PKG_VERSION"), now + 5);
+    assert_eq!((o.sent, o.last_error.clone()), (2, None), "{o:?}");
+    let me = ok(c.me(&key));
+    assert_eq!((me["group_runs_count"].as_u64(), me["group_records_count"].as_u64(), me["solo_runs_count"].as_u64()), (Some(1), Some(2), Some(3)), "{me}");
+    let g = &me["group_runs"][0];
+    assert_eq!((g["group_uuid"].as_str(), g["size"].as_u64(), g["known"].as_u64(), g["unknown"].as_u64(), g["composition"].as_str()),
+               (Some(guuid.as_str()), Some(3), Some(2), Some(1), Some("2× Worm + 1 unknown")), "{g}");
+    assert_eq!(g["duration_s"].as_i64(), Some(1105));
+    // публичные ответы сервера: группа — отдельно от соло; угрозы комнат — из журнала и по справочнику NPC
+    let http = reqwest::blocking::Client::builder().no_proxy().build().unwrap();
+    let get = |path: &str| -> Value { serde_json::from_str(&http.get(format!("{url}{path}")).send().unwrap().text().unwrap()).unwrap() };
+    let gs = get("/v1/stats/groups");
+    assert_eq!((gs["runs"].as_u64(), gs["compositions"][0]["label"].as_str()), (Some(1), Some("2× Worm + 1 unknown")), "{gs}");
+    assert_eq!(get("/v1/stats/summary")["runs"].as_u64(), Some(3), "соло — без группы");
+    let feed = get("/v1/runs/recent?mode=all");
+    assert_eq!(feed["total"].as_u64(), Some(4), "{feed}");
+    let gr = feed["runs"].as_array().unwrap().iter().find(|r| r["mode"] == "group").expect("группа в ленте");
+    let whole = get(&format!("/v1/runs/{}", gr["public_id"].as_str().unwrap()));
+    assert_eq!((whole["group"]["known"].as_u64(), whole["rooms"].as_array().map(Vec::len)), (Some(2), Some(3)), "{whole}");
+    let solo = feed["runs"].as_array().unwrap().iter().find(|r| r["mode"] == "solo").unwrap();
+    let whole = get(&format!("/v1/runs/{}", solo["public_id"].as_str().unwrap()));
+    let r2 = &whole["rooms"][1];
+    let kinds: Vec<(&str, &str)> = r2["threats"].as_array().unwrap().iter().map(|t| (t["kind"].as_str().unwrap(), t["source"].as_str().unwrap())).collect();
+    assert_eq!(kinds, vec![("neut", "log"), ("damp", "ref"), ("rep", "ref"), ("dps", "log")][..kinds.len().min(4)], "{r2}");
+    assert!(kinds.contains(&("damp", "ref")), "дамп Blinding Leshak — по справочнику клиента: {r2}");
+    for t in [feed.to_string(), whole.to_string()] {
+        assert!(!t.contains("E2E Main") && !t.contains("E2E Alt") && !t.contains(g1) && !t.contains(&guuid), "{t}");
+    }
+    eprintln!("✓ группа: 2 своих окна из 3 → один group_uuid, сервер склеил: {} ({} с)", g["composition"], g["duration_s"]);
 
     // имя: задать, занято (409) другим аккаунтом, неверное (422), снять
     let v = ok(c.patch_name(&key, Some("E2E Tester")));

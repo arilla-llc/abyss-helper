@@ -171,14 +171,14 @@ fn two_snapshots_make_profit_events() {
     let r2 = runs.iter().find(|r| r.id == "r2").unwrap();
     assert_eq!((r2.tier, r2.tier_source.as_deref(), r2.filament.as_deref()), (Some(1), Some("esi"), Some("Calm Electrical")));
     assert_eq!(runs.iter().find(|r| r.id == "r1").unwrap().tier, None);
-    // повторный разбор логов ESI-тир не затирает; ручной — главнее
-    store.set_run_tier("r2", Some(4), Some("Dark")).unwrap();
+    // повторный разбор логов ESI-тир не затирает; ручная правка тира по сожжённому филаменту недоступна (0.6.1)
+    assert!(!store.set_run_tier("r2", Some(4), Some("Dark")).unwrap());
     store.upsert_run(&run("r2", "2026-12-05T10:42:00", "2026-12-05T10:52:00"), false).unwrap();
     let r2 = store.run_by_id("r2").unwrap();
-    assert_eq!((r2.tier, r2.tier_source.as_deref(), r2.weather.as_deref()), (Some(4), Some("manual"), Some("Dark")));
-    store.set_run_tier("r2", None, None).unwrap();
+    assert_eq!((r2.tier, r2.tier_source.as_deref(), r2.weather.as_deref()), (Some(1), Some("esi"), Some("Electrical")));
+    assert!(!store.set_run_tier("r2", None, None).unwrap());
     let r2 = store.run_by_id("r2").unwrap();
-    assert_eq!(r2.tier_source.as_deref(), Some("esi"), "сброс ручного — снова ESI");
+    assert_eq!(r2.tier_source.as_deref(), Some("esi"), "ESI остаётся");
     let st = store.stats_tier(None, None, Some(1));
     assert_eq!(st.total_runs, 1);
     assert!(store.stats(None, None).by_tier.iter().any(|t| t.tier == Some(1) && t.runs == 1));

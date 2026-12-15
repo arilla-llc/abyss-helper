@@ -228,6 +228,18 @@ test.describe('обмен результатами', () => {
     await expect(box.getByTestId('share-run')).toHaveText('Отправить заново…');
   });
 
+  test('квота забегов на сервере (429 quota_*): понятная ошибка «превышен лимит забегов» вместо кода', async ({ page }) => {
+    await openMain(page, 'runs', 'share=on&sharequota=1');
+    await page.locator('.run-row', { has: page.locator('[data-status="error"]') }).first().click();
+    const box = page.getByTestId('share-box');
+    await expect(box).toContainText('ошибка');
+    await expect(box.getByTestId('share-quota')).toHaveText('Превышен лимит забегов — сервер не принял этот забег');
+    await expect(box).not.toContainText('quota_hour');
+    await openMain(page, 'runs', 'lang=en&share=on&sharequota=1');
+    await page.locator('.run-row', { has: page.locator('[data-status="error"]') }).first().click();
+    await expect(page.getByTestId('share-quota')).toHaveText('Run limit exceeded — the server did not accept this run');
+  });
+
   test('ручная отправка: блоки именно для этого забега (по умолчанию из настроек), предпросмотр и JSON, «Отмена»', async ({ page }) => {
     // в настройках лут выключен; режим «Не делиться» — ручная отправка работает в любом режиме
     await openMain(page, 'settings', 'share=on&sharemode=off');
@@ -440,5 +452,15 @@ test.describe('«Поддержать ISK»', () => {
     const p = page.getByTestId('donate-panel');
     await p.getByTestId('donate-open').click();
     await expect(p.getByTestId('donate-msg')).toContainText('Игра не запущена этим персонажем');
+  });
+
+  test('«Поделиться» есть прямо в строке забега — окно открывается без раскрытия', async ({ page }) => {
+    await openMain(page, 'runs', 'share=on');
+    const btn = page.getByTestId('share-row').first();
+    await expect(btn).toBeVisible();
+    await btn.click();
+    await expect(page.getByTestId('share-dialog')).toContainText('Поделиться забегом');
+    // строка при этом не раскрылась
+    await expect(page.getByTestId('share-box')).toHaveCount(0);
   });
 });

@@ -134,7 +134,9 @@ pub fn shareable(run: &RunSummary) -> bool {
 
 /// Пакет забега по схеме сервера (`RunPacket`). `None` — забег не завершён (`active`) или без времени.
 /// `fit` — фит забега по `run.fit_hash` (если есть). Выключенные блоки не попадают в пакет вовсе.
-pub fn build_packet(run: &RunSummary, fit: Option<&Fit>, blocks: &ShareBlocks) -> Option<Value> {
+/// `group_uuid` — случайный идентификатор группового забега ([`Store::group_uuid`]); уходит только у
+/// группового забега (2–3 корабля), у соло полей `group_uuid`/`group_known` в пакете нет.
+pub fn build_packet(run: &RunSummary, fit: Option<&Fit>, blocks: &ShareBlocks, group_uuid: Option<&str>) -> Option<Value> {
     if !shareable(run) {
         return None;
     }
@@ -153,6 +155,13 @@ pub fn build_packet(run: &RunSummary, fit: Option<&Fit>, blocks: &ShareBlocks) -
     p.insert("tier".into(), json!(run.tier.filter(|t| *t <= 6)));
     p.insert("weather".into(), json!(weather));
     p.insert("weather_level".into(), json!(weather_level));
+    // достоверность тира: откуда он известен (трюм / ESI / журнал — определила программа; manual — выбрал
+    // пользователь) и type_id филамента, если филамент забега известен
+    let tier_ok = run.tier.is_some_and(|t| t <= 6);
+    let tier_source = tier_ok.then(|| crate::tiers::share_source(run.tier_source.as_deref())).flatten();
+    p.insert("tier_source".into(), json!(tier_source));
+    let filament = run.tier.zip(weather.as_deref()).filter(|_| tier_ok && run.filament.is_some()).and_then(|(t, w)| crate::tiers::filament_type_id(t, w));
+    p.insert("filament_type_id".into(), json!(filament));
     p.insert("ship_type_id".into(), json!(ship_type_id));
     p.insert("ship_name".into(), json!(ship_name));
     p.insert("rooms".into(), Value::Array(rooms(run, &names, blocks.combat)));
@@ -172,6 +181,14 @@ pub fn build_packet(run: &RunSummary, fit: Option<&Fit>, blocks: &ShareBlocks) -
     p.insert("group_size".into(), json!(size));
     let share = loot.and_then(|l| l.share).filter(|s| s.is_finite() && *s > 0.0 && *s <= 1.0).map(round3);
     p.insert("share".into(), json!(share));
+    // групповой забег (в абисс входит не больше 3 кораблей): общий случайный идентификатор — один у всех своих
+    // окон этого забега — и сколько участников группы — свои окна в этой программе. Больше 3 своих окон разом —
+    // это не одна группа (несколько флотов вошли одновременно): идентификатор не уходит, сервер такие забеги
+    // в групповую статистику не берёт.
+    if let Some(g) = group_uuid.filter(|_| (2..=crate::model::MAX_PARTY).contains(&size) && own <= size) {
+        p.insert("group_uuid".into(), json!(g));
+        p.insert("group_known".into(), json!(own));
+    }
     Some(Value::Object(p))
 }
 
@@ -214,29 +231,7 @@ fn rooms(run: &RunSummary, names: &Names, combat: bool) -> Vec<Value> {
             let scrams: u64 = npc.iter().map(|e| e.scrams as u64).sum();
             m.insert("neut_gj".into(), json!(num(neut as f64, 1e8)));
             m.insert("scrams".into(), json!(num(scrams as f64, 1e5)));
-            let threats: Vec<Value> = r
-                .threats
-                .iter()
-                .filter(|t| THREAT_KINDS.contains(&t.kind.as_str()))
-                .filter_map(|t| {
-                    let mobs: Vec<Value> = t
-                        .mobs
-                        .iter()
-                        .filter_map(|x| {
-                            let name = names.npc(&x.name, 64)?;
-                            Some(json!({
-                                "name": name,
-                                "count": x.count.filter(|c| *c <= 1000),
-                                "amount": x.amount.and_then(|a| num(a, MAX_ROOM_DMG)),
-                            }))
-                        })
-                        .take(MAX_MOBS)
-                        .collect();
-                    (!mobs.is_empty()).then(|| json!({ "kind": t.kind, "source": if t.source == "ref" { "ref" } else { "log" }, "mobs": mobs }))
-                })
-                .take(MAX_THREATS)
-                .collect();
-            m.insert("threats".into(), Value::Array(threats));
+            m.insert("threats".into(), Value::Array(threats(r, names)));
             m.insert("enemies".into(), Value::Array(enemies));
         }
         out.push(Value::Object(m));
@@ -249,6 +244,57 @@ fn rooms(run: &RunSummary, names: &Names, combat: bool) -> Vec<Value> {
         return vec![];
     }
     out
+}
+
+/// Угрозы комнаты для пакета: факты журнала (`source = log`: нейт, скрам, урон — как записал трекер) и то,
+/// чего журнал EVE не пишет, — по справочнику способностей NPC ([`crate::npc_ref`], `source = ref`: сетки,
+/// дампы, дизрапторы, пейнтеры, ремонт своих, а также скрам/нейт мобов, не успевших сработать). В истории
+/// забега справочных строк нет (там только факты) — они добавляются здесь по именам врагов комнаты.
+fn threats(r: &crate::model::RoomSummary, names: &Names) -> Vec<Value> {
+    use crate::npc_ref as nr;
+    // (вид, источник, мобы)
+    let mut out: Vec<(String, &'static str, Vec<Value>)> = Vec::new();
+    let mut logged: HashMap<String, HashSet<String>> = HashMap::new();
+    for t in r.threats.iter().filter(|t| THREAT_KINDS.contains(&t.kind.as_str())) {
+        let log = t.source != "ref";
+        let mobs: Vec<Value> = t
+            .mobs
+            .iter()
+            .filter_map(|x| {
+                let name = names.npc(&x.name, 64)?;
+                logged.entry(t.kind.clone()).or_default().insert(name.clone());
+                Some(json!({ "name": name, "count": x.count.filter(|c| *c <= 1000), "amount": x.amount.and_then(|a| num(a, MAX_ROOM_DMG)) }))
+            })
+            .take(MAX_MOBS)
+            .collect();
+        if !mobs.is_empty() {
+            out.push((t.kind.clone(), if log { "log" } else { "ref" }, mobs));
+        }
+    }
+    // враги комнаты (по именам, без повторов, в порядке журнала)
+    let mut seen = HashSet::new();
+    let enemies: Vec<String> = r
+        .enemy_stats
+        .iter()
+        .map(|e| e.name.as_str())
+        .chain(r.enemies.iter().map(String::as_str))
+        .filter_map(|n| names.npc(n, 64))
+        .filter(|n| seen.insert(n.clone()))
+        .collect();
+    for kind in nr::PRIORITY.iter().filter(|k| **k != nr::DPS) {
+        let known = logged.get(*kind);
+        let mobs: Vec<Value> = enemies
+            .iter()
+            .filter(|n| nr::abilities(n).contains(kind) && !known.is_some_and(|k| k.contains(*n)))
+            .map(|n| json!({ "name": n, "count": null, "amount": null }))
+            .take(MAX_MOBS)
+            .collect();
+        if !mobs.is_empty() {
+            out.push((kind.to_string(), "ref", mobs));
+        }
+    }
+    out.sort_by_key(|t| (nr::priority(&t.0), t.1 != "log"));
+    out.into_iter().take(MAX_THREATS).map(|(kind, source, mobs)| json!({ "kind": kind, "source": source, "mobs": mobs })).collect()
 }
 
 fn qty_json(q: &FitQty) -> Option<Value> {
@@ -399,7 +445,15 @@ impl Store {
         let mut r = self.run_by_id(run_id)?;
         self.attach_loot(std::slice::from_mut(&mut r));
         let fit = r.fit_hash.as_deref().and_then(|h| self.fit(h));
-        build_packet(&r, fit.as_ref(), blocks)
+        let g = self.share_group_uuid(&r);
+        build_packet(&r, fit.as_ref(), blocks, g.as_deref())
+    }
+
+    /// Идентификатор группового забега для пакета: свои окна (`group_id`) или ответ «делили лут: 2/3»;
+    /// у соло — `None` (и в базе ничего не заводится).
+    fn share_group_uuid(&self, r: &RunSummary) -> Option<String> {
+        let grouped = r.group_id.is_some() || r.party.as_ref().and_then(|p| p.size).is_some_and(|n| n > 1);
+        grouped.then(|| self.group_uuid(r.group_id.as_deref().unwrap_or(&r.id))).flatten()
     }
 
     pub fn share_row(&self, run_id: &str) -> Option<ShareRow> {
@@ -517,7 +571,8 @@ impl Store {
         for row in &rows {
             let Some(run) = by_id.get(row.run_uuid.as_str()) else { continue };
             let fit = run.fit_hash.as_ref().and_then(|h| fits.entry(h.clone()).or_insert_with(|| self.fit(h)).clone());
-            let Some(p) = build_packet(run, fit.as_ref(), &row.blocks) else { continue };
+            let g = self.share_group_uuid(run);
+            let Some(p) = build_packet(run, fit.as_ref(), &row.blocks, g.as_deref()) else { continue };
             let p = p.to_string();
             if row.payload.as_deref() == Some(p.as_str()) {
                 continue;
