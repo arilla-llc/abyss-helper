@@ -69,8 +69,16 @@ export type RunGroup = {
   id: string; run_ids: string[]; chars: string[];
   started_at: string; duration_s: number; // от первого входа до последнего выхода
   split: 'split' | 'own' | null; // общий лут делится поровну / у каждого свой (не выбрано — как own)
-  isk_net: number | null; // итог группы
+  isk_net: number | null; // итог группы — по окнам, у которых лут известен
+  loot_known?: number; // сколько окон учтено в isk_net
+  missing?: GroupLootGap[]; // окна без данных о луте — итог группы без них неполный
+  per_pilot?: number | null; // split: доля каждого окна (итог / окон × доля), есть и у окна без своих данных
+  outsiders?: boolean; // во флоте были чужие игроки (не свои окна)
 };
+
+/** Окно группы без данных о луте: pending — ждём синхронизацию ESI; no_esi — нет копии трюма, ESI не подключён;
+ *  before_esi — забег до подключения ESI; no_copy — нет копии трюма. */
+export type GroupLootGap = { run_id: string; char_name: string; reason: 'pending' | 'no_esi' | 'before_esi' | 'no_copy' };
 
 export type EsiSyncInfo = { last_sync: string | null; next_sync: string | null }; // UTC ISO
 

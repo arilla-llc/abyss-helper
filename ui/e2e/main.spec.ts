@@ -215,7 +215,8 @@ test.describe('«Забеги»', () => {
     const all = await page.locator('.run-row').count();
     await page.locator('.page-head .seg button', { hasText: 'Alt Pilot' }).click();
     await expect.poll(() => page.locator('.run-row').count()).toBeLessThan(all);
-    for (const c of await page.locator('.run-row .char').allTextContents()) expect(c).toContain('Alt Pilot');
+    // одиночный забег — имя в строке; группа своих окон — полные имена участников в подсказке
+    for (const c of await page.locator('.run-row .char').all()) expect(`${await c.textContent()} ${await c.getAttribute('title') ?? ''}`).toContain('Alt Pilot');
   });
 });
 

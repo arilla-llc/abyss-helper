@@ -13,6 +13,9 @@
 //!
 //! **Итог с долей**: `isk_mine` забега = (общий лут группы / окон, если `split`, иначе свой) × доля.
 //! Разница с собственным итогом забега — поправка дня (`share_adjust`) в «Сегодня» и статистике.
+//! Окно группы без своих данных о луте (нет копии трюма / ESI) при `split` всё равно получает долю
+//! (`RunGroup.per_pilot`), и она входит в поправку дня; `RunGroup.loot_known` / `missing` — по скольким окнам
+//! известен итог группы и почему остальных нет.
 
 use crate::model::*;
 use crate::store::{local_day, Store};
@@ -95,6 +98,8 @@ pub(crate) fn group_of(members: &[RunSummary], loot: &HashMap<String, Option<Run
         duration_s: dur,
         split: members.iter().find_map(|r| r.group_split.clone()),
         isk_net: (!known.is_empty()).then(|| known.iter().sum()),
+        loot_known: known.len() as u32,
+        ..Default::default()
     }
 }
 
@@ -252,31 +257,67 @@ impl Store {
         Some(l)
     }
 
-    /// Группа и доля при выдаче: `r.group`, `loot.share`, `loot.isk_mine`, `loot.share_label`.
+    /// Почему у окна группы нет данных о луте: `pending` | `no_esi` | `before_esi` | `no_copy` (см. [`GroupLootGap`]).
+    fn loot_gap_reason(&self, m: &RunSummary, l: Option<&RunLoot>) -> &'static str {
+        let hist = self.history_info(m.char_id);
+        let pending = l.is_some_and(|l| l.attribution == "pending")
+            || self.snapshot_at(m.char_id).is_some_and(|s| crate::cargo::run_end(m) > s && hist.as_ref().is_none_or(|h| m.started_at >= h.baseline_at));
+        match hist {
+            _ if pending => "pending",
+            None => "no_esi",
+            Some(h) if m.started_at < h.baseline_at => "before_esi",
+            Some(_) => "no_copy",
+        }
+    }
+
+    /// Группа и доля при выдаче: `r.group` (итог, сколько окон учтено, кого нет, доля на окно), `loot.share`,
+    /// `loot.isk_mine`, `loot.share_label`. Доля `split` есть у каждого окна (`group.per_pilot`), даже если у него
+    /// самого лут неизвестен (нет копии трюма / ESI) — общий итог группы известен по другим окнам.
     pub(crate) fn attach_share(&self, r: &mut RunSummary) {
         let members = match &r.group_id {
             Some(g) => self.group_members(g),
             None => vec![],
         };
         let k = members.len().max(1) as u32;
+        let party_n = r.party.as_ref().and_then(|p| p.size).map(clamp_party).filter(|&n| n > k);
+        let share = party_n.map(|n| k as f64 / n as f64).unwrap_or(1.0);
+        let split = k > 1 && r.group_split.as_deref() == Some("split");
         let mut group_net: Option<f64> = None;
         if members.len() >= 2 {
             let loot: HashMap<String, Option<RunLoot>> = members
                 .iter()
                 .map(|m| (m.id.clone(), if m.id == r.id { r.loot.clone() } else { self.stored_loot(&m.id) }))
                 .collect();
-            let g = group_of(&members, &loot);
+            let mut g = group_of(&members, &loot);
+            g.missing = members
+                .iter()
+                .filter_map(|m| {
+                    let l = loot.get(&m.id).and_then(|l| l.as_ref());
+                    l.is_none_or(|l| l.attribution == "pending").then(|| GroupLootGap {
+                        run_id: m.id.clone(),
+                        char_name: m.char_name.clone(),
+                        reason: self.loot_gap_reason(m, l).to_string(),
+                    })
+                })
+                .collect();
+            g.per_pilot = if split { g.isk_net.map(|v| v / k as f64 * share) } else { None };
+            // флот из одних своих окон — не «делили с другими игроками»
+            let mut party = Party::default();
+            for m in &members {
+                if let Some(p) = &m.party {
+                    party.merge(p);
+                }
+            }
+            party.others.retain(|x| !g.chars.contains(x));
+            g.outsiders = party.likely_group(k) || party.size.is_some_and(|n| clamp_party(n) > k);
             group_net = g.isk_net;
             r.group = Some(g);
         }
-        let party_n = r.party.as_ref().and_then(|p| p.size).map(clamp_party).filter(|&n| n > k);
         let Some(l) = r.loot.as_mut() else { return };
         if l.attribution == "pending" {
             return;
         }
-        let split = k > 1 && r.group_split.as_deref() == Some("split");
         let base = if split { group_net.unwrap_or(l.isk_net) / k as f64 } else { l.isk_net };
-        let share = party_n.map(|n| k as f64 / n as f64).unwrap_or(1.0);
         if !split && party_n.is_none() {
             return;
         }
@@ -302,7 +343,13 @@ impl Store {
         for mut r in runs {
             r.loot = self.stored_loot(&r.id);
             self.attach_share(&mut r);
-            let Some(l) = &r.loot else { continue };
+            let Some(l) = &r.loot else {
+                // окно группы без своих данных о луте: при «делить поровну» его доля — из общего итога группы
+                if let Some(p) = r.group.as_ref().and_then(|g| g.per_pilot).filter(|p| p.abs() >= 0.5) {
+                    out.push((local_day(&r.started_at), r.char_id, p));
+                }
+                continue;
+            };
             if let Some(m) = l.isk_mine {
                 let d = m - l.isk_net;
                 if d.abs() >= 0.5 {
@@ -556,6 +603,66 @@ mod tests {
         let la = v.iter().find(|r| r.id == "a").unwrap().loot.clone().unwrap();
         assert!((la.isk_mine.unwrap() - 10_000_000.0).abs() < 1.0);
         assert!((s.day_stats(&day).isk_net.unwrap() - 20_000_000.0).abs() < 1.0);
+    }
+
+    /// Три своих окна, лут известен у двух (копии трюма), у третьего — нет данных: при «делить поровну» доля
+    /// третьего — та же треть общего итога (а не прочерк), итог дня — весь лут группы; группа честно говорит,
+    /// что учтено 2 окна из 3 и почему третьего нет.
+    #[test]
+    fn group_member_without_loot_gets_share() {
+        let s = Store::memory().unwrap();
+        let ty = types();
+        let price = |_: &[i32]| HashMap::from([(48121, 100_000.0), (56133, 20_000_000.0)]);
+        let build = |at: &str, t: &str| CargoCopy::build(at, &parse_inventory(t).unwrap(), &ty);
+        let a = run("a", 1, "Riley Defender", "2026-12-06T10:00:00", "2026-12-06T10:10:00", Some("Otanuomi"));
+        let b = run("b", 2, "Riven Exiles", "2026-12-06T10:00:10", "2026-12-06T10:10:20", Some("Otanuomi"));
+        let mut c = run("c", 3, "Jarvan Defender", "2026-12-06T10:00:20", "2026-12-06T10:10:05", Some("Otanuomi"));
+        // ESI: все три во флоте (флот из своих окон) — это не «делили с другими игроками»
+        c.party = Some(Party { sources: vec!["esi_fleet".into()], fleet_size: Some(3), ..Default::default() });
+        for r in [&a, &b, &c] {
+            s.upsert_run(r, false).unwrap();
+            s.regroup(r).unwrap();
+        }
+        assert_eq!(s.run_by_id("c").unwrap().group_id.as_deref(), Some("a"));
+        // A: 30 млн − 20 млн филамент = 10 млн; B: +20 млн; C: копий трюма нет, ESI не подключён
+        s.process_cargo_copy(1, "Riley Defender", build("2026-12-06T09:58:00", "Chaotic Electrical Filament\t2"), false, &price).unwrap();
+        s.process_cargo_copy(1, "Riley Defender", build("2026-12-06T10:11:00", "Chaotic Electrical Filament\t1\nTriglavian Survey Database\t300"), false, &price).unwrap();
+        s.process_cargo_copy(2, "Riven Exiles", build("2026-12-06T09:59:00", "Triglavian Survey Database\t10"), false, &price).unwrap();
+        s.process_cargo_copy(2, "Riven Exiles", build("2026-12-06T10:11:30", "Triglavian Survey Database\t210"), false, &price).unwrap();
+        let get = |id: &str| {
+            let mut v = s.all_runs(None);
+            s.attach_loot(&mut v);
+            v.into_iter().find(|r| r.id == id).unwrap()
+        };
+        // «у каждого свой»: доли нет, но группа знает, что учтено 2 окна из 3 и почему
+        let rc = get("c");
+        let g = rc.group.clone().unwrap();
+        assert_eq!((g.isk_net, g.loot_known, g.per_pilot), (Some(30_000_000.0), 2, None));
+        assert_eq!(g.missing, vec![GroupLootGap { run_id: "c".into(), char_name: "Jarvan Defender".into(), reason: "no_esi".into() }]);
+        assert!(!g.outsiders, "флот из своих окон — не чужие игроки");
+        assert!(rc.loot.is_none());
+        // «делить на 3»: у каждого — треть, в том числе у окна без своих данных
+        s.set_group_split("a", Some("split"), false).unwrap();
+        let rc = get("c");
+        assert_eq!(rc.group.as_ref().unwrap().per_pilot, Some(10_000_000.0), "доля окна без данных — не прочерк");
+        assert!(rc.loot.is_none(), "свой лут окна не выдумываем");
+        assert_eq!(get("b").loot.unwrap().isk_mine, Some(10_000_000.0));
+        assert_eq!(get("a").group.unwrap().per_pilot, Some(10_000_000.0));
+        // итог дня — весь лут группы; по персонажу — треть, и у Jarvan тоже
+        let day = local_day("2026-12-06T10:00:00");
+        assert!((s.day_stats(&day).isk_net.unwrap() - 30_000_000.0).abs() < 1.0, "день: {:?}", s.day_stats(&day).isk_net);
+        for ch in [1, 2, 3] {
+            let p = s.profit_report(Some(ch), crate::ProfitQuery::earned(None));
+            assert!((p.isk_net - 10_000_000.0).abs() < 1.0, "персонаж {ch}: {}", p.isk_net);
+        }
+        // ESI третьего подключён позже забега — причина «забег до подключения ESI»
+        s.save_history_info(3, &HistoryInfo { baseline_at: "2026-12-06T12:00:00".into(), ..Default::default() }).unwrap();
+        assert_eq!(get("a").group.unwrap().missing[0].reason, "before_esi");
+        // чужой игрок во флоте — это уже «делили с другими»
+        let mut rb = s.run_by_id("b").unwrap();
+        rb.party = Some(Party { others: vec!["Other Pilot".into()], sources: vec!["rep".into()], ..Default::default() });
+        s.update_run(&rb).unwrap();
+        assert!(get("a").group.unwrap().outsiders);
     }
 
     #[test]

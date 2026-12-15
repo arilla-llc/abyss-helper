@@ -347,8 +347,31 @@ pub struct RunGroup {
     pub duration_s: i64,
     /// `split` — лут общий, делится поровну; `own` — у каждого свой; `None` — не выбрано (как `own`).
     pub split: Option<String>,
-    /// Итог группы (сумма лута персонажей группы − филаменты).
+    /// Итог группы (сумма лута персонажей группы − филаменты) — по окнам, у которых лут известен.
     pub isk_net: Option<f64>,
+    /// Сколько окон группы учтено в `isk_net` (лут известен, не «ждём синхронизацию»).
+    #[serde(default)]
+    pub loot_known: u32,
+    /// Окна группы без данных о луте и почему — итог группы без них неполный.
+    #[serde(default)]
+    pub missing: Vec<GroupLootGap>,
+    /// `split`: доля каждого окна = итог группы / окон (× доля пользователя, если делили и с другими игроками).
+    /// Есть у каждого участника, даже если у него самого данных о луте нет.
+    #[serde(default)]
+    pub per_pilot: Option<f64>,
+    /// Во флоте были чужие игроки (не свои окна группы) — тогда спрашиваем «сколько человек делили лут».
+    #[serde(default)]
+    pub outsiders: bool,
+}
+
+/// Окно группы без данных о луте.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct GroupLootGap {
+    pub run_id: String,
+    pub char_name: String,
+    /// `pending` — ждём синхронизацию ESI; `no_esi` — нет копии трюма, ESI персонажа не подключён;
+    /// `before_esi` — забег до подключения ESI, копии трюма нет; `no_copy` — нет копии трюма.
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

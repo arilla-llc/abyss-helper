@@ -317,7 +317,7 @@ test.describe('обмен результатами', () => {
     await openMain(page, 'runs');
     await expect(page.locator('.run-row').first()).toBeVisible();
     await expect(page.getByTestId('share-st')).toHaveCount(0); // значков нет, пока сервер не подключён
-    await page.locator('.run-row').nth(2).click();
+    await page.locator('.run-row:not(.grp)').nth(2).click(); // одиночный забег (группа уходит целиком — см. runs-group.spec)
     const box = page.getByTestId('share-box');
     await box.getByTestId('share-run').click();
     const d = page.getByTestId('share-dialog');

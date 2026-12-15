@@ -40,9 +40,14 @@ export function summarize(p: Packet) {
   };
 }
 
-export function ShareRunDialog({ run, status, onClose, onSent }: {
-  run: RunSummary; status: ShareStatus | undefined; onClose: () => void; onSent: () => void;
+/** `group` — групповой забег своих окон: отправляются все окна сразу (у каждого свой пакет того же формата, с общим
+ *  идентификатором группы), предпросмотр — по выбранному окну. */
+export function ShareRunDialog({ run: first, group, status, statuses, onClose, onSent }: {
+  run: RunSummary; group?: RunSummary[]; status: ShareStatus | undefined; statuses?: Record<string, ShareStatus>; onClose: () => void; onSent: () => void;
 }) {
+  const list = group && group.length > 1 ? group : [first];
+  const [curId, setCurId] = useState(first.id);
+  const run = list.find((r) => r.id === curId) ?? first;
   const [info, setInfo] = useState<ShareInfo | null>(null);
   const [blocks, setBlocks] = useState<ShareBlocks | null>(null);
   const [packet, setPacket] = useState<Packet | null>(null);
@@ -70,11 +75,12 @@ export function ShareRunDialog({ run, status, onClose, onSent }: {
   const send = async () => {
     if (!blocks) return;
     setErr(null); setBusy(true);
-    try { await shareSend([run.id], blocks); onSent(); onClose(); } catch (e) { setErr(e); } finally { setBusy(false); }
+    try { await shareSend(list.map((r) => r.id), blocks); onSent(); onClose(); } catch (e) { setErr(e); } finally { setBusy(false); }
   };
   const connected = !!info?.connected && !info.reconnect;
   const s = packet ? summarize(packet) : null;
-  const sent = !!status?.sent || status?.status === 'queued';
+  const st = (r: RunSummary) => (statuses ? statuses[r.id] : r.id === first.id ? status : undefined);
+  const sent = list.some((r) => !!st(r)?.sent || st(r)?.status === 'queued');
   const line = (k: keyof ShareBlocks) => {
     if (!blocks || !s) return '…';
     if (!blocks[k]) return t('share.run.p_off');
@@ -95,6 +101,16 @@ export function ShareRunDialog({ run, status, onClose, onSent }: {
             extra={(k) => <span data-testid={`share-preview-${k}`} data-state={!blocks[k] ? 'off' : s?.[k] ? 'on' : 'none'}>{line(k)}</span>} />
         )}
 
+        {list.length > 1 && (
+          <div className="share-grp" data-testid="share-dialog-group">
+            <span className="muted">{t('share.run.grp_note', { n: list.length })}</span>
+            <div className="seg-mini share-grp-pick">
+              {list.map((r) => (
+                <button key={r.id} className={r.id === run.id ? 'on' : ''} onClick={() => setCurId(r.id)} data-testid="share-dialog-member">{r.char_name}</button>
+              ))}
+            </div>
+          </div>
+        )}
         <span className="share-h">{t('share.run.preview')}</span>
         <div className="share-preview" data-testid="share-preview">
           {s && (

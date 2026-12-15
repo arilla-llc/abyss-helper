@@ -9,6 +9,7 @@
 // ?first=1 — самый первый запуск (блок «первый запуск» на «Сейчас»).
 // ?ask=split|party — вопрос оверлея о делёжке лута. ?toast=run|baseline|no_before|in_run — уведомление о копии трюма. ?esi=none — ни один персонаж не подключён к ESI,
 // ?esi=expired — у всех «вход устарел». Тиры: раньше T3/T4, последние дни — T5 Electrical.
+// «Забеги»: группа из трёх своих окон (Main + Alt + Third, у Third нет данных о луте); ?grplost=1 — Third потерял корабль.
 // ?lang=en|ru|… — язык интерфейса, ?theme=dark|light|system — тема главного окна (поверх сохранённых настроек).
 // «Маршрут в игре» («Системы»): первый раз у персонажа — «вход» с правом ставить маршрут; ?route=fail — персонаж
 // не в игре, ?route=net — нет связи, ?route=noscope — право не выдано. ?esi=two — оба персонажа с действующим входом.
@@ -20,7 +21,7 @@
 import type {
   ShareAnswer, ShareBlocks, ShareInfo, ShareMode, SharePreview, ShareStatus, SharingSettings, ShareAsk, RouteDone, RouteInfo,
   Ask, CharLive, Consumable, CurrentFilament, Readiness, SupplyCheck, UseStat, DayStats, Enemy, MobRow, RoomThreat, ThreatKind, EsiAppInfo, EsiCharacter, Fit, FitModule, FitQty, FitRow, HistoryInfo, FilamentRow, ProfitBreakdown, ProfitDay, ProfitMode, ProfitSource, Stock, FilamentChoice, RunLoot, DayDetail, CargoOutcome, LiveRun, ProfitItem, ProfitReport, RoomSummary, RunSummary, Settings, Snapshot, Stats, TierSource, Verdict,
-  CharCombat, EveWindow, MbState,
+  CharCombat, EveWindow, MbState, GroupLootGap, RunGroup,
   SystemHit, SystemHours, SystemRow, SystemsQuery, SystemsView, SysStats,
 } from './types';
 import { MOCK_MAP } from './mockMap';
@@ -39,6 +40,8 @@ export function mockMode(): MockMode {
 
 const MAIN = { id: 90000001, name: 'Main Pilot' };
 const ALT = { id: 90000002, name: 'Alt Pilot' };
+/** Третье окно группы из трёх кораблей: к ESI не подключён, копий трюма нет — лута у него не видно. */
+const THIRD = { id: 90000003, name: 'Third Pilot' };
 
 const RUN_LIMIT = 1200;
 const TRANSIT_S = 7; // переход через ворота между комнатами
@@ -424,10 +427,43 @@ for (const r of [...HISTORY].reverse()) {
     GROUP_RUNS = [gr.id, alt.id];
     applyGroup(gr.id);
   }
+  // три своих окна в одном абиссе (как в жалобе): лут по копиям у двух, у третьего данных нет; делить на троих.
+  // Идентификаторы — своим ГСЧ, чтобы не сдвигать остальные детерминированные данные демо.
+  const g3 = rv.find((r) => r !== pr && r !== gr && (r.loot?.attribution === 'exact' || r.loot?.attribution === 'split') && r.status === 'completed' && !r.group_id);
+  if (g3) {
+    const r3 = rng(3003);
+    const id3 = () => Array.from({ length: 32 }, () => Math.floor(r3() * 16).toString(16)).join('').replace(/^(.{8})(.{4})(.{4})(.{4})/, '$1-$2-$3-$4-');
+    const fleet = { others: [], sources: ['esi_fleet' as const], fleet_size: 3 };
+    const clone = (c: { id: number; name: string }, dt: number, de: number, loot: RunLoot | null): RunSummary => ({
+      ...g3, id: id3(), char_id: c.id, char_name: c.name, started_at: addS(g3.started_at, dt), ended_at: addS(g3.ended_at!, de),
+      duration_s: g3.duration_s - dt + de, fit_stale: false, party: fleet,
+      rooms: g3.rooms.map((room) => ({ ...room, dmg_out: Math.round(room.dmg_out * (0.8 + r3() * 0.4)), dmg_in: Math.round(room.dmg_in * (0.6 + r3() * 0.8)) })),
+      loot,
+    });
+    const altLoot: RunLoot = { ...g3.loot!, items: g3.loot!.items.map((i) => ({ ...i, qty: Math.round(i.qty * 0.8), isk: (i.isk ?? 0) * 0.8 })), burned: [], isk_burned: 0, attribution: 'clipboard', copy_before: addS(g3.started_at, -70), copy_after: addS(g3.ended_at!, 80) };
+    fin(altLoot);
+    const b = clone(ALT, 9, 13, altLoot);
+    const c = clone(THIRD, 18, 4, null);
+    // ?grplost=1 — третье окно группы потеряло корабль
+    if (new URLSearchParams(location.search).get('grplost')) { c.status = 'lost'; c.rooms = c.rooms.slice(0, 2); }
+    for (const r of [g3, b, c]) { r.group_id = g3.id; r.group_split = 'split'; r.entry_system = 'Jita'; r.party = fleet; }
+    for (const r of [b, c]) { r.dmg_out = r.rooms.reduce((a, x) => a + x.dmg_out, 0); r.dmg_in = r.rooms.reduce((a, x) => a + x.dmg_in, 0); }
+    HISTORY.push(b, c);
+    HISTORY.sort((x, y) => y.started_at.localeCompare(x.started_at));
+    applyGroup(g3.id);
+  }
+}
+
+/** Почему у окна группы нет данных о луте — как `loot_gap_reason` в ядре. */
+function gapReason(m: RunSummary): GroupLootGap['reason'] {
+  if (m.loot?.attribution === 'pending') return 'pending';
+  if (m.char_id !== MAIN.id && m.char_id !== ALT.id) return 'no_esi';
+  return m.started_at < baselineOf(m.char_id) ? 'before_esi' : 'no_copy';
 }
 
 /** Как `attach_share` в ядре: «ваша доля» с учётом ответа «сколько делили» и общего лута группы. */
 function groupMembers(gid: string) { return HISTORY.filter((r) => r.group_id === gid).sort((a, b) => a.started_at.localeCompare(b.started_at)); }
+function known(m: RunSummary) { return !!m.loot && m.loot.attribution !== 'pending'; }
 function applyShare(r: RunSummary) {
   const l = r.loot;
   if (!l) return;
@@ -435,7 +471,7 @@ function applyShare(r: RunSummary) {
   const k = Math.max(1, members.length);
   const n = r.party?.size && r.party.size > k ? r.party.size : null;
   const split = k > 1 && r.group_split === 'split';
-  const gnet = members.reduce((a, m) => a + (m.loot?.isk_net ?? 0), 0);
+  const gnet = members.filter(known).reduce((a, m) => a + m.loot!.isk_net, 0);
   if (!split && !n) { l.isk_mine = null; l.share = null; l.share_label = null; return; }
   const share = n ? k / n : 1;
   l.isk_mine = (split ? gnet / k : l.isk_net) * share;
@@ -446,9 +482,20 @@ function applyGroup(gid: string) {
   const ms = groupMembers(gid);
   const start = ms[0].started_at;
   const end = ms.map((m) => m.ended_at!).sort().pop()!;
-  const g = { id: gid, run_ids: ms.map((m) => m.id), chars: ms.map((m) => m.char_name), started_at: start,
-    duration_s: Math.round((new Date(end).getTime() - new Date(start).getTime()) / 1000), split: ms[0].group_split ?? null,
-    isk_net: ms.reduce((a, m) => a + (m.loot?.isk_net ?? 0), 0) };
+  const k = ms.length;
+  const kn = ms.filter(known);
+  const isk = kn.length ? kn.reduce((a, m) => a + m.loot!.isk_net, 0) : null;
+  const split = ms[0].group_split ?? null;
+  const size = ms[0].party?.size ?? null;
+  const share = size && size > k ? k / size : 1;
+  const chars = ms.map((m) => m.char_name);
+  const others = ms.flatMap((m) => m.party?.others ?? []).filter((o) => !chars.includes(o));
+  const g: RunGroup = { id: gid, run_ids: ms.map((m) => m.id), chars, started_at: start,
+    duration_s: Math.round((new Date(end).getTime() - new Date(start).getTime()) / 1000), split,
+    isk_net: isk, loot_known: kn.length,
+    missing: ms.filter((m) => !known(m)).map((m) => ({ run_id: m.id, char_name: m.char_name, reason: gapReason(m) })),
+    per_pilot: split === 'split' && isk != null ? (isk / k) * share : null,
+    outsiders: others.length > 0 || ms.some((m) => (m.party?.fleet_size ?? 0) > k) || (size ?? 0) > k };
   ms.forEach((m) => { m.group = g; applyShare(m); });
 }
 
@@ -1235,6 +1282,7 @@ export class MockBackend {
     const list = r.group_id ? groupMembers(r.group_id) : [r];
     const capped = size == null ? null : Math.min(3, Math.max(1, size)); // как clamp_party в ядре
     list.forEach((m) => { m.party = { ...(m.party ?? { others: [], sources: [] }), size: capped }; applyShare(m); });
+    if (r.group_id) applyGroup(r.group_id);
   }
 
   runs(limit: number, offset: number, charId?: number, tier?: number): RunSummary[] {

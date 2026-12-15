@@ -218,7 +218,7 @@ code { font-family: var(--mono); font-size: .9em; padding: 1px 5px; border-radiu
 .card.runs { padding: 4px; }
 .run-row {
   width: 100%; display: grid; align-items: center; gap: 12px;
-  grid-template-columns: 14px 44px 104px 112px 92px 52px 1fr 52px 96px 28px;
+  grid-template-columns: 14px 44px 150px 100px 84px 52px 1fr 52px 112px 28px;
   padding: 9px 12px; border: 0; border-radius: 11px; background: transparent; text-align: left; font-size: 13px;
   cursor: pointer; outline: none;
 }
@@ -774,3 +774,39 @@ kbd { font-family: var(--font); font-size: 11.5px; padding: 1px 6px; border-radi
 .run-row .share-row:hover { color: var(--accent); border-color: var(--border-strong); background: var(--surface-2); }
 .run-row .share-row.s-sent { color: var(--ok); }
 .run-row .share-row.s-error { color: var(--tight); }
+
+/* ── групповой забег своих окон: одна строка на группу ── */
+.run-row.grp { box-shadow: inset 3px 0 0 var(--accent); }
+.run-row .grp-char { display: flex; flex-direction: column; min-width: 0; }
+.run-row .grp-line1 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.run-row .grp-n { color: var(--accent); font-weight: 650; }
+.run-row .grp-ship { color: var(--text-2); }
+.run-row .grp-char small { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.run-row .st { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 0; }
+.run-row .st-extra { flex-basis: 100%; font-size: 11px; font-weight: 600; color: var(--text-3); }
+.run-row .st-extra.s-lost { color: var(--danger); }
+.run-row .grp-net { display: flex; flex-direction: column; align-items: flex-end; line-height: 1.2; }
+.run-row .grp-net .per-pilot { font-size: 10.5px; font-weight: 550; color: var(--text-3); }
+.run-row .part-mark, .m-loot .nodata-mark { font-style: normal; font-size: 10px; font-weight: 700; margin-right: 4px; padding: 0 4px; border-radius: 5px; background: rgba(240, 170, 40, .2); color: var(--tight, #c98a00); vertical-align: 1px; }
+.m-loot .nodata-mark { margin: 0 0 0 3px; padding: 0 3px; }
+.share-st.part { background: rgba(240, 170, 40, .2); color: var(--tight, #c98a00); }
+.rd-group .grp-line { flex-basis: 100%; display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; }
+.rd-group .grp-partial { color: var(--text-1, inherit); padding: 5px 8px; border-radius: 7px; background: rgba(240, 170, 40, .14); }
+.rd-group .warn-ic { display: inline-flex; width: 16px; height: 16px; align-items: center; justify-content: center; border-radius: 50%; background: var(--tight, #c98a00); color: #fff; font-size: 11px; font-weight: 800; flex: none; }
+.grp-detail .grp-sub { margin: 12px 0 2px; color: var(--text-3); font-size: 11.5px; font-weight: 600; text-transform: uppercase; letter-spacing: .04em; }
+.gm-head, .gm-row { display: grid; grid-template-columns: 14px minmax(120px, 1.2fr) minmax(110px, 1fr) 56px 84px 76px 120px 60px; gap: 12px; padding: 5px 4px; font-size: 12.5px; align-items: center; }
+.gm-head { color: var(--text-3); font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .04em; }
+.gm-head .r, .gm-row .r { text-align: right; }
+.gm-row { cursor: pointer; border-radius: 7px; }
+.gm-row:hover { background: var(--surface-hover); }
+.gm-row.open { background: var(--surface-2); }
+.gm-row .rchev { color: var(--text-3); transition: transform .15s; }
+.gm-row.open .rchev { transform: rotate(90deg); }
+.gm-row .gm-name, .gm-row .gm-ship { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.gm-row .m-loot { font-weight: 650; white-space: nowrap; }
+.gm-row .m-loot .share-mark { font-style: normal; font-size: 10px; font-weight: 700; margin-right: 4px; padding: 0 4px; border-radius: 5px; background: rgba(147, 148, 247, .18); color: var(--accent); vertical-align: 1px; }
+.gm-row .m-loot .clip-mark { font-style: normal; font-size: 10px; margin-left: 3px; color: var(--ok); }
+.gm-detail { margin: 2px 0 8px 26px; padding: 6px 12px 8px; border-left: 2px solid var(--border); }
+.share-grp { display: flex; flex-direction: column; gap: 6px; margin: 6px 0 4px; font-size: 12.5px; }
+.share-grp-pick { align-self: flex-start; }
+.share-grp-pick button { padding: 0 8px; }
