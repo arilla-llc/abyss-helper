@@ -91,12 +91,12 @@ mod multibox;
 pub mod share;
 mod sounds;
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use abyss_core::{
     CurrentFilament, Engine, EsiCharacter, Fit, ProfitReport, RunSummary, Settings,
@@ -1282,30 +1282,47 @@ fn flush_overlay_pos(app: &AppHandle) {
 
 // ---------------------------------------------------------------- фоновый опрос
 
-/// Новый забег (начался не больше 2 минут назад) — спросить у ESI корабль. В отдельном потоке:
-/// сеть не должна задерживать опрос логов.
-fn fetch_run_ships(app: &AppHandle, snap: &Snapshot, seen: &mut HashSet<String>) {
+/// Сколько раз и как часто спрашивать у ESI корабль идущего забега.
+const SHIP_TRIES: u32 = 8;
+const SHIP_RETRY: Duration = Duration::from_secs(30);
+/// Забег старше этого — не идущий (хвост старого журнала): корабль уже мог смениться.
+const SHIP_RUN_MAX_S: i64 = 25 * 60;
+
+/// Идущему забегу без корабля — спросить у ESI корабль и фит; не ответил — повторить (до [`SHIP_TRIES`] раз,
+/// не чаще [`SHIP_RETRY`]). Журнал фонового окна EVE пишет с задержкой, так что забег второго и третьего окна
+/// может появиться позже начала — корабль в абиссе не меняется, поэтому спрашиваем в любой момент забега.
+/// В отдельном потоке: сеть не должна задерживать опрос логов.
+fn fetch_run_ships(app: &AppHandle, snap: &Snapshot, tries: &mut HashMap<String, (u32, Instant)>) {
     let now = chrono::NaiveDateTime::parse_from_str(&snap.now, "%Y-%m-%dT%H:%M:%S").ok();
+    tries.retain(|id, _| snap.chars.iter().any(|c| c.run.as_ref().is_some_and(|r| &r.id == id)));
     for c in &snap.chars {
         let Some(run) = &c.run else { continue };
-        if !seen.insert(run.id.clone()) {
-            continue;
-        }
         let started =
             chrono::NaiveDateTime::parse_from_str(&run.started_at, "%Y-%m-%dT%H:%M:%S").ok();
-        let fresh = matches!((now, started), (Some(n), Some(s)) if (n - s).num_seconds() < 120);
-        if !fresh {
+        let live = matches!((now, started), (Some(n), Some(s)) if (n - s).num_seconds() < SHIP_RUN_MAX_S);
+        if !live {
             continue;
         }
+        let first = !tries.contains_key(&run.id);
+        if !first && run.ship_type_id.is_some() {
+            continue;
+        }
+        let t = tries.entry(run.id.clone()).or_insert((0, Instant::now()));
+        if !first && (t.0 >= SHIP_TRIES || t.1.elapsed() < SHIP_RETRY) {
+            continue;
+        }
+        *t = (t.0 + 1, Instant::now());
         let (app, char_id, run_id) = (app.clone(), c.char_id, run.id.clone());
         std::thread::spawn(move || {
             let esi = app.state::<Arc<EsiService>>().inner().clone();
-            // флот (признак группы с другими игроками; без права — молча пропускаем)
-            if let Some((role, size)) = esi.fleet_info(char_id) {
-                let state = app.state::<AppState>();
-                let r = lock(&state.engine).set_run_fleet(char_id, &run_id, role, size);
-                if let Err(e) = r {
-                    eprintln!("флот забега: {e}");
+            // флот (признак группы с другими игроками; без права — молча пропускаем) — один раз
+            if first {
+                if let Some((role, size)) = esi.fleet_info(char_id) {
+                    let state = app.state::<AppState>();
+                    let r = lock(&state.engine).set_run_fleet(char_id, &run_id, role, size);
+                    if let Err(e) = r {
+                        eprintln!("флот забега: {e}");
+                    }
                 }
             }
             // корабль и фит (по последнему снимку ассетов — без лишнего запроса ассетов)
@@ -1408,7 +1425,7 @@ fn spawn_poller(app: AppHandle) {
     std::thread::Builder::new()
         .name("abyss-poll".into())
         .spawn(move || {
-            let mut seen_runs: HashSet<String> = HashSet::new();
+            let mut seen_runs: HashMap<String, (u32, Instant)> = HashMap::new();
             loop {
                 // «Поделиться забегом?» — обмен включён, режим «спрашивать», ключ действует
                 let ask_on = {

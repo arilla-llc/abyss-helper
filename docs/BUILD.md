@@ -54,7 +54,7 @@ present on Windows 10/11; the installer adds it if it is missing.
 
 ## Your own build in GitHub Actions (fork)
 
-1. In your fork push a tag like `v0.6.1` (`git tag v0.6.1 && git push origin v0.6.1`) **or** open
+1. In your fork push a tag like `v0.6.2` (`git tag v0.6.2 && git push origin v0.6.2`) **or** open
    **Actions → Build Windows → Run workflow**.
 2. A tag creates a draft release (**Releases**, draft) with the NSIS installer (`*-setup.exe`), the MSI and
    `AbyssHelper-<version>-portable.exe`. On a manual run the same files are in the `abyss-helper-windows` artifact on

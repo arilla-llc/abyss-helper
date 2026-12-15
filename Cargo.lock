@@ -18,7 +18,7 @@ dependencies = [
 
 [[package]]
 name = "abyss-helper"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "abyss-core",
  "base64 0.23.1",

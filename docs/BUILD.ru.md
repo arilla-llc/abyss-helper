@@ -54,7 +54,7 @@ Portable-версия — это тот же `target\release\abyss-helper.exe` �
 
 ## Своя сборка в GitHub Actions (форк)
 
-1. В своём форке запушьте тег вида `v0.6.1` (`git tag v0.6.1 && git push origin v0.6.1`) **или** откройте
+1. В своём форке запушьте тег вида `v0.6.2` (`git tag v0.6.2 && git push origin v0.6.2`) **или** откройте
    вкладку **Actions → Build Windows → Run workflow**.
 2. По тегу создаётся черновик релиза (**Releases**, draft) с установщиками NSIS (`*-setup.exe`), MSI и
    `AbyssHelper-<версия>-portable.exe`. При ручном запуске те же файлы лежат в артефакте `abyss-helper-windows` на
