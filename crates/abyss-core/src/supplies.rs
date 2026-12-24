@@ -28,7 +28,7 @@ use crate::model::{Consumable, Readiness, RunSummary, SupplyCheck, UseStat};
 use crate::profit::TypeRow;
 use crate::store::Store;
 use rusqlite::{params, Connection};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Меньше забегов с парой копий — предупреждения не даём («мало данных N/3»).
 pub const MIN_RUNS: u32 = 3;
@@ -44,7 +44,11 @@ pub(crate) fn init(db: &Connection) -> Result<(), String> {
     db.execute_batch(
         "-- расход зарядов/расходников за забег по паре копий трюма (только статистика, не профит)
          CREATE TABLE IF NOT EXISTS run_consumables (
-           run_id TEXT PRIMARY KEY, char_id INTEGER NOT NULL, json TEXT NOT NULL);",
+           run_id TEXT PRIMARY KEY, char_id INTEGER NOT NULL, json TEXT NOT NULL);
+         -- корабль персонажа между забегами (ESI, в момент копии трюма): фит мог смениться после последнего забега
+         CREATE TABLE IF NOT EXISTS ship_now (
+           char_id INTEGER PRIMARY KEY, at TEXT NOT NULL, ship_type_id INTEGER NOT NULL, ship_name TEXT NOT NULL,
+           ship_item_id INTEGER, fit_hash TEXT);",
     )
     .map_err(|e| e.to_string())
 }
@@ -242,6 +246,13 @@ pub fn worst(v: &[SupplyCheck]) -> Option<SupplyCheck> {
         .cloned()
 }
 
+struct ShipNow {
+    type_id: i32,
+    name: String,
+    item_id: Option<u64>,
+    fit_hash: Option<String>,
+}
+
 impl Store {
     pub fn save_run_consumables(&self, char_id: u64, run_id: &str, v: &[Consumable]) -> Result<(), String> {
         let j = serde_json::to_string(v).map_err(|x| x.to_string())?;
@@ -281,20 +292,54 @@ impl Store {
         Ok(Some(used))
     }
 
+    /// Запомнить, на чём персонаж сидит сейчас (`at` — UTC ISO).
+    pub fn set_ship_now(&self, char_id: u64, at: &str, ship_type_id: i32, ship_name: &str, fit: &crate::model::RunFit) -> Result<(), String> {
+        // фит по устаревшему снимку ассетов — не тот, что на корабле: только корпус
+        let hash = fit.fit_hash.as_ref().filter(|_| !fit.fit_stale);
+        self.db
+            .execute(
+                "INSERT OR REPLACE INTO ship_now(char_id,at,ship_type_id,ship_name,ship_item_id,fit_hash) VALUES(?1,?2,?3,?4,?5,?6)",
+                params![char_id as i64, at, ship_type_id, ship_name, fit.ship_item_id.map(|x| x as i64), hash],
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    /// Корабль, на который персонаж пересел после `since` (конец последнего забега).
+    fn ship_now(&self, char_id: u64, since: Option<&str>) -> Option<ShipNow> {
+        self.db
+            .query_row(
+                "SELECT ship_type_id, ship_name, ship_item_id, fit_hash FROM ship_now WHERE char_id=?1 AND at>=?2",
+                params![char_id as i64, since.unwrap_or("")],
+                |r| Ok(ShipNow { type_id: r.get(0)?, name: r.get(1)?, item_id: r.get::<_, Option<i64>>(2)?.map(|x| x as u64), fit_hash: r.get(3)? }),
+            )
+            .ok()
+    }
+
     /// Чек-лист «Готов к заходу?» персонажа между забегами.
     /// `filament` — «сейчас жгу» (тир, погода); тир для статистики — он, иначе тир последнего забега.
     pub fn readiness(&self, char_id: u64, last: Option<&RunSummary>, filament: Option<(u8, String)>) -> Readiness {
         let end = last.map(run_end);
         let copy = self.cargo_copies(char_id, "").pop();
         let cargo_ok = copy.as_ref().is_some_and(|c| end.as_deref().is_none_or(|e| c.at.as_str() > e));
-        let fit_now = last.and_then(|l| l.fit_hash.as_deref()).and_then(|h| self.fit(h));
+        // после последнего забега пересели на другой корабль/фит — смотрим на него, а не на прошлый забег
+        let now_ship = self.ship_now(char_id, end.as_deref());
+        // фит известен точно, только если снят с корабля уже после забега
+        let fit_sure = now_ship.as_ref().is_some_and(|s| s.fit_hash.is_some());
+        let hash_now = match &now_ship {
+            // тот же корабль, свежего фита ещё нет — фит прошлого забега (не точно)
+            Some(s) if s.fit_hash.is_none() && s.item_id.is_some() && s.item_id == last.and_then(|l| l.ship_item_id) => last.and_then(|l| l.fit_hash.clone()),
+            Some(s) => s.fit_hash.clone(),
+            None => last.and_then(|l| l.fit_hash.clone()),
+        };
+        let fit_now = hash_now.as_deref().and_then(|h| self.fit(h));
         let mut r = Readiness {
             cargo_copy_at: copy.as_ref().map(|c| c.at.clone()),
             cargo_ok,
             // корабль: из ESI (`/ship/`), иначе из фита забега
-            ship_type_id: last.and_then(|l| l.ship_type_id).or(fit_now.as_ref().map(|f| f.ship_type_id)),
-            ship_name: last.and_then(|l| l.ship_name.clone()).or(fit_now.as_ref().map(|f| f.ship_name.clone())),
-            fit_hash: last.and_then(|l| l.fit_hash.clone()),
+            ship_type_id: now_ship.as_ref().map(|s| s.type_id).or(last.and_then(|l| l.ship_type_id)).or(fit_now.as_ref().map(|f| f.ship_type_id)),
+            ship_name: now_ship.as_ref().map(|s| s.name.clone()).or(last.and_then(|l| l.ship_name.clone())).or(fit_now.as_ref().map(|f| f.ship_name.clone())),
+            fit_hash: hash_now,
             tier: filament.as_ref().map(|f| f.0).or(last.and_then(|l| l.tier)),
             ..Default::default()
         };
@@ -315,7 +360,10 @@ impl Store {
             }
         }
         // сколько расходников есть: свежая копия трюма (с расходниками) → ESI-ассеты корабля
-        let ship_item = last.and_then(|l| l.ship_item_id);
+        let ship_item = match &now_ship {
+            Some(s) => s.item_id,
+            None => last.and_then(|l| l.ship_item_id),
+        };
         let have: Option<HashMap<i32, i64>> = if let Some(c) = copy.as_ref().filter(|c| cargo_ok && c.consumables) {
             r.supply_src = Some("copy".into());
             r.supply_at = Some(c.at.clone());
@@ -345,7 +393,8 @@ impl Store {
         r.runs_7d = mine7.len() as u32;
         r.copy_runs_7d = mine7.iter().filter(|x| uses.contains_key(&x.id)).count() as u32;
 
-        // статистика с откатом: фит → корабль → любой корабль этого тира → все забеги с копиями
+        // статистика с откатом: фит → корабль этого тира → корабль любого тира. Расход других кораблей — только когда
+        // корабль неизвестен: патроны от чужого фита не советуем
         let tier = r.tier;
         let ship = r.ship_type_id;
         let fit_of = |x: &RunSummary| x.fit_hash.clone();
@@ -362,10 +411,16 @@ impl Store {
             let tl = tier;
             levels.push(("ship", name, Box::new(move |x: &RunSummary| ship_of(x) == Some(s) && (tl.is_none() || x.tier == tl))));
         }
-        if let Some(t) = tier {
+        if let (Some(s), Some(_)) = (ship, tier) {
+            let name = r.ship_name.clone().unwrap_or_else(|| "корабль".into());
+            levels.push(("ship", name, Box::new(move |x: &RunSummary| ship_of(x) == Some(s))));
+        }
+        if let Some(t) = tier.filter(|_| ship.is_none()) {
             levels.push(("any_ship", format!("любой корабль · T{t}"), Box::new(move |x: &RunSummary| x.tier == Some(t))));
         }
-        levels.push(("any", "все забеги".into(), Box::new(|_: &RunSummary| true)));
+        if ship.is_none() {
+            levels.push(("any", "все забеги".into(), Box::new(|_: &RunSummary| true)));
+        }
         let mut best: Option<(usize, Vec<RunSummary>)> = None;
         for (i, (_, _, f)) in levels.iter().enumerate() {
             let rs: Vec<RunSummary> = with_uses.iter().filter(|x| f(x)).map(|x| (*x).clone()).collect();
@@ -388,9 +443,22 @@ impl Store {
         let stats = use_stats(&rs, &uses, false);
         r.supply_runs = rs.len() as u32;
         // заряженное в оружие — по фиту последнего забега; при группе «любой корабль» тоже он (сейчас летим на нём)
+        // фит точно не известен (или статистика не по нему), а в трюме лежат другие заряды — значит, и оружие другое: зарядов, которых
+        // в трюме нет вовсе, не просим (паста и бустеры от оружия не зависят)
+        let known: HashSet<i32> = stats.iter().map(|s| s.type_id).collect();
+        let other_ammo = !(fit_sure && levels[li].0 == "fit")
+            && have.as_ref().is_some_and(|m| {
+                m.keys().any(|t| !known.contains(t) && self.type_row(*t).is_some_and(|row| consumable_kind(&row) == Some("charge")))
+            });
+        let foreign = |s: &UseStat| {
+            other_ammo
+                && s.kind == "charge"
+                && have.as_ref().is_some_and(|m| m.get(&s.type_id).copied().unwrap_or(0) == 0)
+                && loaded.as_ref().is_none_or(|m| !m.contains_key(&s.type_id))
+        };
         r.supplies = stats
             .iter()
-            .filter(|s| s.max > 0)
+            .filter(|s| s.max > 0 && !foreign(s))
             .map(|s| {
                 let l = loaded.as_ref().map(|m| m.get(&s.type_id).copied().unwrap_or(0));
                 check_supply(s, have.as_ref().map(|m| m.get(&s.type_id).copied().unwrap_or(0)), l)
@@ -636,9 +704,38 @@ mod tests {
         let w = r.warning.expect("предупреждение");
         assert_eq!((w.name.as_str(), w.need, w.have), ("BlastShot Condenser Pack M", 500, Some(320)));
         assert_eq!((r.supply_group.as_deref(), r.supply_runs), (Some("ship"), 3));
-        // другой тир — по нему данных нет: откат на «все забеги» с копиями
+        // другой тир — по нему данных нет: тот же корабль в любом тире (но не другие корабли)
         let r = s.readiness(1, Some(&last), Some((4, "Electrical".into())));
-        assert_eq!((r.supply_group.as_deref(), r.supply_group_label.as_deref(), r.supply_runs), (Some("any"), Some("все забеги"), 3));
+        assert_eq!((r.supply_group.as_deref(), r.supply_group_label.as_deref(), r.supply_runs), (Some("ship"), Some("Gila"), 3));
+        // пересели на другой корабль: патронов прошлого не просим
+        let nergal = crate::model::RunFit { ship_item_id: Some(888), fit_hash: None, fit_stale: true };
+        s.set_ship_now(1, "2026-12-05T12:26:00", 52250, "Nergal", &nergal).unwrap();
+        let r = s.readiness(1, Some(&last), Some((5, "Electrical".into())));
+        assert_eq!((r.ship_name.as_deref(), r.supplies.len(), r.supply_runs), (Some("Nergal"), 0, 0));
+        assert!(r.warning.is_none());
+        // запись о корабле старше последнего забега не действует
+        s.set_ship_now(1, "2026-12-05T11:00:00", 52250, "Nergal", &nergal).unwrap();
+        assert!(s.readiness(1, Some(&last), Some((5, "Electrical".into()))).warning.is_some());
+    }
+
+    /// Тот же корабль, но другое оружие: в трюме чужие для статистики заряды, прежних нет — о прежних молчим.
+    /// Прежние просто кончились (других зарядов нет) — предупреждаем.
+    #[test]
+    fn other_ammo_in_cargo_means_other_fit() {
+        let s = Store::memory().unwrap();
+        for i in 0..3 {
+            let r = run(&format!("r{i}"), 17715, Some(5));
+            s.upsert_run(&RunSummary { started_at: format!("2026-12-05T1{i}:00:00"), ended_at: Some(format!("2026-12-05T1{i}:18:00")), ..r }, false).unwrap();
+            let used = |t: i32, n: &str, k: &str, q| Consumable { type_id: t, name: n.into(), kind: k.into(), qty: q };
+            s.save_run_consumables(1, &format!("r{i}"), &[used(62290, "BlastShot Condenser Pack M", "charge", 400), used(28668, "Nanite Repair Paste", "paste", 50)]).unwrap();
+        }
+        types().values().for_each(|t| s.save_type(t).unwrap());
+        let last = s.all_runs(Some(1)).pop().unwrap();
+        let names = |r: &Readiness| r.supplies.iter().filter(|c| c.status == "short").map(|c| c.name.clone()).collect::<Vec<_>>();
+        s.save_cargo_copy(1, &copy("2026-12-05T12:25:00", "ElectroPunch Ultra M\t2000")).unwrap();
+        assert_eq!(names(&s.readiness(1, Some(&last), None)), vec!["Nanite Repair Paste"], "паста нужна на любом фите");
+        s.save_cargo_copy(1, &copy("2026-12-05T12:26:00", "Triglavian Survey Database\t1")).unwrap();
+        assert_eq!(names(&s.readiness(1, Some(&last), None)).len(), 2, "заряды кончились — предупредить");
     }
 
     fn mk_run(id: &str, start: &str, end: &str) -> RunSummary {

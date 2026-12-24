@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useMemo, useState } from 'react';
-import type { Enemy, EsiSyncInfo, GroupLootGap, RoomSummary, RunGroup, RunStatus, RunSummary, ShareStatus } from '../types';
+import type { Enemy, EsiSyncInfo, RoomSummary, RunGroup, RunStatus, RunSummary, ShareStatus } from '../types';
 import { getRuns, getSnapshot, setGroupSplit, setRunShare, setRunTier, shareInfo, shareStatuses, subscribeShare } from '../api';
 import { ShareRunDialog } from './ShareRun';
 import { isShareQuota } from './ShareSettings';
@@ -9,7 +9,7 @@ import { fmtDate, fmtIsk, fmtIskSigned, fmtNum, fmtShort, fmtTime, fmtWeekday, l
 import { t } from '../i18n';
 import { shareLabel } from '../rust';
 import { MobAbilities } from '../threats';
-import { CopiesNote, LootItems, LootSummary, lootSource, mineNet } from '../loot';
+import { CopiesNote, gapsText, gapWhy, LootItems, LootSummary, lootSource, mineNet } from '../loot';
 import { IconChevron, IconShare } from '../icons';
 import { PageHead, Segmented } from './MainWindow';
 import { FitPanel, shipFitLabel } from './FitView';
@@ -76,9 +76,6 @@ function NetCell({ r }: { r: RunSummary }) {
   );
 }
 
-/** Почему у окна группы нет данных о луте — одной фразой. */
-export const gapWhy = (x: GroupLootGap) => t(`runs.gap.${x.reason}`);
-const gapsText = (g: RunGroup) => (g.missing ?? []).map((x) => t('runs.gap_who', { name: x.char_name, why: gapWhy(x) })).join('; ');
 
 /** Группа своих окон: состав, время, общий итог, «делить поровну / у каждого свой», доля каждого и — если лут
  *  известен не у всех окон — одна честная строка, по скольким окнам он учтён и почему остальных нет. */

@@ -10,7 +10,7 @@ import { supplyGroupLabel } from '../rust';
 import { IconAlert, IconAnchor, IconCheck, IconFolder, IconOverlay, IconWallet } from '../icons';
 import { PageHead } from './MainWindow';
 import { FitPanel, fitShort, shipFitLabel } from './FitView';
-import { dayCaption, Popover, RunLootLine, TodayBreakdown } from '../loot';
+import { dayCaption, dayCaptionTip, Popover, RunLootLine, TodayBreakdown } from '../loot';
 import { EsiConnectCard } from './EsiConnectCard';
 import { threatLines } from '../threats';
 import { fmtAvg, kindLabel, MIN_SUPPLY_RUNS, supplyText, supplyTitle } from '../supplies';
@@ -83,7 +83,7 @@ export default function NowTab({ snap, onSettings }: { snap: Snapshot | null; on
                 <Popover label={fmtIskSigned(td.isk_net)} align="right"><TodayBreakdown t={td} sync={snap.esi_sync} now={snap.now} /></Popover>
               </span>
             ) : <span className="kpi-value num">—</span>}
-            <span className="kpi-sub">{td.isk_net != null ? dayCaption(td) ?? t('now.k_isk_sub') : t('now.k_isk_none')}</span>
+            <span className="kpi-sub" data-testid="now-day-cap" title={td.isk_net != null ? dayCaptionTip(td) : undefined}>{td.isk_net != null ? dayCaption(td) ?? t('now.k_isk_sub') : t('now.k_isk_none')}</span>
           </div>
           <div className={`kpi iskh${td.isk_per_hour != null ? (td.isk_per_hour >= 0 ? ' pos' : ' neg') : ''}`} data-testid="today-iskh">
             <span className="kpi-label">{t('stats.iskh')}</span>

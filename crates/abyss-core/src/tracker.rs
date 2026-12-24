@@ -76,6 +76,9 @@ enum Hit {
     Scram,
 }
 
+/// Сколько секунд комнаты показывать «возможно».
+const MAYBE_ROOM_S: i64 = 150;
+
 #[derive(Clone)]
 struct RoomAcc {
     start: NaiveDateTime,
@@ -249,6 +252,18 @@ pub struct History {
     last_tier: HashMap<u64, (NaiveDateTime, u8, Option<String>)>,
     /// Филаменты, которые персонаж жёг (manual/esi): (конец забега, тир, погода).
     used: HashMap<u64, Vec<(NaiveDateTime, u8, String)>>,
+    /// Комнаты прошлых забегов: кто в них был (для «возможно»).
+    rooms: Vec<crate::rooms_ref::PastRoom>,
+    /// Концы забегов (любых персонажей), по возрастанию — для срока «сейчас жгу» (сессия игры).
+    ends: Vec<NaiveDateTime>,
+}
+
+impl History {
+    /// Последний конец забега не позже `t`.
+    fn last_end_before(&self, t: NaiveDateTime) -> Option<NaiveDateTime> {
+        let i = self.ends.partition_point(|e| *e <= t);
+        i.checked_sub(1).map(|i| self.ends[i])
+    }
 }
 
 fn avg(x: Option<&(f64, u32)>, min: u32) -> Option<f64> {
@@ -314,6 +329,17 @@ impl Tracker {
     }
 
     pub fn add_history(&mut self, r: &RunSummary) {
+        for room in &r.rooms {
+            let names: std::collections::BTreeSet<String> = room.enemy_stats.iter().map(|e| e.name.clone()).chain(room.enemies.iter().cloned()).collect();
+            if !names.is_empty() {
+                self.hist.rooms.push((r.tier, names));
+            }
+        }
+        if let Some(start) = parse_iso(&r.started_at) {
+            let end = r.ended_at.as_deref().and_then(parse_iso).unwrap_or(start + chrono::Duration::seconds(r.duration_s));
+            let i = self.hist.ends.partition_point(|e| *e <= end);
+            self.hist.ends.insert(i, end);
+        }
         if let (Some(t), Some(start)) = (r.tier, parse_iso(&r.started_at)) {
             let end = r.ended_at.as_deref().and_then(parse_iso).unwrap_or(start + chrono::Duration::seconds(r.duration_s));
             let e = self.hist.last_tier.entry(r.char_id).or_insert((end, t, r.filament.clone()));
@@ -387,7 +413,7 @@ impl Tracker {
                     None => {
                         if let Some(old) = ch.run.take() {
                             // вход без выхода (вылет игры, перезаход) — закрываем старый
-                            let m = manual_for(&self.current, &old);
+                            let m = manual_for(&self.current, &old, &self.hist);
                             done.push(finish(ev.char_id, ch.name.clone(), old, None, m));
                         }
                         let entry_system = ch.system.take();
@@ -421,7 +447,7 @@ impl Tracker {
                     }
                     Some(s) => {
                         if let Some(run) = ch.run.take() {
-                            let m = manual_for(&self.current, &run);
+                            let m = manual_for(&self.current, &run, &self.hist);
                             let f = finish(ev.char_id, ch.name.clone(), run, Some(ev.t), m);
                             ch.last_run = Some(f.run.clone());
                             done.push(f);
@@ -602,7 +628,7 @@ impl Tracker {
 
         // тир: по Овермайнду (факт журнала; ручной выбор того же тира даёт погоду) → вручную → как у последнего
         // забега персонажа за 2 часа («вероятно»)
-        let manual = manual_for(&self.current, r);
+        let manual = manual_for(&self.current, r, &self.hist);
         let (tier, tier_source, filament) = if let Some(t) = r.overmind_tier {
             let f = manual.as_ref().filter(|(mt, _)| *mt == t).map(|(_, w)| tiers::filament_label(t, Some(w)));
             (Some(t), Some(tiers::SOURCE_OVERMIND), f)
@@ -642,7 +668,18 @@ impl Tracker {
         };
 
         let enemies = room.enemy_list(true);
-        let room_threats = room.threats(true);
+        let mut room_threats = room.threats(true);
+        // кого ещё не видно, но в таких комнатах бывает — пока идёт начало комнаты (дальше все уже показались)
+        if room_elapsed <= MAYBE_ROOM_S {
+            let seen: Vec<&str> = room.enemies.keys().map(String::as_str).collect();
+            let known: Vec<&str> = room_threats.iter().map(|t| t.kind.as_str()).collect();
+            let maybe = crate::rooms_ref::maybe(&seen, &known, tier, &self.hist.rooms);
+            room_threats.extend(maybe.into_iter().map(|(kind, mobs)| RoomThreat {
+                kind: kind.into(),
+                source: "maybe".into(),
+                mobs: mobs.into_iter().map(|name| ThreatMob { name, count: None, amount: None }).collect(),
+            }));
+        }
 
         LiveRun {
             id: r.id.clone(),
@@ -770,14 +807,25 @@ fn on_combat(run: &mut ActiveRun, t: NaiveDateTime, c: Combat) {
     run.rooms.last_mut().unwrap().apply(&who, hit);
 }
 
-/// Ручной тир забега: закреплённый за ним или «сейчас жгу», выбранный до его начала.
-fn manual_for(current: &Option<(u8, String, Option<NaiveDateTime>)>, run: &ActiveRun) -> Option<(u8, String)> {
+/// Ручной тир забега: закреплённый за ним или «сейчас жгу», выбранный до его начала в ту же сессию игры.
+/// Сессия (0.6.5): от выбора или конца прошлого забега (что позже) до входа — не больше [`CURRENT_TTL_S`]; выбор
+/// вчерашнего вечера сам на сегодняшние забеги не переходит — остаётся только в быстром выборе филамента.
+fn manual_for(current: &Option<(u8, String, Option<NaiveDateTime>)>, run: &ActiveRun, hist: &History) -> Option<(u8, String)> {
     if run.pinned.is_some() {
         return run.pinned.clone();
     }
     let (t, w, since) = current.as_ref()?;
-    if since.is_none_or(|s| run.start >= s) { Some((*t, w.clone())) } else { None }
+    if since.is_some_and(|s| run.start < s) {
+        return None;
+    }
+    let anchor = [*since, hist.last_end_before(run.start)].into_iter().flatten().max();
+    // нет ни времени выбора, ни прошлых забегов (старые настройки) — как раньше
+    let fresh = anchor.is_none_or(|a| (run.start - a).num_seconds() <= CURRENT_TTL_S);
+    fresh.then(|| (*t, w.clone()))
 }
+
+/// Сколько «сейчас жгу» действует без забегов: перерыв дольше — новая сессия, выбор — только подсказка.
+pub const CURRENT_TTL_S: i64 = 2 * 3600;
 
 /// Совместимы ли системы входа: обе известны — должны совпасть; иначе — только по времени.
 pub fn same_entry(a: Option<&str>, b: Option<&str>) -> bool {
@@ -966,7 +1014,8 @@ mod threat_tests {
         let s = tr.snapshot(NaiveDateTime::parse_from_str("2026-12-04T20:00:30", "%Y-%m-%dT%H:%M:%S").unwrap());
         let r = s.chars[0].run.as_ref().unwrap();
         let k: Vec<(&str, &str)> = r.room_threats.iter().map(|t| (t.kind.as_str(), t.source.as_str())).collect();
-        assert_eq!(k, vec![("scram", "log"), ("web", "ref"), ("neut", "log"), ("dps", "log")]);
+        assert_eq!(k.iter().filter(|x| x.1 != "maybe").copied().collect::<Vec<_>>(), vec![("scram", "log"), ("web", "ref"), ("neut", "log"), ("dps", "log")]);
+        assert!(k.iter().filter(|x| x.1 == "maybe").all(|x| !["scram", "web", "neut"].contains(&x.0)), "известное не повторяется: {k:?}");
         assert_eq!(r.room_threats[2].mobs[0].amount, Some(149.0));
         assert_eq!(r.room_threats[3].mobs[0].name, "Ephialtes Lancer");
         let ent = r.enemies.iter().find(|e| e.name == "Ephialtes Entangler").unwrap();
@@ -980,6 +1029,22 @@ mod threat_tests {
         let dis = st.iter().find(|m| m.name == "Ephialtes Dissipator").unwrap();
         assert_eq!((dis.rooms, dis.neut_avg, dis.abilities.clone()), (1, 149.0, vec!["neut".to_string()]));
         assert_eq!(st.iter().find(|m| m.name == "Ephialtes Spearfisher").unwrap().scram_share, 1.0);
+    }
+
+    /// Первый забег без истории: первый же враг комнаты — и видно, кто ещё в таких комнатах опасен.
+    #[test]
+    fn first_shot_shows_possible_threats() {
+        let mut tr = Tracker::default();
+        tr.feed(vec![ev("2026-12-04T20:00:00", EventKind::System(None)), ev("2026-12-04T20:00:20", c("355 из Ephialtes Lancer* - Раздробил"))]);
+        let at = |tr: &Tracker, s: &str| tr.snapshot(NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S").unwrap()).chars[0].run.clone().unwrap();
+        let has = |r: &LiveRun, src: &str| r.room_threats.iter().any(|t| t.source == src && t.kind == "scram");
+        let r = at(&tr, "2026-12-04T20:00:21");
+        assert!(has(&r, "maybe") && r.room_threats.iter().find(|t| t.kind == "scram").unwrap().mobs[0].name == "Ephialtes Spearfisher", "{:?}", r.room_threats);
+        assert!(!at(&tr, "2026-12-04T20:04:00").room_threats.iter().any(|t| t.source == "maybe"), "комната давно идёт");
+        // скрамер показался — «возможно» сменилось фактом
+        tr.feed(vec![ev("2026-12-04T20:00:25", c("Попытка варп-глушения: источник Ephialtes Spearfisher*, цель вы!"))]);
+        let r = at(&tr, "2026-12-04T20:00:26");
+        assert!(has(&r, "log") && !has(&r, "maybe"));
     }
 
     /// «3:53 из ~5:02»: обычная длительность комнаты (`room_avg_s`) не растёт, когда комната затянулась;
@@ -1002,6 +1067,30 @@ mod threat_tests {
         assert_eq!(a1, a2, "«из ~X» не двигается");
         assert_eq!(p1, DEFAULT_ROOM_S);
         assert!(p2 > p1 && e2 as f64 > a2, "комната затянулась: прогноз растёт, превышение = {}", e2 as f64 - a2);
+    }
+
+    /// «Сейчас жгу», выбранный вчера, на сегодняшний забег после перерыва не переходит (0.6.5); в ту же сессию
+    /// (выбор или прошлый забег ≤ 2 ч назад) — тир забега, как раньше.
+    #[test]
+    fn current_filament_expires_between_sessions() {
+        let mut tr = Tracker::default();
+        let cf = CurrentFilament { tier: 2, weather: "Firestorm".into(), since: Some("2026-12-14T20:00:00".into()) };
+        tr.set_current_filament(Some(&cf));
+        let run = |tr: &mut Tracker, a: &str, b: &str| {
+            tr.feed(vec![ev(a, EventKind::System(None))]);
+            let done = tr.feed(vec![ev(b, EventKind::System(Some("Jita".into())))]);
+            let r = done[0].run.clone();
+            tr.add_history(&r);
+            (r.tier, r.tier_source)
+        };
+        assert_eq!(run(&mut tr, "2026-12-14T20:30:00", "2026-12-14T20:45:00"), (Some(2), Some("manual".into())), "та же сессия");
+        assert_eq!(run(&mut tr, "2026-12-14T22:30:00", "2026-12-14T22:45:00"), (Some(2), Some("manual".into())), "1:45 после прошлого забега");
+        let (t, src) = run(&mut tr, "2026-12-15T19:00:00", "2026-12-15T19:15:00");
+        assert_ne!(src.as_deref(), Some("manual"), "вчерашний выбор — не ручной тир сегодняшнего забега");
+        assert_eq!(t, None);
+        // выбрал заново сегодня — снова тир забега
+        tr.set_current_filament(Some(&CurrentFilament { since: Some("2026-12-15T19:20:00".into()), ..cf }));
+        assert_eq!(run(&mut tr, "2026-12-15T19:30:00", "2026-12-15T19:45:00"), (Some(2), Some("manual".into())));
     }
 
     fn evc(t: &str, char_id: u64, kind: EventKind) -> Event {

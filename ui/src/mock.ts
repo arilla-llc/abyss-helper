@@ -30,11 +30,11 @@ import { filamentLabel } from './tiers';
 import { DEFAULT_SOUNDS } from './sound/alerts';
 import { cycleList, DEFAULT_MULTIBOX, normalizeMb } from './multibox/model';
 
-export type MockMode = 'tight' | 'danger' | 'idle' | 'after' | 'nologs' | 'start' | 'group' | 'multi';
+export type MockMode = 'tight' | 'danger' | 'idle' | 'after' | 'nologs' | 'start' | 'group' | 'multi' | 'grpafter';
 
 export function mockMode(): MockMode {
   const q = new URLSearchParams(location.search).get('mock') ?? (location.hash.split('?')[1] ? new URLSearchParams(location.hash.split('?')[1]).get('mock') : null);
-  if (q === 'danger' || q === 'idle' || q === 'after' || q === 'nologs' || q === 'start' || q === 'group' || q === 'multi') return q;
+  if (q === 'danger' || q === 'idle' || q === 'after' || q === 'nologs' || q === 'start' || q === 'group' || q === 'multi' || q === 'grpafter') return q;
   return 'tight';
 }
 
@@ -448,6 +448,12 @@ for (const r of [...HISTORY].reverse()) {
     if (new URLSearchParams(location.search).get('grplost')) { c.status = 'lost'; c.rooms = c.rooms.slice(0, 2); }
     for (const r of [g3, b, c]) { r.group_id = g3.id; r.group_split = 'split'; r.entry_system = 'Jita'; r.party = fleet; }
     for (const r of [b, c]) { r.dmg_out = r.rooms.reduce((a, x) => a + x.dmg_out, 0); r.dmg_in = r.rooms.reduce((a, x) => a + x.dmg_in, 0); }
+    // ?grptier=1 — филамент сжёг Alt (тир по трюму), у двух других окон — ручной T3 (как у владельца до 0.6.5)
+    if (new URLSearchParams(location.search).get('grptier')) {
+      for (const r of [g3, b, c]) r.weather = 'Exotic';
+      setTier(b, 2, 'cargo');
+      for (const r of [g3, c]) setTier(r, 3, 'manual');
+    }
     HISTORY.push(b, c);
     HISTORY.sort((x, y) => y.started_at.localeCompare(x.started_at));
     applyGroup(g3.id);
@@ -493,6 +499,8 @@ function applyGroup(gid: string) {
   const g: RunGroup = { id: gid, run_ids: ms.map((m) => m.id), chars, started_at: start,
     duration_s: Math.round((new Date(end).getTime() - new Date(start).getTime()) / 1000), split,
     isk_net: isk, loot_known: kn.length,
+    isk_loot: kn.reduce((a, m) => a + m.loot!.isk_loot, 0), isk_burned: kn.reduce((a, m) => a + m.loot!.isk_burned, 0),
+    isk_supplies: kn.reduce((a, m) => a + (m.loot!.isk_supplies ?? 0), 0),
     missing: ms.filter((m) => !known(m)).map((m) => ({ run_id: m.id, char_name: m.char_name, reason: gapReason(m) })),
     per_pilot: split === 'split' && isk != null ? (isk / k) * share : null,
     outsiders: others.length > 0 || ms.some((m) => (m.party?.fleet_size ?? 0) > k) || (size ?? 0) > k };
@@ -1051,7 +1059,13 @@ function liveFromState(st: LiveState, cf: CurrentFilament | null): LiveRun {
     exit_in_s: Math.round(remaining), room_starts_s: starts, room_plan_s: plan, rooms_total: 3,
     weather: st.weather[0], weather_level: st.weather[1], dmg_out: st.dmgOut, dmg_in: st.dmgIn,
     enemies: st.enemies,
-    room_threats: mockThreats(st.enemies, true),
+    room_threats: [
+      ...mockThreats(st.enemies, true),
+      ...(new URLSearchParams(location.search).has('maybe') ? [
+        { kind: 'scram', source: 'maybe', mobs: [{ name: 'Ephialtes Spearfisher' }] },
+        { kind: 'web', source: 'maybe', mobs: [{ name: 'Lucid Upholder' }] },
+      ] as RoomThreat[] : []),
+    ],
     ...liveTier(st, cf),
     ship_type_id: GILA_A.ship_type_id, ship_name: GILA_A.ship_name, ship_item_id: GILA_A.ship_item_id, fit_hash: GILA_A.fit_hash, fit_stale: false,
   };
@@ -1069,6 +1083,75 @@ function liveTier(st: LiveState, cf: CurrentFilament | null): Pick<LiveRun, 'tie
   if (manual) return { tier: manual.tier, tier_source: 'manual', filament: filamentLabel(manual.tier, manual.weather), filament_choices };
   if (st.enemies.some((e) => e.name.startsWith('Benthic'))) return { tier: 5, tier_source: 'overmind', filament: null, filament_choices };
   return { tier: 5, tier_source: 'recent', filament: 'Chaotic Electrical', filament_choices };
+}
+
+// ── ?mock=grpafter — три своих окна только что вышли из одного абисса (как в жалобе владельца 0.6.5) ──
+// Лутал в основном один (Third Pilot, 96,9 млн), двое подобрали по ~0,4 млн; делить на 3. Итог дня:
+// лут 112,8 млн = 97,7 млн по копиям трюма этого забега (ESI ещё не подтвердил) + 15,1 млн по данным ESI.
+// &grppart=1 — у Alt Pilot нет копии трюма после выхода (лут учтён по 2 из 3 окон); &grpown=1 — «у каждого свой»;
+// &grplong=1 — длинные имена и миллиарды (проверка ширины).
+function grpAfterSnapshot(now: string): Snapshot {
+  const qs = new URLSearchParams(location.search);
+  const part = !!qs.get('grppart'), own = !!qs.get('grpown'), long = !!qs.get('grplong');
+  const end = addS(now, -240);
+  const start = addS(end, -847);
+  const k = long ? 12.5 : 1; // ?grplong — суммы ×12,5 (до млрд)
+  const mk = (c: { id: number; name: string }, dt: number, loot: number, burned: number, sup: number, copy: boolean): RunSummary => {
+    const items = loot ? [{ type_id: 48121, name: 'Triglavian Survey Database', qty: Math.round(loot / 100_000), isk: loot }] : [];
+    const l: RunLoot | null = copy ? {
+      isk_loot: loot, isk_burned: burned, isk_supplies: sup, isk_net: loot - burned - sup, items,
+      burned: burned ? [{ name: 'Agitated Exotic', qty: 1, isk: burned }] : [], supplies: [], attribution: 'clipboard', mutated: 0, runs_in_window: 1,
+      copy_before: addS(start, -120 + dt), copy_after: addS(end, 30 + dt), fresh: true, unconfirmed: items, unconfirmed_burned: [],
+    } : null;
+    return {
+      id: `grp-after-${c.id}`, char_id: c.id, char_name: long ? `${c.name} of the Very Long Name Corp` : c.name,
+      started_at: addS(start, dt), ended_at: addS(end, dt / 2), duration_s: 847 - dt / 2, status: 'completed',
+      weather: 'Exotic', weather_level: 1, rooms: [], dmg_out: 0, dmg_in: 0, loot_isk: null, ship_type_id: null, ship_name: null,
+      tier: 2, tier_source: 'cargo', filament: 'Agitated Exotic', filament_candidates: [], loot: l, group_id: 'grp-after', group_split: own ? 'own' : 'split',
+    };
+  };
+  const runs = [
+    mk(MAIN, 0, 403_000 * k, 0, 302_000, true),
+    mk(ALT, 6, 398_000 * k, 0, 309_000, !part),
+    mk(THIRD, 11, 96_900_000 * k, 950, 330_000, true),
+  ];
+  const kn = runs.filter((r) => r.loot);
+  const sum = (f: (l: RunLoot) => number) => kn.reduce((a, r) => a + f(r.loot!), 0);
+  const net = sum((l) => l.isk_net);
+  const g: RunGroup = {
+    id: 'grp-after', run_ids: runs.map((r) => r.id), chars: runs.map((r) => r.char_name), started_at: start, duration_s: 847, split: own ? 'own' : 'split',
+    isk_net: net, loot_known: kn.length, isk_loot: sum((l) => l.isk_loot), isk_burned: sum((l) => l.isk_burned), isk_supplies: sum((l) => l.isk_supplies ?? 0),
+    missing: runs.filter((r) => !r.loot).map((r) => ({ run_id: r.id, char_name: r.char_name, reason: 'no_copy' as const })),
+    per_pilot: own ? null : net / runs.length, outsiders: false,
+  };
+  runs.forEach((r) => {
+    r.group = g;
+    if (r.loot && !own) { r.loot.isk_mine = net / runs.length; r.loot.share_label = `1/${runs.length} общего лута группы`; }
+  });
+  // день: лут по копиям (этот забег) + по данным ESI (вне копий трюма)
+  const esiLoot = 15_130_000, esiBurn = 30_050;
+  const clipLoot = sum((l) => l.isk_loot), clipBurn = sum((l) => l.isk_burned), sup = sum((l) => l.isk_supplies ?? 0);
+  const loot = clipLoot + esiLoot, burned = clipBurn + esiBurn, dayNet = loot - burned - sup;
+  const items: ProfitItem[] = [
+    { type_id: 48121, name: 'Triglavian Survey Database', kind: 'loot', qty: Math.round(clipLoot / 100_000), isk: clipLoot, source: 'clipboard', parts: [{ source: 'clipboard', qty: Math.round(clipLoot / 100_000), isk: clipLoot }] },
+    { type_id: 47_740, name: 'Gravid Gyrostabilizer Mutaplasmid', kind: 'loot', qty: 3, isk: esiLoot, source: 'exact', parts: [{ source: 'exact', qty: 3, isk: esiLoot }] },
+    { type_id: 47_762, name: 'Agitated Exotic Filament', kind: 'burn', qty: 1, isk: burned, source: 'mixed', parts: [{ source: 'clipboard', qty: 1, isk: clipBurn }, { source: 'exact', qty: 0, isk: esiBurn }] },
+  ];
+  const detail: DayDetail = {
+    loot, burned, estimate: 0, estimate_sold: 0, estimate_stock: 0, estimate_burned: 0, items,
+    attributed: net, attributed_runs: kn.length, unattributed: dayNet - net, pending_runs: 0,
+    baseline_at: null, snapshot_at: addS(now, -30 * 60), clipboard: clipLoot - clipBurn, clipboard_runs: kn.length, clipboard_loot: clipLoot,
+    share_adjust: 0, supplies: sup, exact_net: dayNet,
+  };
+  const today: DayStats = {
+    date: now.slice(0, 10), runs: 1, completed: 1, avg_s: 847, best_s: 847, total_s: 847,
+    isk_in: loot, isk_out: burned + sup, isk_net: dayNet, isk_per_hour: (dayNet * 3600) / 847, detail,
+  };
+  const chars: CharLive[] = runs.map((r, i) => ({
+    char_id: r.char_id, name: r.char_name, system: 'Jita', run: null, last_run: r, ready: null,
+    cargo: r.loot ? { last_copy_at: i === 0 ? r.loot.copy_after! : null, need: null } : { last_copy_at: null, need: 'after' },
+  }));
+  return { now, chars, today, logs_dir: 'D:\\Games\\EVE\\logs', logs_ok: true, esi_sync: null, asks: [], share_ask: null };
 }
 
 // ── состояние мока ───────────────────────────────────────────────────────
@@ -1167,7 +1250,9 @@ export class MockBackend {
   /** Между забегами (?mock=idle|after) «сейчас» — через 4 мин после выхода основного персонажа. */
   now() {
     const lr = HISTORY.find((r) => r.char_id === MAIN.id);
-    if ((this.mode === 'idle' || this.mode === 'after') && lr?.ended_at) return addS(lr.ended_at, 240 + this.tick);
+    // ?gap=1 — новая сессия: с последнего забега прошло 6 ч («сейчас жгу» со вчера — не подтверждён)
+    const gap = new URLSearchParams(location.search).get('gap') ? 6 * 3600 : 0;
+    if ((this.mode === 'idle' || this.mode === 'after') && lr?.ended_at) return addS(lr.ended_at, 240 + gap + this.tick);
     return addS(BASE_NOW, this.tick);
   }
 
@@ -1212,6 +1297,7 @@ export class MockBackend {
   }
 
   snapshot(): Snapshot {
+    if (this.mode === 'grpafter') return grpAfterSnapshot(this.now());
     const now = this.now();
     const lastOf = (id: number) => HISTORY.find((r) => r.char_id === id) ?? null;
     const chars: CharLive[] = [];
@@ -1297,8 +1383,10 @@ export class MockBackend {
   setRunTier(runId: string, tier: number | null, weather: string | null) {
     const r = HISTORY.find((x) => x.id === runId);
     if (!r) return;
-    // как в ядре: тир по сожжённому филаменту (трюм / ESI) вручную не правится
-    if (r.tier_source === 'cargo' || r.tier_source === 'esi') return;
+    // как в ядре: тир по сожжённому филаменту (трюм / ESI) вручную не правится — у группы своих окон тоже,
+    // если он есть у любого её окна (0.6.5)
+    const byFil = (x: RunSummary) => x.tier_source === 'cargo' || x.tier_source === 'esi';
+    if (byFil(r) || (r.group_id && groupMembers(r.group_id).some(byFil))) return;
     r.filament_candidates = [];
     if (tier == null) { setTier(r, r.rooms.some((x) => x.spawn.includes('Tessella')) ? 5 : null, 'overmind'); return; }
     if (weather) r.weather = weather;

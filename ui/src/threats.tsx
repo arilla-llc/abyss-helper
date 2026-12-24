@@ -49,10 +49,23 @@ function MobName({ m, kind, fromRef }: { m: ThreatMob; kind: ThreatKind[]; fromR
   );
 }
 
+/** «Возможны: скрам (…), сетка (…)» — врага ещё не видно, но в похожих комнатах он бывает. */
+function MaybeLine({ threats }: { threats: RoomThreat[] }) {
+  if (!threats.length) return null;
+  const one = (x: RoomThreat, n: number) => `${threatLabel(x.kind)} (${x.mobs.slice(0, n).map((m) => m.name).join(', ')})`;
+  return (
+    <div className="th-line maybe" data-testid="th-maybe" title={`${t('th.maybe_title')}\n${threats.map((x) => one(x, 9)).join('\n')}`}>
+      <span className="th-ic">?</span>
+      <span className="th-maybe"><span className="th-t">{t('th.maybe')}:</span> {threats.slice(0, 3).map((x) => one(x, 1)).join(', ')}</span>
+    </div>
+  );
+}
+
 /** Компактный блок угроз: до `max` строк; без опасного (только урон) — не показывается. */
 export function ThreatBlock({ threats, max = 4 }: { threats: RoomThreat[] | undefined; max?: number }) {
-  const lines = threatLines(threats);
-  if (!lines.some((l) => !l.kinds.includes('dps'))) return null;
+  const maybe = (threats ?? []).filter((x) => x.source === 'maybe');
+  const lines = threatLines((threats ?? []).filter((x) => x.source !== 'maybe'));
+  if (!maybe.length && !lines.some((l) => !l.kinds.includes('dps'))) return null;
   return (
     <div className="th-block">
       {lines.slice(0, max).map((l) => {
@@ -72,6 +85,7 @@ export function ThreatBlock({ threats, max = 4 }: { threats: RoomThreat[] | unde
           </div>
         );
       })}
+      <MaybeLine threats={maybe} />
     </div>
   );
 }

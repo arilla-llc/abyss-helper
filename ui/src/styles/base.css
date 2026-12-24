@@ -190,6 +190,8 @@ html[data-route="main"] body { background: var(--bg); }
 .tb-sec { display: flex; flex-direction: column; gap: 2px; padding-top: 6px; border-top: 1px solid var(--border); }
 .tb-line { display: flex; justify-content: space-between; gap: 10px; font-weight: 550; }
 .tb-line b { font-weight: 650; white-space: nowrap; }
+.tb-line.tb-sub { padding-left: 10px; font-weight: 400; color: var(--text-2); font-size: 12px; }
+.tb-line.tb-sub .num { white-space: nowrap; }
 .tb-item { display: grid; grid-template-columns: 1fr 56px 74px; gap: 8px; padding-left: 10px; color: var(--text-2); font-size: 12px; }
 .tb-item .num { text-align: right; }
 .tb-item .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

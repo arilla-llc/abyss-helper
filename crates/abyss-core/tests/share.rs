@@ -138,7 +138,7 @@ fn packet_of_real_run_has_no_places_or_names() {
     let keys: Vec<&str> = o.keys().map(|k| k.as_str()).collect();
     for k in &keys {
         assert!(
-            ["run_uuid", "started_hour", "duration_s", "status", "tier", "weather", "weather_level", "ship_type_id", "ship_name", "rooms", "fit", "loot", "group_size", "share", "tier_source", "filament_type_id"].contains(k),
+            ["run_uuid", "started_hour", "duration_s", "status", "tier", "weather", "weather_level", "ship_type_id", "ship_name", "rooms", "fit", "loot", "group_size", "share", "tier_source", "filament_type_id", "pilot"].contains(k),
             "лишнее поле {k}"
         );
     }
@@ -441,4 +441,16 @@ fn rooms_carry_threats_from_log_and_npc_reference() {
         assert!(x.get("threats").is_none() && x.get("enemies").is_none() && x.get("dmg_out").is_none(), "{x}");
         assert!(x["idx"].is_u64() && x["spawn"].is_string() && x["duration_s"].is_i64());
     }
+}
+
+/// Метка пилота: случайная, одна на персонажа, не id и не имя; после «удалить мои данные» — новая.
+#[test]
+fn pilot_mark_is_random_and_stable() {
+    let (s, _) = store_with_run();
+    let mark = || s.share_packet(ID, &all()).unwrap()["pilot"].as_str().unwrap().to_string();
+    let a = mark();
+    assert!(a.len() == 32 && a.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert_eq!(a, mark());
+    s.share_clear().unwrap();
+    assert_ne!(a, mark());
 }

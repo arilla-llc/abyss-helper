@@ -205,7 +205,8 @@ pub struct ThreatMob {
 pub struct RoomThreat {
     /// `neut` | `scram` | `web` | `paint` | `ecm` | `damp` | `td` | `rep` | `dps` (см. `npc_ref.rs`).
     pub kind: String,
-    /// `log` — видно в журнале (факт); `ref` — по справочнику (журнал этого не пишет / ещё не было).
+    /// `log` — видно в журнале (факт); `ref` — по справочнику (журнал этого не пишет / ещё не было); `maybe` — врага ещё
+    /// не видели, но в похожих комнатах он бывает (`rooms_ref.rs`, только в идущем забеге).
     pub source: String,
     pub mobs: Vec<ThreatMob>,
 }
@@ -352,6 +353,14 @@ pub struct RunGroup {
     /// Сколько окон группы учтено в `isk_net` (лут известен, не «ждём синхронизацию»).
     #[serde(default)]
     pub loot_known: u32,
+    /// Из чего сложился `isk_net` (те же учтённые окна): лут, филаменты, расходники группы — для сводной
+    /// строки оверлея «Лут группы +X · итог +Y». Только для показа, в пакет обмена не входит.
+    #[serde(default)]
+    pub isk_loot: f64,
+    #[serde(default)]
+    pub isk_burned: f64,
+    #[serde(default)]
+    pub isk_supplies: f64,
     /// Окна группы без данных о луте и почему — итог группы без них неполный.
     #[serde(default)]
     pub missing: Vec<GroupLootGap>,
@@ -673,6 +682,10 @@ pub struct DayDetail {
     pub clipboard: f64,
     #[serde(default)]
     pub clipboard_runs: u32,
+    /// Из `loot` — лут по копиям трюма, ещё не подтверждённый ESI (до вычета филаментов; `clipboard` — уже за их
+    /// вычетом). Остальное (`loot - clipboard_loot`) — по снимкам ассетов ESI: части не пересекаются.
+    #[serde(default)]
+    pub clipboard_loot: f64,
     /// Поправка на доли: группа с другими игроками / общий лут своих окон (входит в итог дня).
     #[serde(default)]
     pub share_adjust: f64,

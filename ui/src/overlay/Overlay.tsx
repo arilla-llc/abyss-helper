@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type MouseEvent } from 'react';
-import type { Ask, ShareAnswer, ShareAsk, CargoOutcome, CharLive, CurrentFilament, Enemy, LiveRun, RoomThreat, Snapshot, SoundSettings } from '../types';
+import type { Ask, ShareAnswer, ShareAsk, CargoOutcome, CharLive, CurrentFilament, Enemy, LiveRun, RoomThreat, RunGroup, RunLoot, Snapshot, SoundSettings } from '../types';
 import { esiCharacters, esiNeedsLogin, getSettings, isTauri, nextRoom, openMain, patchSettings, setCharHidden, setClickThrough, setCurrentFilament, setGroupSplit, setOverlayVisible, setRunShare, shareAnswer, subscribeCargo, subscribeEsi } from '../api';
 import { FilamentGrid, TierChip, useSnapshot, WeatherChip, weatherName, weatherShort } from '../common';
 import { fmtAgo, fmtDur, fmtIsk, fmtIskSigned, fmtShort, fmtTime, parseLocal } from '../format';
@@ -8,7 +8,7 @@ import { applyPrefs } from '../prefs';
 import { useSoundPlayer } from '../sound/bridge';
 import { normalizeSounds } from '../sound/alerts';
 import { supplyText, supplyTitle } from '../supplies';
-import { dayCaption, TodayBreakdown } from '../loot';
+import { dayCaption, dayCaptionTip, gapsText, gapWhy, lootSource, TodayBreakdown } from '../loot';
 import { RoomMobs, ThreatBlock } from '../threats';
 import { IconAlert, IconAnchor, IconExpand, IconLayers, IconPointer, IconPointerOff, IconSkip, IconVolume, IconVolumeOff, IconX } from '../icons';
 import '../styles/overlay.css';
@@ -111,6 +111,8 @@ export default function Overlay() {
     patchSettings({ sounds: next }).catch(() => setSounds(sounds));
   };
 
+  const cfStale = !!cf && !!snap && currentStale(cf, snap);
+
   const toggleThrough = () => {
     const v = !through;
     setThrough(v);
@@ -129,9 +131,9 @@ export default function Overlay() {
         <header className="ov-head" data-tauri-drag-region>
           <span className="ov-brand" data-tauri-drag-region><i className="logo" />Abyss Helper</span>
           <div className="ov-actions">
-            <button className={`ov-btn fil${menu ? ' on' : ''}${cf ? ' set' : ''}`} onClick={() => setMenu(!menu)}
-              title={cf ? t('ov.fil_now', { tier: cf.tier, w: weatherName(cf.weather) }) : t('ov.fil_pick')}>
-              {cf ? <span className="num">T{cf.tier}<small>{weatherShort(cf.weather)}</small></span> : <IconLayers size={14} />}
+            <button className={`ov-btn fil${menu ? ' on' : ''}${cf ? ' set' : ''}${cfStale ? ' stale' : ''}`} onClick={() => setMenu(!menu)} data-testid="ov-fil"
+              title={cf ? t(cfStale ? 'ov.fil_stale' : 'ov.fil_now', { tier: cf.tier, w: weatherName(cf.weather) }) : t('ov.fil_pick')}>
+              {cf ? <span className="num">T{cf.tier}<small>{weatherShort(cf.weather)}</small>{cfStale && <i className="q">?</i>}</span> : <IconLayers size={14} />}
             </button>
             <button className={`ov-btn snd${soundOn ? '' : ' off'}`} onClick={toggleSound} disabled={!sounds} data-testid="ov-sound"
               title={soundOn ? t('ov.sound_on') : t('ov.sound_off')} aria-pressed={!soundOn}>
@@ -164,6 +166,21 @@ export default function Overlay() {
       </div>
     </div>
   );
+}
+
+/** Как `CURRENT_TTL_S` в ядре: «сейчас жгу» действует, пока от выбора или конца прошлого забега до входа ≤ 2 ч. */
+const CURRENT_TTL_MS = 2 * 3600_000;
+
+/** «Сейчас жгу» выбран в прошлую сессию (вчера): на новые забеги не переносится — только подсказка. */
+function currentStale(cf: CurrentFilament, snap: Snapshot): boolean {
+  const ms = (x: string | null | undefined) => (x ? parseLocal(x).getTime() : NaN);
+  const ends = snap.chars.map((c) => ms(c.last_run?.ended_at ?? null)).filter((x) => !isNaN(x));
+  const anchor = Math.max(ms(cf.since ?? null), ...ends);
+  if (!isFinite(anchor)) return false;
+  // идёт забег — по его входу, иначе — «сейчас»
+  const starts = snap.chars.filter((c) => c.run).map((c) => ms(c.run!.started_at));
+  const ref = starts.length ? Math.min(...starts) : ms(snap.now);
+  return ref - anchor > CURRENT_TTL_MS;
 }
 
 type PickFn = (f: { tier: number; weather: string } | null, charId?: number) => void;
@@ -212,7 +229,7 @@ function TodayFoot({ snap }: { snap: Snapshot }) {
         {td.isk_per_hour != null && (
           <> · <b className={`num nowrap ov-iskh ${td.isk_per_hour >= 0 ? 'isk-pos' : 'isk-neg'}`} title={t('ov.iskh_title')} data-testid="ov-iskh">{t('ov.per_hour', { v: fmtIsk(td.isk_per_hour) })}</b></>
         )}
-        {td.isk_net != null && dayCaption(td) && <div className="ov-cap">{dayCaption(td)}</div>}
+        {td.isk_net != null && dayCaption(td) && <div className="ov-cap" data-testid="ov-cap" title={dayCaptionTip(td)}>{dayCaption(td)}</div>}
       </footer>
       {open && <div className="ov-tb"><TodayBreakdown t={td} sync={snap.esi_sync} now={snap.now} /></div>}
     </>
@@ -251,7 +268,12 @@ function OverlayBody({ snap, onTier, onPick, cargoOn, hidden = [], onHide }: { s
         : <LiveBlock key={b[0].char_id} c={b[0]} run={b[0].run!} onTier={onTier} onPick={onPick} />)}
       {idle.length > 0 && (
         <div className="ov-idle">
-          {idle.map((c) => <IdleRow key={c.char_id} c={c} now={snap.now} hint={cargoOn} onHide={onHide && (idle.length > 1 ? () => onHide(c.char_id) : undefined)} />)}
+          {idleBlocks(idle, snap.now).map((b) => {
+            const row = (c: CharLive, g?: RunGroup) => <IdleRow key={c.char_id} c={c} g={g} now={snap.now} hint={cargoOn} onHide={onHide && (idle.length > 1 ? () => onHide(c.char_id) : undefined)} />;
+            return b.g
+              ? <div key={'g' + b.g.id} className="ov-gafter" data-testid="ov-gafter"><GroupSum g={b.g} />{b.cs.map((c) => row(c, b.g))}</div>
+              : row(b.cs[0]);
+          })}
         </div>
       )}
       {snap.chars.length === 0 && <div className="ov-empty">{t('ov.no_chars')}</div>}
@@ -293,7 +315,8 @@ function mergeRuns(b: CharLive[]): LiveRun {
     verdict: runs.some((r) => r.verdict === 'danger') ? 'danger' : runs.some((r) => r.verdict === 'tight') ? 'tight' : lead.verdict,
     dmg_in: runs.reduce((a, r) => a + r.dmg_in, 0), dmg_out: runs.reduce((a, r) => a + r.dmg_out, 0),
     enemies: [...enemies.values()].sort((x, y) => y.hits_in + y.hits_out - x.hits_in - x.hits_out),
-    room_threats: threats.filter((t) => t.mobs.length),
+    // «возможно» — только то, чего не увидело ни одно окно
+    room_threats: threats.filter((t) => t.mobs.length && !(t.source === 'maybe' && threats.some((x) => x.kind === t.kind && x.source !== 'maybe'))),
   };
 }
 
@@ -498,10 +521,64 @@ function LiveBlock({ c, run, members, onTier, onPick }: { c: CharLive; run: Live
 /** Сколько минут после выхода показывать итог забега вместо «последний забег». */
 const AFTER_RUN_MIN = 15;
 
-function IdleRow({ c, now, hint, onHide }: { c: CharLive; now: string; hint: boolean; onHide?: () => void }) {
+const isRecent = (c: CharLive, now: string) => {
   const lr = c.last_run;
-  const recent = !!lr && (parseLocal(now).getTime() - parseLocal(lr.ended_at ?? lr.started_at).getTime()) / 60000 <= AFTER_RUN_MIN;
+  return !!lr && (parseLocal(now).getTime() - parseLocal(lr.ended_at ?? lr.started_at).getTime()) / 60000 <= AFTER_RUN_MIN;
+};
+
+/** Окна вне абисса: только что вышедшие из одного группового забега — подряд, одним блоком со сводной строкой. */
+function idleBlocks(idle: CharLive[], now: string): { g?: RunGroup; cs: CharLive[] }[] {
+  const out: { g?: RunGroup; cs: CharLive[] }[] = [];
+  idle.forEach((c) => {
+    const g = c.last_run?.group;
+    if (!g || g.run_ids.length < 2 || !isRecent(c, now)) { out.push({ cs: [c] }); return; }
+    const b = out.find((x) => x.g?.id === g.id);
+    if (b) b.cs.push(c); else out.push({ g, cs: [c] });
+  });
+  return out;
+}
+
+/** Сводная строка группы после забега: общий лут и итог (филаменты и расходники всех окон), доля на пилота
+ *  при «делить на N», пометка, если лут учтён не по всем окнам. Подробности — в подсказке. */
+function GroupSum({ g }: { g: RunGroup }) {
+  const n = g.run_ids.length;
+  const miss = g.missing ?? [];
+  const k = g.loot_known ?? n - miss.length;
+  const split = g.split === 'split' && g.per_pilot != null;
+  const part = miss.length > 0 && g.isk_net != null;
+  const tip = [
+    g.isk_net != null && t('ov.gsum_tip', { loot: fmtIsk(g.isk_loot ?? 0), burned: fmtIsk(g.isk_burned ?? 0), sup: fmtIsk(g.isk_supplies ?? 0), net: fmtIskSigned(g.isk_net) }),
+    split && t('ov.gsum_tip_split', { n, v: fmtIskSigned(g.per_pilot) }),
+    miss.length > 0 && (g.isk_net == null ? t('runs.grp_no_loot', { who: gapsText(g) }) : t('runs.grp_partial', { k, n, who: gapsText(g) })),
+    t('ov.gsum_tip_rows'),
+  ].filter(Boolean).join('\n');
+  return (
+    <div className="ov-gsum" data-testid="ov-gsum" title={tip}>
+      <div className="ov-gsum-l">
+        <span className="ov-grp num">{n}×</span>
+        {g.isk_net == null ? <span className="muted">{t('ov.gsum_none')}</span> : <>
+          <span className="nowrap">{t('ov.gsum_loot')} <b className="num isk-pos" data-testid="ov-gsum-loot">+{fmtIsk(g.isk_loot ?? 0)}</b></span>
+          <span className="sep"> · </span>
+          <span className="nowrap">{t('loot.net')} <b className={`num ${g.isk_net >= 0 ? 'isk-pos' : 'isk-neg'}`} data-testid="ov-gsum-net">{fmtIskSigned(g.isk_net)}</b></span>
+        </>}
+      </div>
+      {(split || part) && (
+        <div className="ov-gsum-l sub">
+          {split && <span className="nowrap">{t('ov.gsum_per')} <b className={`num ${g.per_pilot! >= 0 ? 'isk-pos' : 'isk-neg'}`} data-testid="ov-gsum-per">{fmtIskSigned(g.per_pilot)}</b> <span className="muted">(1/{n})</span></span>}
+          {split && part && <span className="sep"> · </span>}
+          {part && <span className="ov-gsum-part nowrap" data-testid="ov-gsum-part">{t('ov.gsum_part', { k, n })}</span>}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function IdleRow({ c, g, now, hint, onHide }: { c: CharLive; g?: RunGroup; now: string; hint: boolean; onHide?: () => void }) {
+  const lr = c.last_run;
+  const recent = isRecent(c, now);
   const warn = c.ready?.warning;
+  // окно группы: «трюм запомнен» — в той же строке, что «подобрал сам»
+  const okInline = !!g && recent && hint && !c.cargo?.need && !!c.cargo?.last_copy_at;
   return (
     <>
     <div className="ov-idle-row">
@@ -516,11 +593,43 @@ function IdleRow({ c, now, hint, onHide }: { c: CharLive; now: string; hint: boo
       ) : <span className="muted">{t('ov.no_runs')}</span>}
       {onHide && <button className="ov-hide" data-nodrag data-testid="ov-hide" onClick={onHide} title={t('ov.hide_char')}><IconX size={10} /></button>}
     </div>
-    {recent && <AfterRun c={c} />}
+    {recent && (g ? <MemberAfter c={c} g={g} ok={okInline} /> : <AfterRun c={c} />)}
     {warn && <div className="ov-supply" title={supplyTitle(warn)} data-testid="ov-supply">⚠ {supplyText(warn)}</div>}
-    {hint && !(recent && c.cargo?.need === 'after') && <CargoHint c={c} />}
+    {hint && !okInline && !(recent && c.cargo?.need === 'after') && <CargoHint c={c} />}
     </>
   );
+}
+
+/** «Лут +X · филамент −Y · расходники −Z · итог W» — одной строкой (подсказка у окна группы). */
+const lootLine = (l: RunLoot) => [
+  `${t('loot.loot')} +${fmtIsk(l.isk_loot)}`, `${t('loot.filament')} ${l.isk_burned ? '−' + fmtIsk(l.isk_burned) : '—'}`,
+  ...(l.isk_supplies ? [`${t('loot.supplies')} −${fmtIsk(l.isk_supplies)}`] : []), `${t('loot.net')} ${fmtIskSigned(l.isk_net)}`,
+].join(' · ');
+
+/** Окно группы после забега: что подобрал сам (не доля!) и «трюм запомнен»; полный расчёт окна — в подсказке. */
+function MemberAfter({ c, g, ok }: { c: CharLive; g: RunGroup; ok: boolean }) {
+  const l = c.last_run?.loot;
+  // отметка отделена отступом (не «·»): не помещается — переносится целиком, без висящего разделителя
+  const mark = ok && c.cargo?.last_copy_at ? <span className="ov-okmark nowrap">✓ {t('ov.hint_ok', { t: fmtTime(c.cargo.last_copy_at) })}</span> : null;
+  // «Делить на N»: главное число окна — его доля (у всех одинаковая); что подобрал сам — мелко рядом
+  const share = g.split === 'split' && g.per_pilot != null
+    ? <span className="nowrap">{t('ov.share')} <b className={`num ${g.per_pilot >= 0 ? 'isk-pos' : 'isk-neg'}`} data-testid="ov-share">{fmtIskSigned(g.per_pilot)}</b></span>
+    : null;
+  if (l && l.attribution !== 'pending') {
+    const tip = `${t('ov.picked_tip')}\n${lootLine(l)}\n${lootSource(l, null, '')}`;
+    return (
+      <div className="ov-after mem" data-testid="ov-after" title={tip}>
+        {share}
+        {share
+          ? <span className="nowrap muted"> · {t('ov.picked_short')} <span className="num" data-testid="ov-picked">+{fmtIsk(l.isk_loot)}</span></span>
+          : <span className="nowrap">{t('ov.picked')} <b className="num isk-pos" data-testid="ov-picked">+{fmtIsk(l.isk_loot)}</b></span>}
+        {mark && <><wbr />{mark}</>}
+      </div>
+    );
+  }
+  const gap = g.missing?.find((x) => x.run_id === c.last_run?.id);
+  const wait = c.cargo?.need === 'after' ? rich('ov.wait_copy') : gap && gap.reason !== 'pending' ? gapWhy(gap) : t('ov.wait_esi');
+  return <div className="ov-after wait mem" data-testid="ov-after">{share}{share && ' · '}{t('ov.picked_none')} · {wait}{mark && <><wbr />{mark}</>}</div>;
 }
 
 /** Итог забега сразу после выхода: «Лут +X · филамент −Y · итог +Z» или чего ждём. */

@@ -1,6 +1,6 @@
 // Лут забега и разбивка «Сегодня»: общие компоненты главного окна и оверлея.
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import type { DayStats, EsiSyncInfo, RunLoot } from './types';
+import type { DayDetail, DayStats, EsiSyncInfo, GroupLootGap, RunGroup, RunLoot } from './types';
 import { fmtDec, fmtDur, fmtIsk, fmtIskSigned, fmtQtyNum, fmtTime, parseLocal } from './format';
 import { kindLabel } from './supplies';
 import { rich, t } from './i18n';
@@ -150,16 +150,44 @@ export function Popover({ label, children, className, align = 'left' }: { label:
   );
 }
 
-/** Подпись под итогом дня: «лут A − филаменты B (+ оценка C)». */
+/** Почему у окна группы нет данных о луте — одной фразой. */
+export const gapWhy = (x: GroupLootGap) => t(`runs.gap.${x.reason}`);
+/** «у X — нет копии трюма; у Y — …» по окнам группы без данных о луте. */
+export const gapsText = (g: RunGroup) => (g.missing ?? []).map((x) => t('runs.gap_who', { name: x.char_name, why: gapWhy(x) })).join('; ');
+
+/** Состав лута дня: по копиям трюма, ещё не подтверждённым ESI (`clipboard_loot`), и по снимкам ассетов ESI
+ *  (остальное). В ядре части не пересекаются: подтверждённое ESI из копии уходит в ESI. */
+export function lootParts(d: DayDetail): { clip: number; esi: number } {
+  const clip = Math.min(Math.max(0, d.clipboard_loot ?? 0), d.loot);
+  return { clip, esi: Math.max(0, d.loot - clip) };
+}
+/** Обе части заметны (≥ 0,5 ISK) — показываем состав. */
+const both = (p: { clip: number; esi: number }) => p.clip >= 0.5 && p.esi >= 0.5;
+
+/** Подпись под итогом дня: «лут A − филаменты B (+ оценка C)»; если лут пришёл из двух источников —
+ *  «лут A: B по копиям трюма + C по данным ESI − филаменты D». */
 export function dayCaption(td: DayStats): string | null {
   const d = td.detail;
   if (!d) return null;
-  let s = t('day.cap', { loot: fmtIsk(d.loot), burned: fmtIsk(d.burned) });
+  const p = lootParts(d);
+  let s = both(p)
+    ? t('day.cap_split', { loot: fmtIsk(d.loot), clip: fmtIsk(p.clip), esi: fmtIsk(p.esi), burned: fmtIsk(d.burned) })
+    : t('day.cap', { loot: fmtIsk(d.loot), burned: fmtIsk(d.burned) });
   if (d.supplies) s += t('day.cap_sup', { v: fmtIsk(d.supplies) });
   if (d.estimate) s += t('day.cap_est', { sign: d.estimate >= 0 ? '+' : '−', v: fmtIsk(Math.abs(d.estimate)) });
   if (d.share_adjust) s += t('day.cap_share', { sign: d.share_adjust >= 0 ? '+' : '−', v: fmtIsk(Math.abs(d.share_adjust)) });
-  if (d.clipboard) s += t('day.cap_clip', { v: fmtIskSigned(d.clipboard) });
   return s;
+}
+
+/** Подсказка к подписи дня: откуда части лута и что будет после синхронизации ESI. */
+export function dayCaptionTip(td: DayStats): string | undefined {
+  const d = td.detail;
+  if (!d) return undefined;
+  const p = lootParts(d);
+  const lines: string[] = [];
+  if (p.clip >= 0.5) lines.push(t('day.tip_clip', { v: fmtIsk(p.clip) }));
+  if (p.esi >= 0.5) lines.push(t('day.tip_esi', { v: fmtIsk(p.esi) }));
+  return lines.length ? lines.join('\n') : undefined;
 }
 
 /** Разбивка «Сегодня +X ISK». */
@@ -171,13 +199,27 @@ export function TodayBreakdown({ t: td, sync, now }: { t: DayStats; sync?: EsiSy
   const sup = d.items.filter((i) => i.kind === 'supply');
   const mut = d.items.filter((i) => i.kind === 'mutated').reduce((a, i) => a + i.qty, 0);
   const left = syncIn(sync, now);
+  const parts = lootParts(d);
+  const two = both(parts);
+  // у предмета — источник: «трюм» (копия, ESI ещё не подтвердил) и/или «ESI» (снимки ассетов; к какому забегу
+  // отнесено — по предметам не известно, только итогом ниже: «привязано к забегам / не привязано»)
+  const srcOf = (i: DayDetail['items'][number]) => {
+    const clip = i.parts.some((p) => p.source === 'clipboard');
+    const esi = i.parts.some((p) => p.source === 'exact');
+    return <>{clip && <span className="muted" title={t('tb.clip_title')}> · {t('src.clipboard')}</span>}
+      {two && esi && <span className="muted" title={t('tb.esi_title')} data-testid="tb-src-esi"> · {t('src.esi')}</span>}</>;
+  };
   return (
     <div className="tb">
       <div className="tb-head">{t('tb.today')} <b className={`num ${(td.isk_net ?? 0) >= 0 ? 'pos' : 'neg'}`}>{fmtIskSigned(td.isk_net)} ISK</b></div>
       <div className="tb-sec">
         <div className="tb-line"><span>{rich('tb.dropped')}</span><b className="num pos">+{fmtIsk(d.loot)}</b></div>
+        {two && <>
+          <div className="tb-line tb-sub" data-testid="tb-part-clip"><span>{rich('tb.part_clip')}</span><span className="num">{fmtIsk(parts.clip)}</span></div>
+          <div className="tb-line tb-sub" data-testid="tb-part-esi"><span>{rich('tb.part_esi')}</span><span className="num">{fmtIsk(parts.esi)}</span></div>
+        </>}
         {loot.map((i) => (
-          <div className="tb-item" key={'l' + i.type_id}><span className="nm">{i.name}{i.parts.some((p) => p.source === 'clipboard') && <span className="muted" title={t('tb.clip_title')}> · {t('src.clipboard')}</span>}</span><span className="num">{fmtQtyNum(i.qty)}</span><span className="num">{fmtIsk(i.isk)}</span></div>
+          <div className="tb-item" key={'l' + i.type_id}><span className="nm">{i.name}{srcOf(i)}</span><span className="num">{fmtQtyNum(i.qty)}</span><span className="num">{fmtIsk(i.isk)}</span></div>
         ))}
         {mut > 0 && <div className="tb-item"><span className="nm">{t('loot.mutated_mods')}</span><span className="num">{mut}</span><span className="muted">{t('common.no_price')}</span></div>}
         <div className="tb-line"><span>{t('tb.burned')}</span><b className="num neg">−{fmtIsk(d.burned)}</b></div>

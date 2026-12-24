@@ -273,6 +273,54 @@ impl Store {
         }
     }
 
+    /// Окно группы с тиром по сожжённому филаменту (самое достоверное) — `None`, если такого нет.
+    fn group_tier_source(&self, gid: &str) -> Option<RunSummary> {
+        self.group_members(gid)
+            .into_iter()
+            .filter(|m| tiers::by_filament(m.tier_source.as_deref()))
+            .max_by_key(|m| tiers::source_rank(m.tier_source.as_deref()))
+    }
+
+    /// Починка уже сохранённых групп (при запуске): тир по сожжённому филаменту одного окна — на все окна группы,
+    /// в том числе поверх ручного тира, выставленного до 0.6.5. Изменённые забеги, уже стоящие в очереди обмена
+    /// (отправленные в том числе), помечаются свежими — `share_refresh` пересоберёт пакет и отправит заново,
+    /// сколько бы времени ни прошло. Возвращает id изменённых забегов.
+    pub fn repair_group_tiers(&self, now: i64) -> Result<Vec<String>, String> {
+        let gids: Vec<String> = {
+            let mut v: Vec<String> = self.all_runs(None).into_iter().filter_map(|r| r.group_id).collect();
+            v.sort();
+            v.dedup();
+            v
+        };
+        let key = |r: &RunSummary| (r.tier, r.tier_source.clone(), r.filament.clone(), r.weather.clone());
+        let mut changed = vec![];
+        for g in gids {
+            let before: Vec<(String, _)> = self.group_members(&g).iter().map(|m| (m.id.clone(), key(m))).collect();
+            if self.group_tier_source(&g).is_none() {
+                continue;
+            }
+            self.sync_group_tier(&g)?;
+            for (id, k) in before {
+                if self.run_by_id(&id).is_some_and(|m| key(&m) != k) {
+                    changed.push(id);
+                }
+            }
+        }
+        self.share_touch(&changed, now)?;
+        Ok(changed)
+    }
+
+    /// Забеги изменились задним числом (починка тира): уже стоящие в очереди обмена (и отправленные) — свежие,
+    /// `share_refresh` пересоберёт их пакеты и отправит заново, сколько бы времени ни прошло.
+    pub fn share_touch(&self, ids: &[String], now: i64) -> Result<(), String> {
+        for id in ids {
+            self.db
+                .execute("UPDATE share_queue SET updated_at=?2 WHERE run_uuid=?1 AND status IN ('queued','sent','error')", params![id, now])
+                .map_err(e)?;
+        }
+        Ok(())
+    }
+
     /// Пересчитать окно, в которое попадает начало забега (после записи или правки забега).
     pub(crate) fn reapply_window_for(&self, char_id: u64, started_at: &str) -> Result<(), String> {
         let row: Option<(String, String, String)> = self
@@ -292,10 +340,32 @@ impl Store {
     /// Ручной тир прошлого забега. `tier = None` — вернуть автоматический (Овермайнд / ESI).
     /// Достоверный тир ручная правка не перекрывает (`Ok(false)`): по сожжённому филаменту (трюм / ESI) — не
     /// меняется вовсе; по Овермайнду из журнала — можно только уточнить погоду того же тира.
+    ///
+    /// Группа своих окон: тир по сожжённому филаменту у ЛЮБОГО окна — тир всей группы, ручная правка не
+    /// принимается ни у одного окна (0.6.5; раньше проверялось только само окно — окно, до которого тир группы
+    /// ещё не дошёл, принимало ручной тир). Если такое окно нашлось — тир группы тут же переносится и на него.
     pub fn set_run_tier(&self, run_id: &str, tier: Option<u8>, weather: Option<&str>) -> Result<bool, String> {
         let Some(mut r) = self.run_by_id(run_id) else { return Ok(false) };
         if tiers::by_filament(r.tier_source.as_deref()) {
             return Ok(false);
+        }
+        if let Some(g) = r.group_id.clone().filter(|g| self.group_tier_source(g).is_some()) {
+            self.sync_group_tier(&g)?;
+            return Ok(false);
+        }
+        // выбранный филамент убыл в трюме этого окна или другого окна группы (по паре копий) — это не ручной тир,
+        // а тир по трюму: подтверждённый, с филаментом (0.6.5). Нужен, когда убыло несколько видов и программа
+        // не могла выбрать сама.
+        if let Some(t) = tier {
+            let w = weather.and_then(tiers::norm_weather).or_else(|| r.weather.clone());
+            let label = tiers::filament_label(t, w.as_deref());
+            let members = match &r.group_id {
+                Some(g) => self.group_members(g),
+                None => vec![r.clone()],
+            };
+            if let Some(m) = members.iter().find(|m| self.run_filament_drops(m).contains(&label)) {
+                return self.apply_cargo_tier(&m.id, &label);
+            }
         }
         let overmind = (r.tier_source.as_deref() == Some(SOURCE_OVERMIND)).then_some(r.tier).flatten();
         match tier {

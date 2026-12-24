@@ -256,6 +256,10 @@ fn threats(r: &crate::model::RoomSummary, names: &Names) -> Vec<Value> {
     let mut out: Vec<(String, &'static str, Vec<Value>)> = Vec::new();
     let mut logged: HashMap<String, HashSet<String>> = HashMap::new();
     for t in r.threats.iter().filter(|t| THREAT_KINDS.contains(&t.kind.as_str())) {
+        // «возможно» — догадка, наружу не уходит
+        if t.source == "maybe" {
+            continue;
+        }
         let log = t.source != "ref";
         let mobs: Vec<Value> = t
             .mobs
@@ -388,7 +392,9 @@ pub(crate) fn init(db: &Connection) -> Result<(), String> {
            next_at INTEGER NOT NULL DEFAULT 0,
            updated_at INTEGER NOT NULL DEFAULT 0,
            sent_at INTEGER
-         );",
+         );
+         -- случайная метка персонажа для сервера (не id и не имя): сколько пилотов летает под одним аккаунтом
+         CREATE TABLE IF NOT EXISTS share_pilots (char_id INTEGER PRIMARY KEY, pilot TEXT NOT NULL);",
     )
     .map_err(|e| e.to_string())
 }
@@ -446,7 +452,21 @@ impl Store {
         self.attach_loot(std::slice::from_mut(&mut r));
         let fit = r.fit_hash.as_deref().and_then(|h| self.fit(h));
         let g = self.share_group_uuid(&r);
-        build_packet(&r, fit.as_ref(), blocks, g.as_deref())
+        build_packet(&r, fit.as_ref(), blocks, g.as_deref()).map(|p| self.with_pilot(p, r.char_id))
+    }
+
+    /// Дописать в пакет метку персонажа. Метка случайная, заводится один раз и к персонажу EVE не приводит.
+    fn with_pilot(&self, mut p: Value, char_id: u64) -> Value {
+        let get = || self.db.query_row("SELECT pilot FROM share_pilots WHERE char_id=?1", [char_id as i64], |r| r.get::<_, String>(0)).ok();
+        let mark = get().or_else(|| {
+            let new = uuid::Uuid::new_v4().simple().to_string();
+            self.db.execute("INSERT OR IGNORE INTO share_pilots(char_id, pilot) VALUES(?1, ?2)", params![char_id as i64, new]).ok()?;
+            get()
+        });
+        if let (Some(o), Some(m)) = (p.as_object_mut(), mark) {
+            o.insert("pilot".into(), json!(m));
+        }
+        p
     }
 
     /// Идентификатор группового забега для пакета: свои окна (`group_id`) или ответ «делили лут: 2/3»;
@@ -573,7 +593,7 @@ impl Store {
             let fit = run.fit_hash.as_ref().and_then(|h| fits.entry(h.clone()).or_insert_with(|| self.fit(h)).clone());
             let g = self.share_group_uuid(run);
             let Some(p) = build_packet(run, fit.as_ref(), &row.blocks, g.as_deref()) else { continue };
-            let p = p.to_string();
+            let p = self.with_pilot(p, run.char_id).to_string();
             if row.payload.as_deref() == Some(p.as_str()) {
                 continue;
             }
@@ -608,7 +628,7 @@ impl Store {
 
     /// Забыть всё об отправках (данные на сервере удалены / новый аккаунт).
     pub fn share_clear(&self) -> Result<(), String> {
-        self.db.execute("DELETE FROM share_queue", []).map(|_| ()).map_err(e)
+        self.db.execute_batch("DELETE FROM share_queue; DELETE FROM share_pilots;").map_err(e)
     }
 }
 

@@ -71,6 +71,7 @@ export type RunGroup = {
   split: 'split' | 'own' | null; // общий лут делится поровну / у каждого свой (не выбрано — как own)
   isk_net: number | null; // итог группы — по окнам, у которых лут известен
   loot_known?: number; // сколько окон учтено в isk_net
+  isk_loot?: number; isk_burned?: number; isk_supplies?: number; // из чего сложился isk_net (те же окна)
   missing?: GroupLootGap[]; // окна без данных о луте — итог группы без них неполный
   per_pilot?: number | null; // split: доля каждого окна (итог / окон × доля), есть и у окна без своих данных
   outsiders?: boolean; // во флоте были чужие игроки (не свои окна)
@@ -205,7 +206,7 @@ export type ThreatKind = 'neut' | 'scram' | 'web' | 'paint' | 'ecm' | 'damp' | '
 /** amount: нейт — ГДж за комнату, скрам — попыток, урон — HP; null — по справочнику. */
 export type ThreatMob = { name: string; count?: number | null; amount?: number | null };
 /** «Кто что делает»: log — факт из журнала, ref — по справочнику (журнал этого не пишет / ещё не было). */
-export type RoomThreat = { kind: ThreatKind; source: 'log' | 'ref'; mobs: ThreatMob[] };
+export type RoomThreat = { kind: ThreatKind; source: 'log' | 'ref' | 'maybe'; mobs: ThreatMob[] };
 
 export type LiveRun = {
   id: string;
@@ -343,7 +344,8 @@ export type DayDetail = {
   unattributed: number; // не привязано (контракты, окна без забегов, лишние филаменты)
   pending_runs: number; // забеги после последнего снимка
   baseline_at: string | null; snapshot_at: string | null;
-  clipboard?: number; clipboard_runs?: number; // по копиям трюма, ESI ещё не подтвердил (входит в loot/burned)
+  clipboard?: number; clipboard_runs?: number; // по копиям трюма, ESI ещё не подтвердил (входит в loot/burned), за вычетом филаментов
+  clipboard_loot?: number; // из loot — лут по копиям трюма, ещё не подтверждённый ESI; loot − clipboard_loot — по данным ESI
   share_adjust?: number; // поправка на доли (группа с другими игроками), обычно минус
   supplies?: number; // потрачено расходников (по копиям трюма) — входит в итог со знаком минус
   exact_net?: number; // итог дня только по точному учёту — по нему ISK/ч

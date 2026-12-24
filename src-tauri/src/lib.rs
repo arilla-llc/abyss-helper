@@ -1420,6 +1420,15 @@ fn spawn_clipboard(app: AppHandle) {
                         // лут забега по копии — сразу в «Сегодня» (кэш сводки 10 с сбрасываем)
                         lock(&state.engine).invalidate_today();
                         app.emit("cargo_copy", &o).ok();
+                        // на чём сидит сейчас — в отдельном потоке, чтобы не пропустить копию в следующем окне
+                        if !in_run {
+                            let (app, esi) = (app.clone(), esi.clone());
+                            std::thread::spawn(move || {
+                                if esi.note_ship(char_id) {
+                                    lock(&app.state::<AppState>().engine).invalidate_today();
+                                }
+                            });
+                        }
                     }
                     Ok(None) => {}
                     Err(e) => eprintln!("копия трюма: {e}"),

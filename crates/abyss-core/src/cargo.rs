@@ -139,8 +139,17 @@ pub fn pseudo_id(name: &str) -> i32 {
     -((h & 0x3fff_ffff) as i32) - 1
 }
 
+/// Филамент по названию («Fierce Firestorm Filament»): класс известен и без группы типа — новый тип, у которого
+/// ESI ещё не отдал детали (лимит деталей на копию, сбой сети), иначе выпал бы из сравнения копий (0.6.5).
+pub fn is_filament_name(name: &str) -> bool {
+    crate::tiers::parse_filament(name).is_some()
+}
+
 /// Класс предмета копии по типу.
 pub fn class_of(t: &TypeRow) -> &'static str {
+    if is_filament_name(&t.name) {
+        return "filament";
+    }
     match classify(t) {
         LootClass::Loot | LootClass::Mutaplasmid => "loot",
         LootClass::Filament => "filament",
@@ -157,6 +166,7 @@ impl CargoCopy {
         for l in lines {
             let (type_id, name, class) = match types.get(&l.name) {
                 Some(t) => (t.type_id, t.name.clone(), class_of(t)),
+                None if is_filament_name(&l.name) => (pseudo_id(&l.name), l.name.clone(), "filament"),
                 None => (pseudo_id(&l.name), l.name.clone(), crate::supplies::consumable_kind_by_name(&l.name).unwrap_or("other")),
             };
             match items.iter_mut().find(|x| x.type_id == type_id) {
@@ -279,7 +289,9 @@ pub fn run_loot_of(
 ) -> RunLoot {
     let mut all: BTreeMap<i32, (String, String)> = BTreeMap::new();
     for x in before.items.iter().chain(after.items.iter()) {
-        all.entry(x.type_id).or_insert((x.name.clone(), x.class.clone()));
+        // копии, сохранённые до 0.6.5: новый филамент без группы типа записан как «other»
+        let class = if is_filament_name(&x.name) { "filament".to_string() } else { x.class.clone() };
+        all.entry(x.type_id).or_insert((x.name.clone(), class));
     }
     // филамент: из видов, что были в трюме до входа (сгорел и выпал такой же — убыли нет), иначе из убывших
     let fils: Vec<(i32, String, i64, i64)> = all
@@ -338,6 +350,20 @@ pub fn run_loot_of(
     l
 }
 
+/// Виды филаментов (метки «Fierce Firestorm»), которых в трюме стало меньше между копиями «до» и «после».
+pub fn filament_drops(before: &CargoCopy, after: &CargoCopy) -> Vec<String> {
+    let mut ids: Vec<(i32, &str)> = before
+        .items
+        .iter()
+        .chain(after.items.iter())
+        .filter(|x| x.class == "filament" || is_filament_name(&x.name))
+        .map(|x| (x.type_id, x.name.as_str()))
+        .collect();
+    ids.sort();
+    ids.dedup_by_key(|x| x.0);
+    ids.into_iter().filter(|(t, _)| after.qty(*t) < before.qty(*t)).map(|(_, n)| crate::run_loot::burn_label(n)).collect()
+}
+
 impl Store {
     pub fn save_cargo_copy(&self, char_id: u64, c: &CargoCopy) -> Result<(), String> {
         let j = serde_json::to_string(c).map_err(|e| e.to_string())?;
@@ -361,6 +387,80 @@ impl Store {
         st.query_map(params![char_id as i64, since], |r| r.get::<_, String>(0))
             .map(|it| it.flatten().filter_map(|j| serde_json::from_str(&j).ok()).collect())
             .unwrap_or_default()
+    }
+
+    /// Пара копий трюма, по которой посчитан лут забега (`copy_before` / `copy_after` сохранённого лута).
+    pub(crate) fn copy_pair_of(&self, char_id: u64, l: &RunLoot) -> Option<(CargoCopy, CargoCopy)> {
+        let (b_at, a_at) = (l.copy_before.as_deref()?, l.copy_after.as_deref()?);
+        let cs = self.cargo_copies(char_id, b_at);
+        let b = cs.iter().find(|x| x.at == b_at)?.clone();
+        let a = cs.iter().find(|x| x.at == a_at)?.clone();
+        Some((b, a))
+    }
+
+    /// Виды филаментов, убывшие за забег в трюме этого окна (по паре копий); пусто — копий нет.
+    pub(crate) fn run_filament_drops(&self, r: &RunSummary) -> Vec<String> {
+        let Some(l) = self.stored_loot(&r.id).filter(|l| l.attribution == "clipboard") else { return vec![] };
+        self.copy_pair_of(r.char_id, &l).map(|(b, a)| filament_drops(&b, &a)).unwrap_or_default()
+    }
+
+    /// Починка при запуске (0.6.5): забеги по копиям трюма с `copy_after` не раньше `since`, у которых по паре
+    /// копий убыл ровно один вид филамента, а тир не «по трюму» (до 0.6.5 новый тип филамента без группы не
+    /// считался филаментом — сгоревшим записывался филамент из подсказки «сейчас жгу»): филамент забега и тир —
+    /// по трюму, на всю группу. Возвращает изменённые забеги (с окнами группы).
+    pub fn repair_cargo_tiers(&self, since: &str) -> Result<Vec<String>, String> {
+        let rows: Vec<(String, i64, String)> = {
+            let Ok(mut st) = self.db.prepare("SELECT run_id, char_id, json FROM run_loot WHERE source='clipboard'") else { return Ok(vec![]) };
+            let v = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map_err(|e| e.to_string())?.flatten().collect();
+            v
+        };
+        let mut changed: Vec<String> = vec![];
+        let mut chars: Vec<u64> = vec![];
+        for (id, c, j) in rows {
+            let c = c as u64;
+            let Ok(mut l) = serde_json::from_str::<RunLoot>(&j) else { continue };
+            if l.copy_after.as_deref().is_none_or(|a| a < since) {
+                continue;
+            }
+            let Some(run) = self.run_by_id(&id) else { continue };
+            if run.tier_source.as_deref() == Some(crate::tiers::SOURCE_CARGO) {
+                continue;
+            }
+            let Some((b, a)) = self.copy_pair_of(c, &l) else { continue };
+            let drops = filament_drops(&b, &a);
+            let [label] = drops.as_slice() else { continue };
+            if crate::tier_store::BurnKind::from_name(&format!("{label} Filament"), 1).and_then(|k| k.tier).is_none() {
+                continue;
+            }
+            if l.burned.first().map(|x| x.name.as_str()) != Some(label.as_str()) || !l.burn_exact {
+                let t = b.items.iter().chain(a.items.iter()).find(|x| crate::run_loot::burn_label(&x.name) == *label).map(|x| x.type_id);
+                let price: Option<f64> = t.and_then(|t| self.db.query_row("SELECT price FROM prices WHERE type_id=?1 ORDER BY day DESC LIMIT 1", [t], |r| r.get(0)).ok());
+                let isk = price.or(l.burned.first().map(|x| x.isk)).unwrap_or(0.0);
+                let had_unconfirmed = !l.unconfirmed_burned.is_empty();
+                l.burned = vec![crate::model::RunBurn { name: label.clone(), qty: 1.0, isk }];
+                l.burn_exact = true;
+                if had_unconfirmed {
+                    l.unconfirmed_burned = l.burned.clone();
+                }
+                l.totals();
+                let j = serde_json::to_string(&l).map_err(|e| e.to_string())?;
+                self.db.execute("UPDATE run_loot SET json=?2 WHERE run_id=?1", params![id, j]).map_err(|e| e.to_string())?;
+            }
+            self.apply_cargo_tier(&id, label)?;
+            match self.run_by_id(&id).and_then(|r| r.group_id) {
+                Some(g) => changed.extend(self.group_members(&g).into_iter().map(|m| m.id)),
+                None => changed.push(id.clone()),
+            }
+            if !chars.contains(&c) {
+                chars.push(c);
+            }
+        }
+        for c in chars {
+            self.recompute_run_loot(c)?;
+        }
+        changed.sort();
+        changed.dedup();
+        Ok(changed)
     }
 
     /// Время последней копии трюма персонажа.

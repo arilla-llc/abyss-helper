@@ -1,6 +1,6 @@
 [package]
 name = "abyss-helper"
-version = "0.6.4"
+version = "0.6.7"
 description = "Abyss Helper — таймер и статистика абисса по логам EVE"
 edition = "2021"
 publish = false

@@ -86,10 +86,11 @@ pub(crate) fn group_of(members: &[RunSummary], loot: &HashMap<String, Option<Run
         (Some(a), Some(b)) => (b - a).num_seconds().max(0),
         _ => members.iter().map(|r| r.duration_s).max().unwrap_or(0),
     };
-    let known: Vec<f64> = members
+    let known: Vec<RunLoot> = members
         .iter()
-        .filter_map(|r| loot.get(&r.id).cloned().flatten().filter(|l| l.attribution != "pending").map(|l| l.isk_net))
+        .filter_map(|r| loot.get(&r.id).cloned().flatten().filter(|l| l.attribution != "pending"))
         .collect();
+    let sum = |f: fn(&RunLoot) -> f64| known.iter().map(f).sum::<f64>();
     RunGroup {
         id: members.first().and_then(|r| r.group_id.clone()).unwrap_or_default(),
         run_ids: members.iter().map(|r| r.id.clone()).collect(),
@@ -97,8 +98,11 @@ pub(crate) fn group_of(members: &[RunSummary], loot: &HashMap<String, Option<Run
         started_at: start,
         duration_s: dur,
         split: members.iter().find_map(|r| r.group_split.clone()),
-        isk_net: (!known.is_empty()).then(|| known.iter().sum()),
+        isk_net: (!known.is_empty()).then(|| sum(|l| l.isk_net)),
         loot_known: known.len() as u32,
+        isk_loot: sum(|l| l.isk_loot),
+        isk_burned: sum(|l| l.isk_burned),
+        isk_supplies: sum(|l| l.isk_supplies),
         ..Default::default()
     }
 }
@@ -638,6 +642,9 @@ mod tests {
         let rc = get("c");
         let g = rc.group.clone().unwrap();
         assert_eq!((g.isk_net, g.loot_known, g.per_pilot), (Some(30_000_000.0), 2, None));
+        // сводная строка оверлея: лут группы 50 млн (30 + 20) − филамент 20 млн = 30 млн — по тем же 2 окнам
+        assert_eq!((g.isk_loot, g.isk_burned, g.isk_supplies), (50_000_000.0, 20_000_000.0, 0.0));
+        assert_eq!(g.isk_loot - g.isk_burned - g.isk_supplies, g.isk_net.unwrap());
         assert_eq!(g.missing, vec![GroupLootGap { run_id: "c".into(), char_name: "Jarvan Defender".into(), reason: "no_esi".into() }]);
         assert!(!g.outsiders, "флот из своих окон — не чужие игроки");
         assert!(rc.loot.is_none());
@@ -663,6 +670,194 @@ mod tests {
         rb.party = Some(Party { others: vec!["Other Pilot".into()], sources: vec!["rep".into()], ..Default::default() });
         s.update_run(&rb).unwrap();
         assert!(get("a").group.unwrap().outsiders);
+    }
+
+    /// Три своих окна; филаменты сожгло одно (Riven). Тир по трюму этого окна — тир всей группы.
+    fn tier_group() -> (Store, impl Fn(&Store, u64, &str, &str, &str)) {
+        let s = Store::memory().unwrap();
+        for (id, ch, name, st, en) in [("a", 1, "Riley", "2026-12-06T10:00:00", "2026-12-06T10:14:00"), ("b", 2, "Jarvan", "2026-12-06T10:00:10", "2026-12-06T10:14:20"), ("c", 3, "Riven", "2026-12-06T10:00:20", "2026-12-06T10:14:05")] {
+            let r = run(id, ch, name, st, en, Some("Otanuomi"));
+            s.upsert_run(&r, false).unwrap();
+            s.regroup(&r).unwrap();
+        }
+        let copy = |s: &Store, ch: u64, name: &str, at: &str, inv: &str| {
+            let ty = types();
+            let price = |_: &[i32]| HashMap::from([(48121, 100_000.0), (56133, 20_000_000.0)]);
+            s.process_cargo_copy(ch, name, CargoCopy::build(at, &parse_inventory(inv).unwrap(), &ty), false, &price).unwrap();
+        };
+        (s, copy)
+    }
+
+    fn tiers_of(s: &Store) -> Vec<(Option<u8>, Option<String>, Option<String>, Option<String>)> {
+        ["a", "b", "c"].iter().map(|id| s.run_by_id(id).unwrap()).map(|r| (r.tier, r.tier_source, r.filament, r.weather)).collect()
+    }
+
+    #[test]
+    fn manual_tier_before_copy_is_overridden_by_group_cargo_tier() {
+        let (s, copy) = tier_group();
+        // до копии трюма подтверждённого тира нет — ручной T3 всей группе (как правка в строке группы)
+        for id in ["a", "b", "c"] {
+            assert!(s.set_run_tier(id, Some(3), Some("Exotic")).unwrap());
+        }
+        copy(&s, 3, "Riven", "2026-12-06T09:58:00", "Chaotic Electrical Filament\t3");
+        copy(&s, 3, "Riven", "2026-12-06T10:15:00", "Triglavian Survey Database\t10");
+        let want = (Some(5), Some("cargo".to_string()), Some("Chaotic Electrical".to_string()), Some("Electrical".to_string()));
+        assert_eq!(tiers_of(&s), vec![want.clone(), want.clone(), want], "тир по трюму одного окна — у всей группы");
+        // пакет обмена окна без своего филамента: источник cargo и type_id филамента — проверяемый
+        let p = crate::share::build_packet(&s.run_by_id("a").unwrap(), None, &Default::default(), Some("g")).unwrap();
+        assert_eq!((p["tier"].as_u64(), p["tier_source"].as_str(), p["filament_type_id"].as_i64()), (Some(5), Some("cargo"), Some(47907)));
+    }
+
+    #[test]
+    fn manual_tier_is_refused_when_group_has_confirmed_tier() {
+        let (s, copy) = tier_group();
+        copy(&s, 3, "Riven", "2026-12-06T09:58:00", "Chaotic Electrical Filament\t3");
+        copy(&s, 3, "Riven", "2026-12-06T10:15:00", "Triglavian Survey Database\t10");
+        for id in ["a", "b", "c"] {
+            assert!(!s.set_run_tier(id, Some(3), Some("Exotic")).unwrap(), "{id}: ручная правка при подтверждённом тире группы");
+            assert!(!s.set_run_tier(id, None, None).unwrap());
+        }
+        assert!(tiers_of(&s).iter().all(|t| t.0 == Some(5) && t.1.as_deref() == Some("cargo")));
+    }
+
+    /// Уже сохранённое противоречие (до 0.6.5): у окна, сжёгшего филамент, тир по трюму, у двух других — ручной
+    /// T3, и пакеты отправлены давно. Починка при запуске: тир группы — на все окна, пакеты — снова в очередь.
+    #[test]
+    fn stored_manual_tier_is_repaired_and_resent() {
+        let (s, copy) = tier_group();
+        copy(&s, 3, "Riven", "2026-12-06T09:58:00", "Chaotic Electrical Filament\t3");
+        copy(&s, 3, "Riven", "2026-12-06T10:15:00", "Triglavian Survey Database\t10");
+        for id in ["a", "b"] {
+            let mut r = s.run_by_id(id).unwrap();
+            r.apply_tier(Some(3), Some(crate::tiers::SOURCE_MANUAL), Some("Exotic"));
+            s.update_run(&r).unwrap();
+        }
+        let blocks = ShareBlocks::default();
+        let t0 = 1_700_000_000;
+        for id in ["a", "b", "c"] {
+            s.share_enqueue(id, &blocks, t0).unwrap();
+            let p = s.share_row(id).unwrap().payload.unwrap();
+            assert!(s.share_mark_sent(id, &p, t0).unwrap());
+        }
+        assert!(s.share_row("a").unwrap().payload.unwrap().contains(r#""tier_source":"manual""#));
+        // правка в таком состоянии уже не принимается
+        assert!(!s.set_run_tier("b", Some(4), Some("Dark")).unwrap());
+        assert_eq!(s.run_by_id("a").unwrap().tier_source.as_deref(), Some("cargo"), "и тут же перенёс тир группы");
+        // вернём противоречие, чтобы проверить починку при запуске
+        for id in ["a", "b"] {
+            let mut r = s.run_by_id(id).unwrap();
+            r.apply_tier(Some(3), Some(crate::tiers::SOURCE_MANUAL), Some("Exotic"));
+            s.update_run(&r).unwrap();
+        }
+        let now = t0 + 30 * 24 * 3600; // месяц спустя — дальше окна пересборки (48 ч)
+        let mut changed = s.repair_group_tiers(now).unwrap();
+        changed.sort();
+        assert_eq!(changed, vec!["a".to_string(), "b".to_string()]);
+        assert!(tiers_of(&s).iter().all(|t| t.0 == Some(5) && t.1.as_deref() == Some("cargo") && t.2.is_some()));
+        assert_eq!(s.share_refresh(now - 48 * 3600, now).unwrap(), 2, "a и b — снова в очередь, c не менялся");
+        let p = s.share_row("a").unwrap();
+        assert_eq!(p.status, "queued");
+        assert!(p.payload.unwrap().contains(r#""tier_source":"cargo""#));
+        assert!(s.repair_group_tiers(now).unwrap().is_empty(), "повторный запуск ничего не меняет");
+    }
+
+    /// Как у владельца (0.6.5): в трюме Riven — вчерашние T2 Firestorm и новые T3 Firestorm; T3 — тип, которому ESI
+    /// ещё не отдал группу (раньше не считался филаментом → сгоревшим записывался T2 из «сейчас жгу», тир не по
+    /// трюму). Сгорели три T3 на три фрегата — тир всей группы T3 по трюму, поверх вчерашнего ручного T2.
+    fn ty_fire() -> HashMap<String, TypeRow> {
+        let mut ty = types();
+        let t = |id, name: &str, group: &str| TypeRow { type_id: id, name: name.into(), group_id: if group.is_empty() { 0 } else { 1 }, group_name: group.into(), category_id: if group.is_empty() { 0 } else { 17 } };
+        ty.insert("Agitated Firestorm Filament".into(), t(47_903, "Agitated Firestorm Filament", "Abyssal Filaments"));
+        ty.insert("Fierce Firestorm Filament".into(), t(47_904, "Fierce Firestorm Filament", ""));
+        ty
+    }
+
+    #[test]
+    fn new_filament_type_without_group_gives_cargo_tier_to_group() {
+        let (s, _) = tier_group();
+        let ty = ty_fire();
+        let price = |_: &[i32]| HashMap::from([(47_903, 950.0), (47_904, 4_000_000.0), (48121, 100_000.0)]);
+        let copy = |at: &str, inv: &str| CargoCopy::build(at, &parse_inventory(inv).unwrap(), &ty);
+        // вчерашний «сейчас жгу» T2 Firestorm — ручной тир всех окон
+        for id in ["a", "b", "c"] {
+            assert!(s.set_run_tier(id, Some(2), Some("Firestorm")).unwrap());
+        }
+        s.process_cargo_copy(3, "Riven", copy("2026-12-06T09:58:00", "Agitated Firestorm Filament\t4\nFierce Firestorm Filament\t5"), false, &price).unwrap();
+        let o = s.process_cargo_copy(3, "Riven", copy("2026-12-06T10:15:00", "Agitated Firestorm Filament\t4\nFierce Firestorm Filament\t2\nTriglavian Survey Database\t10"), false, &price).unwrap();
+        assert_eq!((o.kind.as_str(), o.isk_burned), ("run", 4_000_000.0), "сгорел T3 (по трюму), а не T2 из подсказки (950)");
+        let want = (Some(3), Some("cargo".to_string()), Some("Fierce Firestorm".to_string()), Some("Firestorm".to_string()));
+        assert_eq!(tiers_of(&s), vec![want.clone(), want.clone(), want]);
+        let p = crate::share::build_packet(&s.run_by_id("b").unwrap(), None, &Default::default(), Some("g")).unwrap();
+        assert_eq!((p["tier"].as_u64(), p["tier_source"].as_str(), p["filament_type_id"].as_i64()), (Some(3), Some("cargo"), crate::tiers::filament_type_id(3, "Firestorm").map(i64::from)));
+    }
+
+    /// Убыло два вида (T3 сгорел, один T2 переложили) — программа сама не выбирает; пользователь выбрал T3 —
+    /// филамент, убывший в трюме окна группы: тир уходит как подтверждённый (cargo + type_id), а не manual.
+    /// Выбор вида, которого в трюме не убывало, — обычный ручной тир.
+    #[test]
+    fn manual_pick_matching_cargo_drop_is_cargo_tier() {
+        let (s, _) = tier_group();
+        let ty = ty_fire();
+        let price = |_: &[i32]| HashMap::from([(47_903, 950.0), (47_904, 4_000_000.0)]);
+        let copy = |at: &str, inv: &str| CargoCopy::build(at, &parse_inventory(inv).unwrap(), &ty);
+        s.process_cargo_copy(3, "Riven", copy("2026-12-06T09:58:00", "Agitated Firestorm Filament\t4\nFierce Firestorm Filament\t5"), false, &price).unwrap();
+        s.process_cargo_copy(3, "Riven", copy("2026-12-06T10:15:00", "Agitated Firestorm Filament\t3\nFierce Firestorm Filament\t2"), false, &price).unwrap();
+        assert!(tiers_of(&s).iter().all(|t| t.1.as_deref() != Some("cargo")), "два убывших вида — тир сам не ставится");
+        assert!(s.set_run_tier("a", Some(4), Some("Firestorm")).unwrap());
+        assert_eq!(s.run_by_id("a").unwrap().tier_source.as_deref(), Some("manual"), "T4 в трюме не убывал — ручной");
+        // правка в строке группы: T3 Firestorm убыл в трюме Riven — тир по трюму у всех
+        assert!(s.set_run_tier("a", Some(3), Some("Firestorm")).unwrap());
+        let want = (Some(3), Some("cargo".to_string()), Some("Fierce Firestorm".to_string()), Some("Firestorm".to_string()));
+        assert_eq!(tiers_of(&s), vec![want.clone(), want.clone(), want]);
+        assert!(!s.set_run_tier("b", Some(2), Some("Firestorm")).unwrap(), "теперь тир группы подтверждён");
+        let p = crate::share::build_packet(&s.run_by_id("a").unwrap(), None, &Default::default(), None).unwrap();
+        assert_eq!((p["tier_source"].as_str(), p["filament_type_id"].as_i64()), (Some("cargo"), crate::tiers::filament_type_id(3, "Firestorm").map(i64::from)));
+    }
+
+    /// Данные до 0.6.5: копии сохранены с T3 как «other», лут — с сгоревшим T2 из подсказки, тир ручной T2 и уже
+    /// отправлен. Починка при запуске: филамент и тир — по трюму, у всей группы; пакеты — снова в очередь.
+    #[test]
+    fn stored_wrong_burn_is_repaired_at_startup() {
+        let (s, _) = tier_group();
+        let ty = ty_fire();
+        let price = |_: &[i32]| HashMap::from([(47_903, 950.0), (48121, 100_000.0)]);
+        let old = |at: &str, inv: &str| {
+            let mut c = CargoCopy::build(at, &parse_inventory(inv).unwrap(), &ty);
+            c.items.iter_mut().filter(|i| i.name.starts_with("Fierce")).for_each(|i| i.class = "other".into());
+            c
+        };
+        for id in ["a", "b", "c"] {
+            s.set_run_tier(id, Some(2), Some("Firestorm")).unwrap();
+        }
+        let (b, a) = (old("2026-12-06T09:58:00", "Agitated Firestorm Filament\t4\nFierce Firestorm Filament\t5"), old("2026-12-06T10:15:00", "Agitated Firestorm Filament\t4\nFierce Firestorm Filament\t2\nTriglavian Survey Database\t10"));
+        s.save_cargo_copy(3, &b).unwrap();
+        s.save_cargo_copy(3, &a).unwrap();
+        // как считала 0.6.4: T3 не филамент → сгоревший T2 по подсказке, не «точно»
+        let mut l = crate::cargo::run_loot_of(&b, &a, &price(&[]), &crate::run_loot::BurnHint::of(&s.run_by_id("c").unwrap()), None, None);
+        l.burned = vec![crate::model::RunBurn { name: "Agitated Firestorm".into(), qty: 1.0, isk: 950.0 }];
+        l.burn_exact = false;
+        l.unconfirmed_burned = l.burned.clone();
+        l.totals();
+        s.save_clipboard_loot(3, "c", &l).unwrap();
+        s.db.execute("INSERT OR REPLACE INTO prices(type_id, day, price, source) VALUES(47904, '2026-12-06', 4000000.0, 'jita_buy')", []).unwrap();
+        let blocks = ShareBlocks::default();
+        for id in ["a", "b", "c"] {
+            s.share_enqueue(id, &blocks, 1_700_000_000).unwrap();
+            let p = s.share_row(id).unwrap().payload.unwrap();
+            assert!(p.contains(r#""tier":2"#) && p.contains(r#""tier_source":"manual""#));
+            s.share_mark_sent(id, &p, 1_700_000_000).unwrap();
+        }
+        let ids = s.repair_cargo_tiers("2026-12-01T00:00:00").unwrap();
+        assert_eq!(ids, vec!["a".to_string(), "b".to_string(), "c".to_string()]);
+        let want = (Some(3), Some("cargo".to_string()), Some("Fierce Firestorm".to_string()), Some("Firestorm".to_string()));
+        assert_eq!(tiers_of(&s), vec![want.clone(), want.clone(), want]);
+        let lc = s.stored_loot("c").unwrap();
+        assert_eq!((lc.burned[0].name.as_str(), lc.burn_exact), ("Fierce Firestorm", true));
+        let now = 1_800_000_000;
+        s.share_touch(&ids, now).unwrap();
+        assert_eq!(s.share_refresh(now - 48 * 3600, now).unwrap(), 3, "все три окна уйдут заново");
+        assert!(s.share_row("a").unwrap().payload.unwrap().contains(r#""tier_source":"cargo""#));
+        assert!(s.repair_cargo_tiers("2026-12-01T00:00:00").unwrap().is_empty(), "повторно — ничего");
     }
 
     #[test]
@@ -753,6 +948,8 @@ mod tests {
         assert_eq!(d.isk_per_hour, Some(10_000_000.0 * 3600.0 / 900.0));
         let det = d.detail.unwrap();
         assert_eq!((det.loot, det.burned, det.clipboard, det.clipboard_runs), (30_000_000.0, 20_000_000.0, 10_000_000.0, 1));
+        // clipboard — за вычетом филамента; clipboard_loot — сам лут по копии (весь лут дня — по копии)
+        assert_eq!(det.clipboard_loot, 30_000_000.0);
         assert_eq!(det.items.iter().find(|i| i.kind == "loot").unwrap().source, "clipboard");
         assert_eq!(s.stats(None, None).by_day[0].isk, Some(10_000_000.0));
         assert_eq!(s.stats(None, None).by_tier[0].isk_per_hour, Some(40_000_000.0));
@@ -765,13 +962,47 @@ mod tests {
         let d = s.day_stats(&day);
         assert_eq!(d.isk_net, Some(15_000_000.0), "+X по копии остаётся, плюс только 50 шт., которых в копии не было");
         let det = d.detail.unwrap();
-        assert_eq!((det.clipboard, det.clipboard_runs), (0.0, 0));
+        assert_eq!((det.clipboard, det.clipboard_runs, det.clipboard_loot), (0.0, 0, 0.0));
+        assert_eq!(det.loot, 35_000_000.0, "подтверждённое ESI — уже в «по данным ESI», не в копиях");
         let mut v = s.all_runs(Some(1));
         s.attach_loot(&mut v);
         let l = v[0].loot.clone().unwrap();
         assert_eq!((l.attribution.as_str(), l.isk_net), ("clipboard", 10_000_000.0), "лут забега — по копии");
         assert!(l.unconfirmed.is_empty() && l.unconfirmed_burned.is_empty());
         assert_eq!(s.stats(None, None).by_day[0].isk, Some(15_000_000.0));
+    }
+
+    /// Подпись дня «лут A: B по копиям трюма + C по данным ESI»: лут ESI до забега (снимок 09:30) и лут
+    /// забега по копии, ещё не подтверждённый ESI, — две непересекающиеся части `loot`.
+    #[test]
+    fn day_loot_splits_into_clipboard_and_esi_parts() {
+        use crate::price::Price;
+        use crate::profit::{AssetSnapshot, EventKind, Pending};
+        let s = Store::memory().unwrap();
+        let ty = types();
+        for t in ty.values() {
+            s.save_type(t).unwrap();
+        }
+        s.save_history_info(1, &HistoryInfo { baseline_at: "2026-12-06T09:00:00".into(), ..Default::default() }).unwrap();
+        s.save_snapshot(1, &AssetSnapshot { taken_at: "2026-12-06T09:00:00".into(), ..Default::default() }).unwrap();
+        // ESI: 09:30 — +50 шт. (5 млн) вне забегов
+        let ev = Pending { kind: EventKind::Drop, type_id: 48121, qty: 50, price: None, at: "2026-12-06T09:30:00".into() };
+        s.insert_loot_events(1, &[(ev, Some(Price { unit: 100_000.0, source: "jita_buy" }))]).unwrap();
+        s.save_asset_window(1, "2026-12-06T09:00:00", "2026-12-06T09:30:00").unwrap();
+        s.save_snapshot(1, &AssetSnapshot { taken_at: "2026-12-06T09:30:00".into(), ..Default::default() }).unwrap();
+        s.recompute_run_loot(1).unwrap();
+        // забег 10:00–10:15 по копиям: +300 шт. (30 млн) − 1 филамент (20 млн)
+        let price = |_: &[i32]| HashMap::from([(48121, 100_000.0), (56133, 20_000_000.0)]);
+        let build = |at: &str, t: &str| CargoCopy::build(at, &parse_inventory(t).unwrap(), &ty);
+        s.upsert_run(&run("a", 1, "Main Pilot", "2026-12-06T10:00:00", "2026-12-06T10:15:00", None), false).unwrap();
+        s.process_cargo_copy(1, "x", build("2026-12-06T09:58:00", "Chaotic Electrical Filament\t2"), false, &price).unwrap();
+        s.process_cargo_copy(1, "x", build("2026-12-06T10:16:00", "Chaotic Electrical Filament\t1\nTriglavian Survey Database\t300"), false, &price).unwrap();
+        let d = s.day_stats(&local_day("2026-12-06T10:00:00"));
+        let det = d.detail.unwrap();
+        assert_eq!((det.loot, det.clipboard_loot, det.clipboard), (35_000_000.0, 30_000_000.0, 10_000_000.0));
+        assert_eq!(det.loot - det.clipboard_loot, 5_000_000.0, "по данным ESI — то, чего нет в копиях");
+        assert_eq!(d.isk_net, Some(15_000_000.0), "35 − 20, без двойного счёта");
+        assert_eq!(det.unattributed, 5_000_000.0, "лут ESI до забега — «не привязано»");
     }
 
     /// ESI отдал снимок, где филамент уже сожжён, а лута ещё нет (кэш): лут по копии держится в дне до

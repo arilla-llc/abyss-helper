@@ -121,6 +121,18 @@ test.describe('оверлей', () => {
     await expect(page.locator('.ov-hint').filter({ hasText: 'Перед заходом' })).toHaveCount(1);
   });
 
+  test('«сейчас жгу» из прошлой сессии — «T5?», не подтверждён (0.6.5)', async ({ page }) => {
+    await openOverlay(page, 'mock=idle');
+    const fil = page.getByTestId('ov-fil');
+    await expect(fil).toContainText('T5');
+    await expect(fil).not.toHaveClass(/stale/);
+    await openOverlay(page, 'mock=idle&gap=1');
+    await expect(fil).toHaveClass(/stale/);
+    await expect(fil).toContainText('T5');
+    await expect(fil.locator('.q')).toHaveText('?');
+    expect(await fil.getAttribute('title')).toContain('прошлую сессию, не подтверждён');
+  });
+
   test('только вышел, копии трюма нет (?mock=after): ждём копию трюма', async ({ page }) => {
     await openOverlay(page, 'mock=after');
     const after = page.getByTestId('ov-after');
@@ -171,6 +183,16 @@ test.describe('оверлей', () => {
     await expect(ask).toBeHidden();
     await page.waitForTimeout(1200); // следующий снимок не возвращает вопрос
     await expect(page.locator('.ov-ask')).toHaveCount(0);
+  });
+
+  test('«возможны»: врага ещё не видно, но в таких комнатах он бывает (?maybe=1)', async ({ page }) => {
+    await openOverlay(page);
+    await expect(page.getByTestId('th-maybe')).toHaveCount(0);
+    await openOverlay(page, 'maybe=1');
+    const line = page.getByTestId('th-maybe');
+    await expect(line).toHaveText('?возможны: скрам (Ephialtes Spearfisher), сетка (Lucid Upholder)');
+    await expect(line).toHaveAttribute('title', /ещё не видно/);
+    await page.locator('.ov-run').screenshot({ path: '/tmp/maybe.png' });
   });
 
   test('вопрос: сколько человек делили лут (?ask=party)', async ({ page }) => {

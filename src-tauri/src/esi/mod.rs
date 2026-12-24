@@ -457,6 +457,17 @@ impl EsiService {
         Some((type_id, name, fit))
     }
 
+    /// Запомнить корабль и фит персонажа между забегами (по копии трюма): «Готов к заходу?» смотрит на них, а не
+    /// на прошлый забег. Один запрос корабля; фит — по последнему снимку ассетов. `true` — записано.
+    pub fn note_ship(&self, char_id: u64) -> bool {
+        let Some((type_id, name, fit)) = self.ship_with_fit(char_id) else { return false };
+        let r = lock(&self.store).set_ship_now(char_id, &iso(now()), type_id, &name, &fit);
+        if let Err(e) = &r {
+            eprintln!("корабль {char_id}: {e}");
+        }
+        r.is_ok()
+    }
+
     /// Флот персонажа сейчас (признак группы): `(роль, участников)` — участников знает только командир.
     /// `None` — не во флоте, нет права `esi-fleets.read_fleet.v1` или ошибка (функция молча выключена).
     pub fn fleet_info(&self, char_id: u64) -> Option<(Option<String>, Option<u32>)> {

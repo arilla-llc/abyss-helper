@@ -60,7 +60,8 @@ main window's close button only hides it to the tray; to quit, use the tray menu
 - **Rooms**: which of the three you are in, the spawn, your time in the room against the usual one
   (“3:53 of ~5:02”); a room that drags on turns yellow.
 - **Threats**: who scrams and neuts you and who hits hardest — facts from the combat log. Webs, painters, damps and
-  remote reps are not written to the log by EVE, so they come from a reference and are marked “ⓘ”. Click the room
+  remote reps are not written to the log by EVE, so they come from a reference and are marked “ⓘ”. With the first enemy
+  of a room a “possible” line shows who else appears in similar rooms (no history needed). Click the room
   line for the full NPC list.
 - **Sound**: “10 / 5 / 2 / 1 minutes left” (you choose the thresholds), “too slow”, “room is running long”, “copy
   your cargo”, “charges may run short”. A signal plus a voice; with several characters the voice names the one.

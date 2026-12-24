@@ -13,6 +13,7 @@ pub mod parse;
 pub mod price;
 pub mod profit;
 mod report;
+pub mod rooms_ref;
 pub mod run_loot;
 pub mod share;
 pub mod source;
@@ -44,10 +45,28 @@ pub struct Engine {
     ready: std::cell::RefCell<std::collections::HashMap<u64, (String, std::time::Instant, Readiness)>>,
 }
 
+/// За сколько дней при запуске перепроверять тир забегов по копиям трюма.
+const REPAIR_DAYS: i64 = 30;
+
 impl Engine {
     /// Открыть базу (создаётся при отсутствии).
     pub fn open(db_path: &Path) -> Result<Self, String> {
         let store = store::Store::open(db_path)?;
+        // 0.6.5: тир по убыли филамента в трюме (новый тип филамента раньше не узнавался) и тир группы по
+        // сожжённому филаменту — на все её окна, поверх ручного/«сейчас жгу»; изменённые забеги уйдут на сервер заново
+        let now = chrono::Utc::now();
+        let since = (now - chrono::Duration::days(REPAIR_DAYS)).format("%Y-%m-%dT%H:%M:%S").to_string();
+        match store.repair_cargo_tiers(&since) {
+            Ok(ids) => {
+                if let Err(e) = store.share_touch(&ids, now.timestamp()) {
+                    eprintln!("тир по трюму: {e}");
+                }
+            }
+            Err(e) => eprintln!("тир по трюму: {e}"),
+        }
+        if let Err(e) = store.repair_group_tiers(now.timestamp()) {
+            eprintln!("тир групп: {e}");
+        }
         let mut tracker = tracker::Tracker::default();
         tracker.load_history(&store.all_runs(None));
         Ok(Self { store, source: None, tracker, logs_dir: None, assets_at: None, today: Default::default(), ready: Default::default() })
@@ -242,6 +261,15 @@ impl Engine {
     /// Ручной тир прошлого забега; `tier = None` — вернуть автоматический.
     pub fn set_run_tier(&mut self, run_id: &str, tier: Option<u8>, weather: Option<&str>) -> Result<bool, String> {
         let ok = self.store.set_run_tier(run_id, tier, weather)?;
+        if ok {
+            // тир поменялся (ручной или подтверждённый трюмом — у всей группы): уже отправленные окна — заново,
+            // даже если отправлены давно
+            let ids: Vec<String> = match self.store.run_by_id(run_id).and_then(|r| r.group_id) {
+                Some(g) => self.store.group_members(&g).into_iter().map(|m| m.id).collect(),
+                None => vec![run_id.to_string()],
+            };
+            self.store.share_touch(&ids, chrono::Utc::now().timestamp())?;
+        }
         self.tracker.load_history(&self.store.all_runs(None));
         Ok(ok)
     }

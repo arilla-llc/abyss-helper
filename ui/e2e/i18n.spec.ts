@@ -33,7 +33,7 @@ async function noCyrillic(page: Page, where: string) {
 test.describe('английский интерфейс (?lang=en)', () => {
   test('оверлей: все режимы без кириллицы', async ({ page }) => {
     for (const q of ['', 'mock=danger', 'mock=idle', 'mock=after', 'mock=start', 'mock=group', 'mock=multi', 'mock=nologs',
-      'toast=run', 'toast=baseline', 'toast=no_before', 'ask=split', 'ask=party', 'esi=none', 'mock=after&share=on']) {
+      'toast=run', 'toast=baseline', 'toast=no_before', 'ask=split', 'ask=party', 'esi=none', 'mock=after&share=on', 'mock=grpafter', 'mock=grpafter&grppart=1', 'mock=idle&gap=1']) {
       await openOverlay(page, `lang=en${q ? '&' + q : ''}`);
       await page.waitForTimeout(800); // уведомление о копии трюма, строка ESI
       await noCyrillic(page, `overlay ${q || 'run'}`);

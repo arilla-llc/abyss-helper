@@ -438,7 +438,8 @@ impl Store {
         let loot = part("loot", &["exact", "clipboard"]);
         let burned = part("burn", &["exact", "clipboard"]);
         let supplies = part("supply", &["clipboard"]);
-        let clipboard = part("loot", &["clipboard"]) - part("burn", &["clipboard"]);
+        let clipboard_loot = part("loot", &["clipboard"]);
+        let clipboard = clipboard_loot - part("burn", &["clipboard"]);
         let shared = p.breakdown.shared;
         let estimate = p.isk_net - (loot - burned - supplies) - shared;
         let est_stock = p.breakdown.stock;
@@ -469,6 +470,7 @@ impl Store {
             baseline_at: self.all_ids("esi_history").into_iter().filter_map(|c| self.history_info(c)).map(|h| h.baseline_at).filter(|b| local_day(b).as_str() >= p.date.as_str()).min(),
             snapshot_at: chars.iter().chain(ids.iter()).filter_map(|c| self.snapshot_at(*c)).max(),
             clipboard: if clipboard.abs() < 0.5 { 0.0 } else { clipboard },
+            clipboard_loot: if clipboard_loot.abs() < 0.5 { 0.0 } else { clipboard_loot },
             clipboard_runs: runs.iter().filter(|r| r.loot.as_ref().is_some_and(|l| l.attribution == "clipboard" && !(l.unconfirmed.is_empty() && l.unconfirmed_burned.is_empty()))).count() as u32,
             share_adjust: if shared.abs() < 0.5 { 0.0 } else { shared },
             supplies,
